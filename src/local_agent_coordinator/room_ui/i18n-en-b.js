@@ -141,6 +141,8 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "正在恢复任务…": "Restoring task…",
   "正在停止任务并永久删除…": "Stopping the task and deleting it permanently…",
   "正在停止任务并归档…": "Stopping the task and archiving it…",
+  "永久删除还没完成：{p0}。豆窝会继续重试。": "Permanent deletion has not finished: {p0}. Beanest will keep retrying.",
+  "伙伴的本机会话记录还没清理完": "Partner session records on this computer are not cleaned up yet",
   "操作结果尚未确认，记录仍保留。": "The operation result has not been confirmed. Records are preserved.",
   "执行清理尚未确认": "Execution cleanup not confirmed",
   "文件清理未完成": "File cleanup incomplete",

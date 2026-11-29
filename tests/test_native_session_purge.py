@@ -279,6 +279,44 @@ class NativeSessionPurgeTests(unittest.TestCase):
         self.assertTrue(result['cleanup_confirmed'], result)
         self.assertEqual([call[0][1:3] for call in self.calls], [['purge', '--yes']])
 
+    def test_claude_transcript_already_gone_with_only_empty_memory_folder_is_missing_not_pending(self):
+        # Catches: a room whose Claude transcripts were already gone, with only
+        # Claude Code's empty memory/ left in the project, stayed "deleting"
+        # forever (九烛 room 4d6bcf4b, 2026-11-29). Anything else left behind
+        # still keeps the session pending.
+        sid, path = self.claude_file()
+        path.unlink()
+        memory = path.parent / 'memory'
+        memory.mkdir()
+        result = self.purge([self.target('claude', sid)])
+        self.assertEqual(result['already_missing'], [{'adapter': 'claude', 'session_id': sid}])
+        self.assertEqual(result['pending'], [])
+        self.assertIs(result['cleanup_confirmed'], True)
+        self.assertEqual(self.calls, [])
+        self.assertTrue(memory.is_dir(), 'nothing is unlinked outside the official command')
+        for kind in ('notes', 'file', 'symlink', 'neighbor'):
+            with self.subTest(kind=kind):
+                extra = None
+                if kind == 'notes':
+                    (memory / 'MEMORY.md').write_text('Notes we did not write.\n')
+                elif kind == 'file':
+                    memory.rmdir(); memory.write_text('not a folder')
+                elif kind == 'symlink':
+                    memory.rmdir(); (self.root / 'elsewhere').mkdir(); memory.symlink_to(self.root / 'elsewhere')
+                else:
+                    extra = path.parent / 'unregistered-notes'; extra.write_text('unowned data')
+                result = self.purge([self.target('claude', sid)])
+                self.assertIs(result['cleanup_confirmed'], False)
+                self.assertEqual(result['pending'], [{'adapter': 'claude', 'session_id': sid,
+                                                      'reason': 'session_metadata_missing_with_project_state'}])
+                self.assertEqual(self.calls, [])
+                if kind == 'notes':
+                    (memory / 'MEMORY.md').unlink()
+                elif kind == 'neighbor':
+                    extra.unlink()
+                else:
+                    memory.unlink(); memory.mkdir()
+
     def test_claude_index_must_be_a_bounded_unshared_regular_file(self):
         sid, path = self.claude_file()
         index = path.parent / 'sessions-index.json'

@@ -268,6 +268,29 @@ class RoomLifecycleOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["native_executions"], [])
         return room, sid, cleanup, commands, targets_seen, calls
 
+    async def test_delete_completes_when_claude_transcript_is_gone_and_only_its_empty_memory_folder_remains(self):
+        # Catches: removal stuck on "deleting" forever because the session's
+        # transcript was already gone while Claude Code's empty memory/ was
+        # still in the project (九烛 room 4d6bcf4b, 2026-11-29).
+        room = await self.completed()
+        self.service._native_session_cleanup_targets = RoomService._native_session_cleanup_targets.__get__(self.service)
+        session, cleanup, commands, targets_seen, failed = self.native_session_fixture()
+        record = self.service.store.native_session_cleanup_records(room)[0]
+        native_path = session(self.root / "workspaces" / room / "claude", record["session_id"])
+        native_path.unlink()
+        (native_path.parent / "memory").mkdir()
+        with patch("local_agent_coordinator.native_session_purge.purge_native_sessions", side_effect=cleanup):
+            await self.service.set_room_lifecycle(room, "remove", "transcript-already-gone")
+            done = await self.settled_operation("transcript-already-gone")
+        self.assertIs(done["deleted"], True, done)
+        self.assertEqual(done["lifecycle_operation"]["status"], "completed")
+        self.assertIsNone(done["lifecycle_operation"]["error"])
+        self.assertEqual(done["lifecycle_operation"]["native_sessions_pending"], 0)
+        self.assertEqual(len(targets_seen), 1)
+        self.assertEqual(commands, [], "nothing is left for the official command to delete")
+        self.assertFalse((self.root / "workspaces" / room).exists())
+        self.assertEqual((await self.service.list_rooms())["rooms"], [])
+
     async def test_cancelled_fresh_native_call_retains_exact_receipt_identity_for_official_deletion(self):
         room, sid, cleanup, commands, targets_seen, calls = await self.native_cancel_fixture(valid_init=True)
         self.assertTrue((await self.service.status())["capabilities"]["room_native_session_cleanup"])

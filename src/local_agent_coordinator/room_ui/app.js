@@ -331,7 +331,7 @@ const state = {
   exportBusy: false, exportMessage: '', exportRoom: null,
   forkSource: null,
   codeStatusSupported: false, codeStatusEntries: new Map(), codeStatusRendered: null, mediaSupported: false, media: null, mediaHistoryChoices: new Map(), reader: null, materialsRoom: null, runtimeOptions: null, runtimeSettings: null, runtimeScope: null, runtimeDraftDirty: false, runtimePermissionExplicit: false, workModeDraftDirty: false, runtimeDraftToken: null, workModeDraftToken: null, runtimeLoading: false, runtimeRefreshId: null, runtimeMessage: '', runtimePopoverOpen: false, runtimePopoverTrigger: null, runtimePartner: null,
-  executionPolicySupported: false, continuousObjectiveSupported: false, naturalContinuationSupported: false, naturalRuntimeSupported: false, roomPagingKnown: false, roomPagingSupported: false, transportLimits: null,
+  executionPolicySupported: false, continuousObjectiveSupported: false, naturalContinuationSupported: false, naturalRuntimeSupported: false, roomPagingKnown: false, locationRestoreDeferred: false, roomPagingSupported: false, transportLimits: null,
   deliveryLimit: 256, deliveryScope: '',
   drafts: new Map(), roomNodes: new Map(), eventNodes: new Map(), progressNodes: new Map(),
   renderedRoom: null, jobsFingerprint: '', collaborationFingerprint: '', unseen: 0,
@@ -3379,9 +3379,12 @@ function showNotice(message = '', type = '', evidence = message) {
   state.noticeReadFailure = false;
   renderDismissibleNotice($('notice'), message, type, JSON.stringify(['notice', type, evidence]), 'dismiss-notice');
 }
+// The request never produced an answer from the service. Such a failure says
+// nothing about the record it asked for.
+const transportFailureCodes = new Set(['request_timeout', 'local_service_unavailable', 'response_unreadable']);
 function showReadFailure(error) {
   showNotice(error.message, 'error', error.code || error.message);
-  state.noticeReadFailure = ['request_timeout', 'local_service_unavailable', 'response_unreadable'].includes(error.code);
+  state.noticeReadFailure = transportFailureCodes.has(error.code);
 }
 function quotaActionErrorResolved(error) {
   if (!quotaBlockCodes.has(error.code)) return false;
@@ -4012,13 +4015,16 @@ function acceptLifecycleOperations(operations) {
   if (Array.isArray(operations)) for (const operation of operations) acceptLifecycleOperation(operation);
 }
 function lifecycleOperationText(operation) {
+  const reasons = { team_cleanup_unconfirmed: t("执行清理尚未确认"), purge_files_incomplete: t("文件清理未完成"),
+    purge_workspace_busy: t("工作副本仍在使用"), purge_source_in_use: t("仍有任务依赖这份记录"),
+    purge_dependency_unconfirmed: t("关联资料尚未核对"), purge_reference_conflict: t("关联资料存在冲突"), storage_unavailable: t("本地存储暂不可用"),
+    native_sessions_pending: t("伙伴的本机会话记录还没清理完") };
   if (operation.status === 'pending' && operation.action === 'restore') return t("正在恢复任务…");
+  // A started deletion that hit a problem stays pending while the service retries; say so instead of "in progress".
+  if (operation.status === 'pending' && operation.action === 'remove' && operation.error) return t("永久删除还没完成：{p0}。豆窝会继续重试。", { p0: reasons[operation.error] || t("本地整理遇到问题") });
   if (operation.status === 'pending') return operation.action === 'remove' ? t("正在停止任务并永久删除…") : t("正在停止任务并归档…");
   if (operation.status === 'unknown') return t("操作结果尚未确认，记录仍保留。");
   if (operation.status === 'failed') {
-    const reasons = { team_cleanup_unconfirmed: t("执行清理尚未确认"), purge_files_incomplete: t("文件清理未完成"),
-      purge_workspace_busy: t("工作副本仍在使用"), purge_source_in_use: t("仍有任务依赖这份记录"),
-      purge_dependency_unconfirmed: t("关联资料尚未核对"), purge_reference_conflict: t("关联资料存在冲突"), storage_unavailable: t("本地存储暂不可用") };
     const reason = reasons[operation.error] || t("本地整理遇到问题");
     return operation.action === 'remove' ? t("永久删除未完成：{p0}。记录仍保留。", { p0: reason }) : t("整理未完成：{p0}。记录仍保留。", { p0: reason });
   }
@@ -4057,12 +4063,16 @@ function applyLifecycleResult(result, expected = null) {
       || result.deleted === true && (operation.action !== 'remove' || operation.status !== 'completed')) {
     throw new RequestError(t("永久删除结果尚未确认。"));
   }
+  // The 3 s poll re-reads the same operation. Announce a state once; the
+  // task list keeps showing it, and a closed banner must not come back.
+  const previous = state.lifecycleOperations.get(operation.room_id);
+  const announced = previous?.id === operation.id && lifecycleOperationText(previous) === lifecycleOperationText(operation);
   setConnection(true); acceptLifecycleOperation(operation);
   if (operation.status !== 'failed') parkIntervenedRequest(result.room_id);
   if (result.deleted === true && operation.status === 'completed' && operation.action === 'remove') {
     forgetDeletedRoom(result.room_id);
   } else if (result.room?.id === state.selected && Array.isArray(result.events) && Array.isArray(result.members)) applySnapshot(result);
-  showNotice(lifecycleOperationText(operation), operation.status === 'failed' ? 'error' : '');
+  if (!announced) showNotice(lifecycleOperationText(operation), operation.status === 'failed' ? 'error' : '');
 }
 async function mutateRoomLifecycle(id, action) {
   if (['pending', 'unknown'].includes(state.lifecycleOperations.get(id)?.status)) return;
@@ -4214,7 +4224,7 @@ async function checkPartnerOperation(intent) {
     }
     await applyPartnerOperationResult(result, intent);
   } catch (error) {
-    if (error.code && !error.uncertain && error.code !== 'partner_lifecycle_operation_not_found') { intent.error = error.code; if (intent.status === 'unknown') intent.status = 'failed'; }
+    if (error.code && !error.uncertain && !transportFailureCodes.has(error.code) && error.code !== 'partner_lifecycle_operation_not_found') { intent.error = error.code; if (intent.status === 'unknown') intent.status = 'failed'; }
     managerNotice(error.message || t("伙伴操作结果尚未确认，已有记录保留。"), true);
   } finally { state.partnerOperationChecks.delete(intent.request_id); rememberLifecycleOperations(); renderGlobalPartners(); renderControls(); }
 }
@@ -6886,6 +6896,7 @@ async function refresh({ initial = false, restoreSelection = false } = {}) {
     else if (!state.roomPagingKnown) {
       // A failed capability read is not evidence that this server needs the
       // legacy full-history endpoint. The next poll can negotiate and restore.
+      state.locationRestoreDeferred = state.locationRestoreDeferred || initial || restoreSelection;
       setConnection(false); showReadFailure(status.reason); return;
     }
     const results = [status, ...await Promise.allSettled([api(state.roomPagingSupported ? '/api/rooms?view=compact' : '/api/rooms'), api(workspaceApi.projects), api(state.roomPagingSupported ? `${workspaceApi.partners}?view=compact` : workspaceApi.partners), ...(selected ? [readRoomSnapshot(selected)] : [])])];
@@ -6941,7 +6952,9 @@ async function refresh({ initial = false, restoreSelection = false } = {}) {
     else if (discoveryError) showNotice(discoveryError, 'error');
     else if (status.status === 'fulfilled' && status.value.background_error) showNotice(executionMessage(status.value.background_error), 'error', status.value.background_error);
     else if (!state.pending || state.noticeReadFailure) showNotice();
-    if ((initial || restoreSelection || roomFromLocation()) && !state.selected && list.status === 'fulfilled' && Array.isArray(list.value.rooms)) {
+    // A room read that failed is retried by the user's refresh, not by every poll.
+    if ((initial || restoreSelection || state.locationRestoreDeferred) && !state.selected && list.status === 'fulfilled' && Array.isArray(list.value.rooms)) {
+      state.locationRestoreDeferred = false;
       const hash = window.location?.hash || '';
       const requestedRoom = roomFromLocation();
       if (requestedRoom && state.rooms.some((room) => room.id === requestedRoom)) {

@@ -5683,6 +5683,31 @@ test('permanent room removal requires accurate confirmation and only disappears 
   assert.equal(ui.posts().length, 2);
 });
 
+test('a deletion still being cleaned up is announced once, not on every poll or on the new-task page', async () => {
+  // Catches: the 3 s poll re-showing "正在停止任务并永久删除…" forever, including over a new task
+  // (九烛 room 4d6bcf4b, 2026-11-29), and a stuck cleanup reading as "in progress".
+  const saved = snapshot({ status: 'ready_for_user' }); const rooms = [saved.room]; let operation;
+  const ui = await browser({ rooms, saved, roomLifecycleSupport: true, route(request) {
+    if (request.path.endsWith('/lifecycle')) { operation = lifecycleEnvelope('remove'); operation.lifecycle_operation.request_id = request.body.request_id; return operation; }
+    if (request.path.startsWith('/api/room-lifecycle-operations/')) return operation;
+  } });
+  lifecycleButton(ui.get('room-lifecycle-actions'), { kind: 'rooms', id: roomId, action: 'remove' }).fire('click'); await ui.click('lifecycle-confirm-submit');
+  assert.match(ui.get('room-lifecycle-status').textContent, /正在停止任务并永久删除…/);
+  await ui.click('new-room'); await ui.poll();
+  assert.equal(ui.get('notice').hidden, true, 'an unchanged pending deletion does not reopen the banner on the new-task page');
+  assert.equal(ui.get('notice').textContent, '');
+  await ui.poll(); assert.equal(ui.get('notice').hidden, true);
+  operation.lifecycle_operation.error = 'native_sessions_pending'; await ui.poll();
+  assert.equal(ui.get('notice').hidden, false, 'a changed state is announced once');
+  assert.equal(ui.get('notice').textContent, '永久删除还没完成：伙伴的本机会话记录还没清理完。豆窝会继续重试。');
+  await ui.poll(); await ui.poll();
+  assert.equal(ui.get('notice').hidden, true, 'the same stuck state is not announced again'); assert.equal(ui.get('notice').textContent, '');
+  assert.match(ui.get('room-lifecycle-status').textContent, /永久删除还没完成：伙伴的本机会话记录还没清理完。豆窝会继续重试。/, 'the task list keeps the state visible');
+  operation.lifecycle_operation.status = 'completed'; operation.lifecycle_operation.error = null; operation.deleted = true; rooms.length = 0; await ui.poll();
+  assert.equal(ui.get('notice').textContent, '任务已永久删除。'); assert.equal(ui.get('rooms').children.length, 0);
+  assert.equal(ui.get('room-lifecycle-status').hidden, true); assert.equal(ui.posts().length, 1);
+});
+
 test('legacy removed rooms remain an explicit dynamic review without automatic deletion or a third normal filter', async () => {
   const saved = snapshot({ status: 'ready_for_user' }); saved.room.lifecycle_state = 'removed';
   const ui = await browser({ rooms: [saved.room], saved, roomLifecycleSupport: true });
