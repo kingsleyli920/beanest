@@ -331,7 +331,7 @@ const state = {
   exportBusy: false, exportMessage: '', exportRoom: null,
   forkSource: null,
   codeStatusSupported: false, codeStatusEntries: new Map(), codeStatusRendered: null, mediaSupported: false, media: null, mediaHistoryChoices: new Map(), reader: null, materialsRoom: null, runtimeOptions: null, runtimeSettings: null, runtimeScope: null, runtimeDraftDirty: false, runtimePermissionExplicit: false, workModeDraftDirty: false, runtimeDraftToken: null, workModeDraftToken: null, runtimeLoading: false, runtimeRefreshId: null, runtimeMessage: '', runtimePopoverOpen: false, runtimePopoverTrigger: null, runtimePartner: null,
-  executionPolicySupported: false, continuousObjectiveSupported: false, naturalContinuationSupported: false, naturalRuntimeSupported: false, roomPagingKnown: false, roomPagingSupported: false, transportLimits: null,
+  executionPolicySupported: false, continuousObjectiveSupported: false, naturalContinuationSupported: false, naturalRuntimeSupported: false, roomPagingKnown: false, locationRestoreDeferred: false, roomPagingSupported: false, transportLimits: null,
   deliveryLimit: 256, deliveryScope: '',
   drafts: new Map(), roomNodes: new Map(), eventNodes: new Map(), progressNodes: new Map(),
   renderedRoom: null, jobsFingerprint: '', collaborationFingerprint: '', unseen: 0,
@@ -3379,9 +3379,12 @@ function showNotice(message = '', type = '', evidence = message) {
   state.noticeReadFailure = false;
   renderDismissibleNotice($('notice'), message, type, JSON.stringify(['notice', type, evidence]), 'dismiss-notice');
 }
+// The request never produced an answer from the service. Such a failure says
+// nothing about the record it asked for.
+const transportFailureCodes = new Set(['request_timeout', 'local_service_unavailable', 'response_unreadable']);
 function showReadFailure(error) {
   showNotice(error.message, 'error', error.code || error.message);
-  state.noticeReadFailure = ['request_timeout', 'local_service_unavailable', 'response_unreadable'].includes(error.code);
+  state.noticeReadFailure = transportFailureCodes.has(error.code);
 }
 function quotaActionErrorResolved(error) {
   if (!quotaBlockCodes.has(error.code)) return false;
@@ -4221,7 +4224,7 @@ async function checkPartnerOperation(intent) {
     }
     await applyPartnerOperationResult(result, intent);
   } catch (error) {
-    if (error.code && !error.uncertain && error.code !== 'partner_lifecycle_operation_not_found') { intent.error = error.code; if (intent.status === 'unknown') intent.status = 'failed'; }
+    if (error.code && !error.uncertain && !transportFailureCodes.has(error.code) && error.code !== 'partner_lifecycle_operation_not_found') { intent.error = error.code; if (intent.status === 'unknown') intent.status = 'failed'; }
     managerNotice(error.message || t("伙伴操作结果尚未确认，已有记录保留。"), true);
   } finally { state.partnerOperationChecks.delete(intent.request_id); rememberLifecycleOperations(); renderGlobalPartners(); renderControls(); }
 }
@@ -6893,6 +6896,7 @@ async function refresh({ initial = false, restoreSelection = false } = {}) {
     else if (!state.roomPagingKnown) {
       // A failed capability read is not evidence that this server needs the
       // legacy full-history endpoint. The next poll can negotiate and restore.
+      state.locationRestoreDeferred = state.locationRestoreDeferred || initial || restoreSelection;
       setConnection(false); showReadFailure(status.reason); return;
     }
     const results = [status, ...await Promise.allSettled([api(state.roomPagingSupported ? '/api/rooms?view=compact' : '/api/rooms'), api(workspaceApi.projects), api(state.roomPagingSupported ? `${workspaceApi.partners}?view=compact` : workspaceApi.partners), ...(selected ? [readRoomSnapshot(selected)] : [])])];
@@ -6948,7 +6952,9 @@ async function refresh({ initial = false, restoreSelection = false } = {}) {
     else if (discoveryError) showNotice(discoveryError, 'error');
     else if (status.status === 'fulfilled' && status.value.background_error) showNotice(executionMessage(status.value.background_error), 'error', status.value.background_error);
     else if (!state.pending || state.noticeReadFailure) showNotice();
-    if ((initial || restoreSelection || roomFromLocation()) && !state.selected && list.status === 'fulfilled' && Array.isArray(list.value.rooms)) {
+    // A room read that failed is retried by the user's refresh, not by every poll.
+    if ((initial || restoreSelection || state.locationRestoreDeferred) && !state.selected && list.status === 'fulfilled' && Array.isArray(list.value.rooms)) {
+      state.locationRestoreDeferred = false;
       const hash = window.location?.hash || '';
       const requestedRoom = roomFromLocation();
       if (requestedRoom && state.rooms.some((room) => room.id === requestedRoom)) {
