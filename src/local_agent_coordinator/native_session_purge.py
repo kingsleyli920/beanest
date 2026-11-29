@@ -251,6 +251,22 @@ def _claude_project(home, cwd):
     return home / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', cwd)
 
 
+def _empty_auto_memory(descriptor):
+    """Whether the project's memory/ is the empty folder Claude Code creates.
+
+    Claude Code 2.1.3xx adds it to every project. Notes inside it, a file or
+    a symlink in its place are someone's data and are never treated as empty.
+    """
+    info = os.stat('memory', dir_fd=descriptor, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    memory = os.open('memory', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+    try:
+        return not os.listdir(memory)
+    finally:
+        os.close(memory)
+
+
 def _audit_claude_companion(project, sid, target):
     """Audit only a validated main session's exact companion namespace.
 
@@ -356,7 +372,12 @@ def purge_native_sessions(runtime_root, workspace_root, room_id, targets, *, cod
                         except FileNotFoundError:
                             continue
                         try:
-                            remaining_project_state = remaining_project_state or bool(os.listdir(descriptor))
+                            # The transcript is already gone. An empty memory/
+                            # is Claude Code's own leftover, not a sign that
+                            # this session still has state to account for.
+                            remaining_project_state = remaining_project_state or any(
+                                name != 'memory' or not _empty_auto_memory(descriptor)
+                                for name in os.listdir(descriptor))
                         finally:
                             os.close(descriptor)
                         continue
@@ -418,15 +439,8 @@ def purge_native_sessions(runtime_root, workspace_root, room_id, targets, *, cod
                                 # folder in every project; the official purge
                                 # removes it with the project. Notes inside it
                                 # are not ours to grant.
-                                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                                if not stat.S_ISDIR(info.st_mode):
+                                if not _empty_auto_memory(descriptor):
                                     raise _Pending('session_project_contents_unconfirmed')
-                                memory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
-                                try:
-                                    if os.listdir(memory):
-                                        raise _Pending('session_project_contents_unconfirmed')
-                                finally:
-                                    os.close(memory)
                                 continue
                             if not name.endswith('.jsonl'):
                                 if re.fullmatch(r'[0-9a-f-]{36}', name):

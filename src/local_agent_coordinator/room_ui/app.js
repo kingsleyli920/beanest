@@ -4012,13 +4012,16 @@ function acceptLifecycleOperations(operations) {
   if (Array.isArray(operations)) for (const operation of operations) acceptLifecycleOperation(operation);
 }
 function lifecycleOperationText(operation) {
+  const reasons = { team_cleanup_unconfirmed: t("执行清理尚未确认"), purge_files_incomplete: t("文件清理未完成"),
+    purge_workspace_busy: t("工作副本仍在使用"), purge_source_in_use: t("仍有任务依赖这份记录"),
+    purge_dependency_unconfirmed: t("关联资料尚未核对"), purge_reference_conflict: t("关联资料存在冲突"), storage_unavailable: t("本地存储暂不可用"),
+    native_sessions_pending: t("伙伴的本机会话记录还没清理完") };
   if (operation.status === 'pending' && operation.action === 'restore') return t("正在恢复任务…");
+  // A started deletion that hit a problem stays pending while the service retries; say so instead of "in progress".
+  if (operation.status === 'pending' && operation.action === 'remove' && operation.error) return t("永久删除还没完成：{p0}。豆窝会继续重试。", { p0: reasons[operation.error] || t("本地整理遇到问题") });
   if (operation.status === 'pending') return operation.action === 'remove' ? t("正在停止任务并永久删除…") : t("正在停止任务并归档…");
   if (operation.status === 'unknown') return t("操作结果尚未确认，记录仍保留。");
   if (operation.status === 'failed') {
-    const reasons = { team_cleanup_unconfirmed: t("执行清理尚未确认"), purge_files_incomplete: t("文件清理未完成"),
-      purge_workspace_busy: t("工作副本仍在使用"), purge_source_in_use: t("仍有任务依赖这份记录"),
-      purge_dependency_unconfirmed: t("关联资料尚未核对"), purge_reference_conflict: t("关联资料存在冲突"), storage_unavailable: t("本地存储暂不可用") };
     const reason = reasons[operation.error] || t("本地整理遇到问题");
     return operation.action === 'remove' ? t("永久删除未完成：{p0}。记录仍保留。", { p0: reason }) : t("整理未完成：{p0}。记录仍保留。", { p0: reason });
   }
@@ -4057,12 +4060,16 @@ function applyLifecycleResult(result, expected = null) {
       || result.deleted === true && (operation.action !== 'remove' || operation.status !== 'completed')) {
     throw new RequestError(t("永久删除结果尚未确认。"));
   }
+  // The 3 s poll re-reads the same operation. Announce a state once; the
+  // task list keeps showing it, and a closed banner must not come back.
+  const previous = state.lifecycleOperations.get(operation.room_id);
+  const announced = previous?.id === operation.id && lifecycleOperationText(previous) === lifecycleOperationText(operation);
   setConnection(true); acceptLifecycleOperation(operation);
   if (operation.status !== 'failed') parkIntervenedRequest(result.room_id);
   if (result.deleted === true && operation.status === 'completed' && operation.action === 'remove') {
     forgetDeletedRoom(result.room_id);
   } else if (result.room?.id === state.selected && Array.isArray(result.events) && Array.isArray(result.members)) applySnapshot(result);
-  showNotice(lifecycleOperationText(operation), operation.status === 'failed' ? 'error' : '');
+  if (!announced) showNotice(lifecycleOperationText(operation), operation.status === 'failed' ? 'error' : '');
 }
 async function mutateRoomLifecycle(id, action) {
   if (['pending', 'unknown'].includes(state.lifecycleOperations.get(id)?.status)) return;
