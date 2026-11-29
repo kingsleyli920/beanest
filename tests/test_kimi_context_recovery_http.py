@@ -362,6 +362,49 @@ class KimiContextRecoveryHTTPTests(unittest.TestCase):
         self.assertIn('kimi', final['objective']['retired_partners'])
         self.assertEqual(final['objective']['status'], 'complete', final['team'])
 
+    def test_a_partner_whose_quota_came_back_while_nobody_looked_joins_the_run_that_continues_the_work(self):
+        # Catches the real 九烛 room on 2026-11-29: Claude had been retired for quota 35 hours earlier, the app
+        # was restarted, and the continued run kept Claude out because the partner directory had not been asked
+        # since. It was only restored after the first call ended, seconds after the tasks had been handed out.
+        from unittest.mock import AsyncMock, patch
+        fixture = self.fixture()
+        stopped = fixture.stopped_context_run()
+        with fixture.service.store._connection(write=True) as db:
+            db.execute("UPDATE objectives SET retired_json=? WHERE id=?", (json.dumps({'kimi': {
+                'reason': 'agent_quota_exhausted', 'at': 1.0, 'cleanup_confirmed': True}}), stopped['objective']['id']))
+        original, asked = fixture.partners.get, []
+        def get(provider):
+            value = original(provider)
+            if provider == 'kimi':
+                # Stale until asked: selectable, but not known to be available.
+                state = ({'state': 'available', 'selectable': True, 'reason': None, 'stale': False}
+                         if any('kimi' in ids for ids in asked) else
+                         {'state': 'unknown', 'selectable': True, 'reason': 'quota_unknown', 'stale': True})
+                value = {**value, 'availability': {**value['availability'], **state}}
+            return value
+        async def refresh(partner_ids=None):
+            asked.append(sorted(partner_ids or ['kimi']))
+        fixture.t3_calls.append({'job_id': None})
+        with patch.object(fixture.partners, 'get', side_effect=get), \
+                patch.object(fixture.partners, 'refresh_availability', AsyncMock(side_effect=refresh)):
+            code, value = fixture.continue_http(fixture.read())
+            self.assertEqual(code, 200, value)
+            final = fixture.settled()
+        self.assertIn(['kimi'], asked, 'the partner kept out for quota is asked about by itself')
+        self.assertNotEqual(final['current_run']['id'], stopped['current_run']['id'])
+        self.assertNotIn('kimi', final['objective']['retired_partners'])
+        started = next(event for event in final['events'] if event['kind'] == 'run_started'
+                       and event['run_id'] == final['current_run']['id'])
+        restored = [event for event in final['events'] if event['kind'] == 'partner_quota_recovered'
+                    and event['seq'] > started['seq']]
+        self.assertEqual(restored, [], 'it is in the run from the start, not put back after a call ends')
+        first_finish = min(event['seq'] for event in final['events'] if event['kind'] == 'job_finished'
+                           and event['seq'] > started['seq'])
+        self.assertTrue(any(event['kind'] == 'job_claimed' and event['sender'] == 'kimi'
+                            and started['seq'] < event['seq'] < first_finish for event in final['events']),
+                        'it takes work before any call of the new run has ended')
+        self.assertEqual(final['objective']['status'], 'complete', final['team'])
+
     def test_other_auth403_is_not_a_context_recovery_authority(self):
         # Catches any other 403 being attested as a context-limit failure (a
         # handoff that tells the partners why the old session ended), and the

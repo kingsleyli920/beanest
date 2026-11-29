@@ -2402,6 +2402,12 @@ class RoomService(RoomPromptMixin):
             out_of_quota = [provider for provider, entry in retired.items() if partner_of(provider) == provider
                             and entry.get("reason") in {"agent_quota_exhausted", "subscription_limit_reached"}]
             if self.partner_manager is not None:
+                if out_of_quota and self.invoke is None:
+                    # What the directory holds may predate a reset: the app was closed, or
+                    # nothing has asked since the partner left. Ask now, so a partner whose
+                    # quota is back is in this run from its first task, not put back after
+                    # the first call ends and the tasks are already handed out.
+                    await self.partner_manager.refresh_availability(out_of_quota)
                 quota_back = sorted(set(self._recovered_quota_members(snapshot)) | set(quota_returned or ()))
             else:
                 quota_back = []
