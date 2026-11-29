@@ -376,6 +376,44 @@ class NativeWorkspaceTests(unittest.TestCase):
         change = collect_changes(project, synced, ["own.py"], resolved_conflicts=["own.py"])["files"][0]
         self.assertEqual(change["previous_sha256"], incoming[1]["files"][0]["sha256"])
 
+    def test_a_stale_private_copy_outside_the_task_is_settled_by_taking_the_shared_bytes(self):
+        # Catches: a partner's old draft of a file another partner later published stayed a
+        # conflict for days (九烛 room 4208b905, sprite-quality report), because only a task
+        # that owned the path could settle it. The prompt tells the partner to take the shared
+        # bytes in any call; this pins that doing so needs no ownership and clears the record.
+        source = self.export("source", {"other.py": "untouched\n"})
+        receipt = self.prepare(source)
+        project = Path(receipt["project"])
+        (project / "report.html").write_text("my first draft\n")
+        incoming = self.export("incoming", {"other.py": "untouched\n", "report.html": "a peer's reworked report\n"})
+        synced = sync_workspace(project, receipt, *incoming)
+        self.assertEqual([(item["kind"], item["path"], item["baseline_sha256"]) for item in synced["conflicts"]],
+                         [("concurrent_changes", "report.html", None)])
+        stuck = collect_changes(project, synced, [])
+        self.assertEqual(stuck["blocked"], [{"path": "report.html", "reason": "native_path_not_owned"}])
+        (project / "report.html").write_bytes(Path(synced["conflicts"][0]["incoming_path"]).read_bytes())
+        settled = collect_changes(project, synced, [])
+        self.assertEqual(settled["blocked"], [])
+        self.assertEqual(settled["files"], [])
+        again = sync_workspace(project, synced, *incoming)
+        self.assertEqual(again["conflicts"], [])
+        self.assertEqual((project / "report.html").read_text(), "a peer's reworked report\n")
+
+    def test_a_stale_private_copy_of_a_file_the_shared_version_dropped_is_settled_by_removing_it(self):
+        # The same decision when the shared version no longer has the file: there is no
+        # incoming copy to take, so the partner removes its own.
+        source = self.export("source", {"other.py": "untouched\n", "report.html": "published\n"})
+        receipt = self.prepare(source)
+        project = Path(receipt["project"])
+        (project / "report.html").write_text("my private edit\n")
+        incoming = self.export("incoming", {"other.py": "untouched\n"})
+        synced = sync_workspace(project, receipt, *incoming)
+        self.assertEqual([item["path"] for item in synced["conflicts"]], ["report.html"])
+        self.assertNotIn("incoming_path", synced["conflicts"][0])
+        (project / "report.html").unlink()
+        self.assertEqual(collect_changes(project, synced, [])["blocked"], [])
+        self.assertEqual(sync_workspace(project, synced, *incoming)["conflicts"], [])
+
     def test_replacing_known_binary_with_text_is_collected_as_text(self):
         # Catches a binary-to-text rewrite of an owned file still being refused.
         source = self.export("source", {"asset.bin": b"\x00\xff"})

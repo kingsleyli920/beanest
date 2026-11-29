@@ -778,7 +778,9 @@ def sync_workspace(workspace, previous_manifest, source_directory, source_manife
     result = dict(previous)
     conflicts = {item["path"]: item for item in previous_manifest.get("conflicts", [])}
     context = _directory(root.parent / "handoff") / ("sync-" + str(uuid4()))
-    for name in sorted(set(previous) | set(incoming)):
+    # A conflict over a file the shared version dropped is in neither manifest any more;
+    # it is still looked at, so that removing the private copy settles it.
+    for name in sorted(set(previous) | set(incoming) | set(conflicts)):
         _cancelled(cancelled)
         before, wanted = previous.get(name), incoming.get(name)
         before_sha = before["sha256"] if before else None
