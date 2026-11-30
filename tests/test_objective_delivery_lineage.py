@@ -68,6 +68,34 @@ class ObjectiveDeliveryLineageTests(unittest.TestCase):
                 self.store._team.carry_unfinished(db, room, previous, target)
         return target, self.current(room)[1]
 
+    def test_carrying_a_board_whose_every_task_is_accepted_does_not_ask_the_user(self):
+        # Catches the real 九烛 room on 2026-11-29: the app was restarted right after the last task of a
+        # stage was accepted, the continue carried that finished board, and the room showed "needs your
+        # decision" until the next service pass moved the stage on a few seconds later.
+        self.evidence("first.md", "first\n", task="T1")
+        self.evidence("second.md", "second\n", task="T2")
+        target, _ = self.next_objective()
+        with self.store._connection(write=True) as db:
+            self.store._settle(db, self.room)
+            phase = db.execute("SELECT phase FROM teams WHERE room_id=?", (self.room,)).fetchone()[0]
+            carried = [row[0] for row in db.execute("SELECT status FROM shared_tasks WHERE room_id=? AND run_id=? ORDER BY id",
+                                                    (self.room, target))]
+        snapshot = self.store.snapshot(self.room)
+        self.assertEqual(carried, ["accepted", "accepted"], "the finished board is still carried as it was")
+        self.assertEqual(phase, "ready_for_user")
+        self.assertNotEqual(snapshot["room"]["status"], "needs_user")
+        self.assertFalse(any(event["kind"] == "room_status" and event.get("status") == "needs_user"
+                             for event in snapshot["events"]))
+
+    def test_carrying_a_board_with_work_left_still_starts_working(self):
+        # The other side: one task still open keeps the carried round working.
+        self.evidence("first.md", "first\n", task="T1")
+        self.evidence("second.md", "second\n", task="T2", status="open")
+        target, _ = self.next_objective()
+        with self.store._connection(write=True) as db:
+            phase = db.execute("SELECT phase FROM teams WHERE room_id=?", (self.room,)).fetchone()[0]
+        self.assertEqual(phase, "working")
+
     def set_continuation(self, objective, value):
         with self.store._connection(write=True) as db:
             db.execute("UPDATE objectives SET continuation_json=? WHERE id=?", (json.dumps(value), objective))

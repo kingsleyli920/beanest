@@ -569,7 +569,12 @@ class TeamStore:
             columns = list(values)
             db.execute("INSERT INTO shared_tasks(" + ",".join(columns) + ") VALUES (" +
                        ",".join("?" for _ in columns) + ")", [values[key] for key in columns])
-        db.execute("UPDATE teams SET phase=? WHERE room_id=?", ("working" if tasks else "planning", room_id))
+        # A board whose every task is already delivered has nothing to work on: the round is done,
+        # as the next reconcile would find. Saying so now keeps the room from reading as waiting
+        # on the user until then.
+        carried = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=?", (room_id, target_run_id)).fetchall()
+        phase = "planning" if not tasks else "ready_for_user" if all(task_settled(task) for task in carried) else "working"
+        db.execute("UPDATE teams SET phase=? WHERE room_id=?", (phase, room_id))
         db.execute("UPDATE team_members SET planned=?,plan_ready_revision=? WHERE room_id=?",
                    (1 if tasks else 0, 0 if tasks else -1, room_id))
         objective = self.objectives.current(db, room_id)
