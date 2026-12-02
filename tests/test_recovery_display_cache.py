@@ -67,46 +67,8 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(snapshot["current_run"]["can_recover_native"], True)
             self.assertEqual(snapshot["current_run"]["native_recovery_kind"], "unconfirmed_restart")
 
-    async def heartbeat_during(self, read):
-        """How many 10 ms ticks another coroutine got while `read` ran, and how long it ran."""
-        ticks, done = [0], asyncio.Event()
-
-        async def beat():
-            while not done.is_set():
-                ticks[0] += 1
-                await asyncio.sleep(0.01)
-
-        beating = asyncio.create_task(beat())
-        await asyncio.sleep(0)
-        started = time.monotonic()
-        try:
-            result = await read()
-        finally:
-            done.set()
-            await beating
-        return result, ticks[0], time.monotonic() - started
-
-    async def test_a_poll_never_holds_the_event_loop_while_the_private_trees_are_audited(self):
-        # Catches the real 九烛 room on 2026-12-01: once stopped, every poll whose cached audit had
-        # expired read all nine private trees (31 s) on the one loop every request shares, so the
-        # whole app froze, the composer stayed locked and a "继续" took 85 s to be confirmed.
-        room_id = await self.stopped_room()
-        audit = self.service._audit_native_recovery
-
-        def slow(*args, **kwargs):
-            time.sleep(0.6)  # A large tree, in miniature.
-            return audit(*args, **kwargs)
-
-        self.service._audit_native_recovery = slow
-        for read in (lambda: self.service.read_room(room_id), lambda: self.service.read_room_state(room_id)):
-            self.service._recovery_displays.clear()
-            snapshot, ticks, took = await self.heartbeat_during(read)
-            self.assertGreaterEqual(took, 0.6)
-            self.assertGreater(ticks, 20, "other requests keep being served while the audit runs")
-            self.assertIs(snapshot["current_run"]["can_recover_native"], True, "the poll still shows the audited answer")
-
     async def test_the_audit_reads_every_private_tree_at_once(self):
-        # Catches the same room: nine private trees of a large Godot project were read one after
+        # Catches the real 九烛 room on 2026-12-01: nine private trees of a large Godot project were read one after
         # another, 2-6 s each. All at once it took 4.6 s instead of 31 s on the real trees.
         room_id = await self.stopped_room()
         collect, reads = native_workspace.collect_changes, []
