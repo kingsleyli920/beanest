@@ -41,7 +41,7 @@ app.setName(APP_NAME);
 app.commandLine.appendSwitch('force-renderer-accessibility');
 if (!app.requestSingleInstanceLock()) app.exit(0);
 app.on('second-instance', () => {
-  if (mainWindow) presentWindow(mainWindow);
+  reopenWindow();
 });
 
 function presentWindow(window) {
@@ -57,8 +57,15 @@ function presentWindow(window) {
 }
 
 app.on('activate', () => {
-  if (mainWindow && !mainWindow.isDestroyed()) presentWindow(mainWindow);
+  reopenWindow();
 });
+
+// The window can be closed while Beanest keeps working (see window-all-closed);
+// the Dock icon or another launch brings it back on the same running service.
+function reopenWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) presentWindow(mainWindow);
+  else if (serverUrl && !quitting) void openWindow(serverUrl).catch(() => {});
+}
 
 function runtimeDirectory() {
   const dir = runtimeDirectoryFor(installation, dataPath);
@@ -222,4 +229,9 @@ app.on('before-quit', (event) => {
   }).finally(() => app.quit());
 });
 
-app.on('window-all-closed', () => app.quit());
+// Closing the window on a Mac leaves the app running, as Mac apps do: a task in
+// progress carries on instead of being stopped by a click on the close button.
+// Quit (Cmd-Q or the menu) still stops the service through before-quit.
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
