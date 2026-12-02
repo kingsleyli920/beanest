@@ -202,7 +202,9 @@ class KimiQuotaProcessTests(unittest.IsolatedAsyncioTestCase):
         other = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time;time.sleep(30)", start_new_session=True)
         try:
             with patch.object(adapters, "find_kimi", return_value=self.program("hang")):
-                result = await kimi_usage.account_status(self.root, timeout=.3)
+                # Long enough for the fake Kimi to start and record its pid on a busy machine (0.3 s
+                # failed 3 of 4 runs at load ~80); its usage request still hangs 30 s, so this times out.
+                result = await kimi_usage.account_status(self.root, timeout=3)
                 self.assertEqual(result["quota"]["windows"], [])
                 self.assert_gone()
                 (self.root / "usage-started").unlink(missing_ok=True)

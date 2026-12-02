@@ -151,6 +151,66 @@ class NativeShutdownRetainedWorkTests(unittest.IsolatedAsyncioTestCase):
         (tree / "outside.py").write_text("Unowned.\n")
         self.assertEqual(self.service._audit_cut_off_work(self.room_id), [])
 
+    async def test_quitting_after_the_last_task_is_accepted_resumes_without_asking_the_user(self):
+        # Guards the fix for the real 九烛 room on 2026-11-29 (a continue that carried a finished board
+        # read "needs your decision" for a few seconds; caught by
+        # test_carrying_a_board_whose_every_task_is_accepted_does_not_ask_the_user). The carried round
+        # now starts as already delivered; this checks that such a round still moves on to its stage
+        # summary and finishes by itself after the app is quit mid-summary, and never asks the user.
+        held = asyncio.Event()
+
+        async def handler(agent, context, cwd):
+            phase, board, task = context["job"]["job_phase"], context["team"], context["task"]
+            if phase in {"plan", "coordinate"}:
+                commands = []
+                if not board["tasks"] and agent == board["plan_author"]:
+                    commands.extend([proposal("T1", paths=["main.py"]), proposal("T2", paths=["notes.md"])])
+                own = {"claude": "T1", "codex": "T2"}.get(agent)
+                if own and (commands or any(item["id"] == own and item["owner"] is None for item in board["tasks"])):
+                    commands.append({"type": "claim", "task_id": own})
+                return native_reply(context, commands + [{"type": "plan_ready"}])
+            if phase == "work":
+                path = "main.py" if task["id"] == "T1" else "notes.md"
+                (cwd / path).write_text(task["id"] + " done\n")
+                return native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Done."}])
+            if phase == "review":
+                return native_reply(context, [{"type": "review", "task_id": task["id"], "verdict": "accept",
+                                               "reason": "Read the exact published file."}])
+            if phase == "checkpoint" and not held.is_set():
+                held.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError as error:
+                    identity = next(member["session_id"] for member in self.service.store.snapshot(self.room_id)["members"]
+                                    if member["id"] == agent)
+                    receipt = self.service.workspace.parent / "native-receipts" / self.room_id / (str(uuid4()) + ".jsonl")
+                    receipt.parent.mkdir(parents=True, exist_ok=True)
+                    receipt.write_text(json.dumps({"channel": "stdout", "data": {"type": "thread.started", "thread_id": identity}}) + "\n")
+                    error.native_execution = {"permission": "workspace_write", "tool_calls": 0, "tool_results": 0,
+                        "side_effects_possible": False, "cleanup_confirmed": True, "exit_code": -15, "receipt_path": str(receipt)}
+                    raise
+            return self.handler(agent, context, cwd)
+
+        self.fake.handler = handler
+        created = await self.service.create_room("Update the value and the notes.", "claude", str(uuid4()),
+            mode="native_project", project_id=self.registration["project"]["id"], participants=["claude", "codex"],
+            work_mode="build", runtime_settings={"permission": "workspace_write", "members": {}},
+            execution_policy={"mode": "autonomous"})
+        self.room_id = created["room"]["id"]
+        await asyncio.wait_for(held.wait(), 10)
+        before = await self.service.read_room(self.room_id)
+        self.assertEqual([task["status"] for task in before["team"]["tasks"]], ["accepted", "accepted"])
+        await self.service.shutdown()
+        self.service = self.make_service()
+        last = max(event["seq"] for event in (await self.service.read_room(self.room_id))["events"])
+
+        final = await self.host_continue(self.room_id)
+        after = [event for event in final["events"] if event["seq"] > last]
+        self.assertTrue(any(event["kind"] == "objective_work_carried" for event in after), [e["kind"] for e in after])
+        self.assertEqual([event for event in after if event["kind"] == "room_status" and event.get("status") == "needs_user"], [],
+                         "the room never asks the user while the finished board moves on")
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+
 
 if __name__ == "__main__":
     unittest.main()
