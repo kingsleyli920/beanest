@@ -401,6 +401,16 @@ def _response(text: str, provider: str, members: tuple[str, ...] = (), *, projec
     return result
 
 
+def _collect_in_parallel(reads):
+    """Run independent reads at once: {key: read} -> {key: callable returning its result or raising its error}."""
+    if not reads:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(8, len(reads)), thread_name_prefix="private-tree-read") as pool:
+        futures = {key: pool.submit(read) for key, read in reads.items()}
+    return {key: future.result for key, future in futures.items()}
+
+
 def _sessions(snapshot):
     """Every identity with a session and a private workspace: the partners and their parallel sessions."""
     return [*snapshot["members"], *snapshot.get("parallel_sessions", ())]
@@ -1526,6 +1536,13 @@ class RoomService(RoomPromptMixin):
                                                       allow_new_text_files=mode == "text_artifacts")
         return self._projects[room_id]
 
+    async def _read_off_loop(self, room_id, **options):
+        """_snapshot on a worker thread. Every request shares the event loop, and
+        a stopped native room's snapshot audits each private tree (seconds for
+        a large project): run on the loop, it froze the whole app meanwhile.
+        _snapshot only reads, and each store call opens its own connection."""
+        return await asyncio.to_thread(self._snapshot, room_id, **options)
+
     def _snapshot(self, room_id, *, list_view=False, poll=False, metadata_only=False):
         """poll=True only for display reads: can_recover_native may then come
         from _recovery_display's cached audit. Every action keeps poll=False."""
@@ -2368,7 +2385,7 @@ class RoomService(RoomPromptMixin):
         async with self._run_controls.setdefault(room_id, asyncio.Lock()):
             if self._continuation_seen(room_id, "recover-native", request_id, parameters, _request_identity):
                 return self._snapshot(room_id)
-            snapshot = self._snapshot(room_id)
+            snapshot = await self._read_off_loop(room_id)
             current = self._expected_run(snapshot, run_id, revision, digest)
             directed_followup = (user_message is not None and _message_target not in {"all", "both"}
                 and snapshot["team"]["phase"] in {"stopped", "unknown", "interrupted"})
@@ -2869,8 +2886,23 @@ class RoomService(RoomPromptMixin):
         # left outside every task's paths is reported to the next run, where
         # its owner keeps or restores it. Nothing is published by this audit.
         abandoning, unowned = bool(requirements.get("unconfirmed_restart")), []
-        for member in _sessions(snapshot):
-            state = self.store.native_workspace(snapshot["room"]["id"], member["id"])
+        sessions = _sessions(snapshot)
+        states = {member["id"]: self.store.native_workspace(snapshot["room"]["id"], member["id"]) for member in sessions}
+
+        def scope(member):
+            state, retained = states[member["id"]], retained_by_provider.get(member["id"])
+            archive = state.get("partial_archive")
+            return (retained["write_paths"] if retained and member["id"] == retained["provider"]
+                    else archive["paths"] if archive else board.get("paths", {}).get(member["id"], []))
+
+        # Each private tree is read on its own (a large project takes seconds per tree), so all of
+        # them are read at once. What each read found, or the error it raised, is then judged below
+        # exactly where and in the order the sequential read did.
+        collected = _collect_in_parallel({member["id"]: (lambda member=member: native_workspace.collect_changes(
+            states[member["id"]]["project"], states[member["id"]], scope(member), resolved_conflicts=[]))
+            for member in sessions if states[member["id"]] is not None})
+        for member in sessions:
+            state = states[member["id"]]
             retained = retained_by_provider.get(member["id"])
             if state is None:
                 if member["id"] in called:
@@ -2880,9 +2912,8 @@ class RoomService(RoomPromptMixin):
                 continue
             try:
                 archive = state.get("partial_archive")
-                allowed = (retained["write_paths"] if retained and member["id"] == retained["provider"]
-                           else archive["paths"] if archive else board.get("paths", {}).get(member["id"], []))
-                changes = native_workspace.collect_changes(state["project"], state, allowed, resolved_conflicts=[])
+                allowed = scope(member)
+                changes = collected[member["id"]]()
             except (native_workspace.NativeWorkspaceError, OSError, ValueError):
                 if not abandoning:
                     raise RoomError("native_recovery_unpublished_changes") from None
@@ -4124,7 +4155,7 @@ class RoomService(RoomPromptMixin):
 
     async def read_room(self, room_id):
         self._available()
-        return self._snapshot(room_id, poll=True)
+        return await self._read_off_loop(room_id, poll=True)
 
     async def read_native_changes(self, room_id, *, workspace_id, path):
         if self._closed:
@@ -4170,7 +4201,7 @@ class RoomService(RoomPromptMixin):
 
     async def read_room_state(self, room_id):
         self._available()
-        snapshot = self._snapshot(room_id, poll=True, metadata_only=True)
+        snapshot = await self._read_off_loop(room_id, poll=True, metadata_only=True)
         # However long the room has run, its state is returned whole: a size
         # limit here would leave a long room impossible to open.
         return room_projection.room_state(snapshot, self.store.job_roles(room_id), self._native_permission)
@@ -4186,7 +4217,7 @@ class RoomService(RoomPromptMixin):
         return self.store.read_text(room_id, reference)
 
     async def read_room_job(self, room_id, job_id):
-        snapshot = self._snapshot(room_id, poll=True, metadata_only=True)
+        snapshot = await self._read_off_loop(room_id, poll=True, metadata_only=True)
         if not any(job["id"] == job_id for job in snapshot["jobs"]):
             raise RoomError("text_reference_not_found")
         projected = room_projection.room_state(snapshot, self.store.job_roles(room_id), self._native_permission, job_ids={job_id})
@@ -4671,7 +4702,7 @@ class RoomService(RoomPromptMixin):
 
     async def _send_message(self, room_id, text, target, request_id, source, intent, binding, update, identity):
         if intent is not None:
-            snapshot = self._snapshot(room_id)
+            snapshot = await self._read_off_loop(room_id)
             continuation = self._natural_continuation(snapshot, target=target)
             if continuation is None or continuation["binding"] != binding:
                 raise RoomError("team_run_conflict")

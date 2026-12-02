@@ -1,10 +1,15 @@
 """Idle polls reuse the private-tree recovery audit; actions never do."""
+import asyncio
 from pathlib import Path
+import threading
+import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import test_native_room_service as native
 import test_native_unconfirmed_restart as unconfirmed
+from local_agent_coordinator import native_workspace
 from local_agent_coordinator.room_store import RoomError, RoomStore
 
 
@@ -61,6 +66,87 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         for snapshot in (first, state, again):
             self.assertIs(snapshot["current_run"]["can_recover_native"], True)
             self.assertEqual(snapshot["current_run"]["native_recovery_kind"], "unconfirmed_restart")
+
+    async def heartbeat_during(self, read):
+        """How many 10 ms ticks another coroutine got while `read` ran, and how long it ran."""
+        ticks, done = [0], asyncio.Event()
+
+        async def beat():
+            while not done.is_set():
+                ticks[0] += 1
+                await asyncio.sleep(0.01)
+
+        beating = asyncio.create_task(beat())
+        await asyncio.sleep(0)
+        started = time.monotonic()
+        try:
+            result = await read()
+        finally:
+            done.set()
+            await beating
+        return result, ticks[0], time.monotonic() - started
+
+    async def test_a_poll_never_holds_the_event_loop_while_the_private_trees_are_audited(self):
+        # Catches the real 九烛 room on 2026-12-01: once stopped, every poll whose cached audit had
+        # expired read all nine private trees (31 s) on the one loop every request shares, so the
+        # whole app froze, the composer stayed locked and a "继续" took 85 s to be confirmed.
+        room_id = await self.stopped_room()
+        audit = self.service._audit_native_recovery
+
+        def slow(*args, **kwargs):
+            time.sleep(0.6)  # A large tree, in miniature.
+            return audit(*args, **kwargs)
+
+        self.service._audit_native_recovery = slow
+        for read in (lambda: self.service.read_room(room_id), lambda: self.service.read_room_state(room_id)):
+            self.service._recovery_displays.clear()
+            snapshot, ticks, took = await self.heartbeat_during(read)
+            self.assertGreaterEqual(took, 0.6)
+            self.assertGreater(ticks, 20, "other requests keep being served while the audit runs")
+            self.assertIs(snapshot["current_run"]["can_recover_native"], True, "the poll still shows the audited answer")
+
+    async def test_the_audit_reads_every_private_tree_at_once(self):
+        # Catches the same room: nine private trees of a large Godot project were read one after
+        # another, 2-6 s each. All at once it took 4.6 s instead of 31 s on the real trees.
+        room_id = await self.stopped_room()
+        collect, reads = native_workspace.collect_changes, []
+
+        def slow(*args, **kwargs):
+            reads.append(threading.current_thread().name)
+            time.sleep(0.5)
+            return collect(*args, **kwargs)
+
+        snapshot = self.service._snapshot(room_id)
+        trees = [member for member in snapshot["members"] if self.service.store.native_workspace(room_id, member["id"])]
+        self.assertGreaterEqual(len(trees), 2)
+        with patch.object(native_workspace, "collect_changes", side_effect=slow):
+            started = time.monotonic()
+            self.service._audit_native_recovery(snapshot)
+            took = time.monotonic() - started
+        self.assertEqual(len(reads), len(trees))
+        self.assertLess(took, 0.5 * len(trees) - 0.2, "the trees are read together, not one after another")
+
+    async def test_a_tree_that_cannot_be_read_is_judged_where_the_sequential_read_judged_it(self):
+        # The parallel read keeps each tree's outcome: a tree whose read fails still refuses the
+        # audit with the same code, and the other trees' reads do not hide it.
+        room_id = await self.stopped_room()
+        snapshot = self.service._snapshot(room_id)
+        failing = next(member["id"] for member in snapshot["members"] if self.service.store.native_workspace(room_id, member["id"]))
+        failing_project = self.service.store.native_workspace(room_id, failing)["project"]
+        collect = native_workspace.collect_changes
+
+        def broken(project, *args, **kwargs):
+            if project == failing_project:
+                raise native_workspace.NativeWorkspaceError("invalid_native_file")
+            return collect(project, *args, **kwargs)
+
+        with patch.object(native_workspace, "collect_changes", side_effect=broken), \
+                patch.object(self.service.store, "native_recovery_requirements",
+                             side_effect=lambda *a, **k: {**RoomStore.native_recovery_requirements(self.service.store, *a, **k),
+                                                          "unconfirmed_restart": None}):
+            with self.assertRaises(RoomError) as raised:
+                self.service._audit_native_recovery(snapshot)
+        self.assertEqual(raised.exception.code, "native_recovery_unpublished_changes")
 
     async def test_new_room_event_reaudits(self):
         # Catches: a key blind to the room's records, so a poll keeps showing a
