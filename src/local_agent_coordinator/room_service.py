@@ -401,6 +401,16 @@ def _response(text: str, provider: str, members: tuple[str, ...] = (), *, projec
     return result
 
 
+def _collect_in_parallel(reads):
+    """Run independent reads at once: {key: read} -> {key: callable returning its result or raising its error}."""
+    if not reads:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(8, len(reads)), thread_name_prefix="private-tree-read") as pool:
+        futures = {key: pool.submit(read) for key, read in reads.items()}
+    return {key: future.result for key, future in futures.items()}
+
+
 def _sessions(snapshot):
     """Every identity with a session and a private workspace: the partners and their parallel sessions."""
     return [*snapshot["members"], *snapshot.get("parallel_sessions", ())]
@@ -2869,8 +2879,23 @@ class RoomService(RoomPromptMixin):
         # left outside every task's paths is reported to the next run, where
         # its owner keeps or restores it. Nothing is published by this audit.
         abandoning, unowned = bool(requirements.get("unconfirmed_restart")), []
-        for member in _sessions(snapshot):
-            state = self.store.native_workspace(snapshot["room"]["id"], member["id"])
+        sessions = _sessions(snapshot)
+        states = {member["id"]: self.store.native_workspace(snapshot["room"]["id"], member["id"]) for member in sessions}
+
+        def scope(member):
+            state, retained = states[member["id"]], retained_by_provider.get(member["id"])
+            archive = state.get("partial_archive")
+            return (retained["write_paths"] if retained and member["id"] == retained["provider"]
+                    else archive["paths"] if archive else board.get("paths", {}).get(member["id"], []))
+
+        # Each private tree is read on its own (a large project takes seconds per tree), so all of
+        # them are read at once. What each read found, or the error it raised, is then judged below
+        # exactly where and in the order the sequential read did.
+        collected = _collect_in_parallel({member["id"]: (lambda member=member: native_workspace.collect_changes(
+            states[member["id"]]["project"], states[member["id"]], scope(member), resolved_conflicts=[]))
+            for member in sessions if states[member["id"]] is not None})
+        for member in sessions:
+            state = states[member["id"]]
             retained = retained_by_provider.get(member["id"])
             if state is None:
                 if member["id"] in called:
@@ -2880,9 +2905,8 @@ class RoomService(RoomPromptMixin):
                 continue
             try:
                 archive = state.get("partial_archive")
-                allowed = (retained["write_paths"] if retained and member["id"] == retained["provider"]
-                           else archive["paths"] if archive else board.get("paths", {}).get(member["id"], []))
-                changes = native_workspace.collect_changes(state["project"], state, allowed, resolved_conflicts=[])
+                allowed = scope(member)
+                changes = collected[member["id"]]()
             except (native_workspace.NativeWorkspaceError, OSError, ValueError):
                 if not abandoning:
                     raise RoomError("native_recovery_unpublished_changes") from None
