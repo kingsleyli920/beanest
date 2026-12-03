@@ -28,18 +28,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
 import tempfile
-import time
-from uuid import uuid4
 
-from . import adapters, api_models, job_progress
-from .kimi_acp import ACPConnection, ACPError, TurnUpdates
+from . import acp_client, adapters, api_models, job_progress
+from .acp_client import ACPConnection, ACPError, TurnUpdates, initialize, safe_failure_diagnostic
 
 
 PROVIDER = "deepseek-official"
@@ -275,14 +272,6 @@ async def start(cwd, environment, home, *, on_update=None, permission="plan"):
     return process, ACPConnection(process, on_update=on_update, permission=permission, sandboxed=False)
 
 
-async def initialize(connection):
-    result = await connection.request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
-                                      "clientInfo": {"name": "beanest", "version": "0.4.0"}})
-    if result.get("protocolVersion") != 1:
-        raise ACPError("native_protocol_invalid")
-    return result
-
-
 def _option_values(options, identifier):
     for option in options if isinstance(options, list) else ():
         if isinstance(option, dict) and option.get("id") == identifier:
@@ -303,29 +292,80 @@ def not_started(error, permission):
     return error
 
 
+class _DshTurn:
+    """dsh's own steps of one call; ``acp_client.run_turn`` does the rest."""
+    agent, auth_method, session_pattern, load_fallback = "dsh", "api_key", _SESSION, False
+
+    def __init__(self, cwd, environment, home, *, model, effort, permission, updates, on_update):
+        self.cwd, self.environment, self.home = cwd, environment, home
+        self.model, self.effort, self.permission = model, effort, permission
+        self.updates, self.on_update = updates, on_update
+        self.before, self.facts, self.by_model = None, None, {}
+
+    async def launch(self):
+        return await start(self.cwd, self.environment, self.home, on_update=self.on_update, permission=self.permission)
+
+    async def initialize(self, connection):
+        return await initialize(connection)
+
+    async def configure(self, connection, session_id, session, resumed):
+        options = session.get("configOptions")
+        if model_value(self.model) not in _option_values(options, "model"):
+            raise ACPError("runtime_model_unavailable")
+        await connection.request("session/set_config_option", {"sessionId": session_id, "configId": "model",
+                                                               "value": model_value(self.model)})
+        if self.effort is not None:
+            await connection.request("session/set_config_option", {"sessionId": session_id,
+                                                                   "configId": "reasoning_effort", "value": self.effort})
+
+    async def before_prompt(self, session_id):
+        # A new session's log appears with its first event; zero is its start.
+        self.before = await asyncio.to_thread(log_offsets, self.home, session_id, self.cwd)
+
+    async def prove(self, session_id):
+        # Close flushes persistence; only then does the log prove the turn.
+        self.facts = await asyncio.to_thread(turn_facts, self.home, session_id, self.cwd, self.before)
+        if not self.facts["ends"] or self.facts["ends"][-1]["kind"] != "completed":
+            raise ACPError("native_turn_unconfirmed")
+        return {"turns": len(self.facts["ends"]), "log_offset": self.before.get(session_id, (None, 0))[1],
+                "log_through": self.facts["log_through"]}
+
+    async def settle(self, result, diagnostic, session_id, prompt_sent):
+        if self.facts is None and prompt_sent and self.before is not None:
+            try:
+                self.facts = await asyncio.to_thread(turn_facts, self.home, session_id, self.cwd, self.before)
+            except (OSError, ValueError, RuntimeError):
+                self.facts = None  # usage stays unknown; never a guess
+        if diagnostic is not None and self.facts is not None:
+            code, typed = failure_from(self.facts)
+            if code is not None:
+                result["failure_code"] = code
+                diagnostic = {**diagnostic, **typed}
+        diagnostic = safe_failure_diagnostic(diagnostic) if diagnostic is not None else None
+        self.by_model = self.facts["usage"] if self.facts is not None else {}
+        return diagnostic
+
+    def receipt(self, session_id, proof, clean, diagnostic):
+        return {"type": "dsh_native_turn", "session_id": session_id, "model": self.model,
+                "permission": self.permission, "dsh_permission_mode": PERMISSION_MODES[self.permission], "proof": proof,
+                "tool_calls": len(self.updates.tools), "tool_results": self.updates.tool_results,
+                "provider_retries": self.facts["retries"] if self.facts is not None else None,
+                "cleanup_confirmed": clean, "failure_diagnostic": diagnostic}
+
+    def on_cancelled(self, error):
+        error.api_usage = {"by_model": self.by_model}
+
+    def finish(self, result):
+        result.update(usage=total_usage(self.by_model), api_usage={"by_model": self.by_model, "model": self.model})
+
+
 async def invoke_native(prompt, cwd, session_id=None, timeout=None, *, permission="plan",
                         response_schema=None, runtime_settings=None, on_activity=None,
                         receipt_dir=None, progress_file=None, on_process=None):
-    from .native_adapters import _cleanup, _processes, _remember, _settle_cleanup
-    if not isinstance(prompt, str) or not prompt or permission not in PERMISSION_MODES:
-        raise ValueError("invalid_prompt")
-    if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
-        raise ValueError("invalid_timeout")
-    if session_id is not None and (not isinstance(session_id, str) or _SESSION.fullmatch(session_id) is None):
-        raise ValueError("invalid_session_id")
-    cwd = Path(cwd).resolve(strict=True)
-    if not cwd.is_dir():
-        raise ValueError("invalid_workspace")
-    settings = runtime_settings or {}
-    if not isinstance(settings, dict) or set(settings) - {"model", "effort"}:
-        raise ValueError("invalid_runtime_settings")
-    if response_schema is not None:
-        if not isinstance(response_schema, dict) or response_schema.get("type") != "object":
-            raise ValueError("invalid_response_schema")
-        schema = json.dumps(response_schema, ensure_ascii=False, allow_nan=False)
-        if len(schema.encode("utf-8")) > 64 * 1024:
-            raise ValueError("invalid_response_schema")
-        prompt += "\nReturn your final answer as one JSON object matching this schema, without Markdown fences:\n" + schema
+    cwd = acp_client.check_call(prompt, cwd, session_id, timeout, permission,
+                                permissions=PERMISSION_MODES, session_pattern=_SESSION)
+    settings = acp_client.runtime_settings_of(runtime_settings)
+    prompt = acp_client.with_response_schema(prompt, response_schema)
     endpoint = adapters.bound_api_endpoint("dsh")
     home = adapters.bound_account_home("dsh")
     # A dsh partner always runs on its own key in its own home; nothing starts without them.
@@ -356,151 +396,10 @@ async def invoke_native(prompt, cwd, session_id=None, timeout=None, *, permissio
         # text block whole, so a key never arrives split across two updates.
         await updates(adapters.scrub_secret(params, secret))
 
-    result = {"session_id": session_id, "text": "", "status": "failed", "usage": None, "events": []}
-    started = time.monotonic()
-    process, connection, owned = None, None, {}
-    cancelled, receipt_path, proof = None, None, None
-    before, prompt_sent, diagnostic, facts = None, False, None, None
-
-    async def turn():
-        nonlocal process, connection, session_id, before, prompt_sent, proof, facts
-        process, connection = await start(cwd, environment, home, on_update=scrubbed, permission=permission)
-        if on_process is not None:
-            on_process(process.pid)
-        _remember(process.pid, owned, await asyncio.to_thread(_processes))
-        initialized = await initialize(connection)
-        if session_id is None:
-            session = await connection.request("session/new", {"cwd": str(cwd), "mcpServers": []})
-            session_id = session.get("sessionId")
-        else:
-            capabilities = initialized.get("agentCapabilities", {}).get("sessionCapabilities", {})
-            if "resume" not in capabilities:
-                raise ACPError("native_protocol_invalid")
-            session = await connection.request("session/resume", {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []})
-        if not isinstance(session_id, str) or _SESSION.fullmatch(session_id) is None:
-            raise ACPError("native_session_identity_mismatch")
-        if session.get("sessionId", session_id) != session_id:
-            raise ACPError("native_session_identity_mismatch")
-        options = session.get("configOptions")
-        if model_value(model) not in _option_values(options, "model"):
-            raise ACPError("runtime_model_unavailable")
-        await connection.request("session/set_config_option", {"sessionId": session_id, "configId": "model",
-                                                               "value": model_value(model)})
-        if effort is not None:
-            await connection.request("session/set_config_option", {"sessionId": session_id,
-                                                                   "configId": "reasoning_effort", "value": effort})
-        # A new session's log appears with its first event; zero is its start.
-        before = await asyncio.to_thread(log_offsets, home, session_id, cwd)
-        updates.session_id, updates.active = session_id, True
-        prompt_sent = True  # A failed/cancelled send can still have reached the owned peer.
-        response = await connection.request("session/prompt", {"sessionId": session_id,
-                                                                "prompt": [{"type": "text", "text": prompt}]})
-        updates.active = False
-        if updates.permission_required:
-            raise ACPError("native_permission_required")
-        if response.get("stopReason") != "end_turn":
-            raise ACPError("native_turn_incomplete")
-        if any(item["state"] not in {"completed", "failed"} for item in updates.tools.values()):
-            raise ACPError("native_tool_unpaired")
-        await connection.request("session/close", {"sessionId": session_id})
-        connection.process.stdin.close()
-        await asyncio.wait_for(process.wait(), 10)
-        if process.returncode != 0:
-            raise ACPError("cli_nonzero_exit")
-        # Close flushes persistence; only then does the log prove the turn.
-        facts = await asyncio.to_thread(turn_facts, home, session_id, cwd, before)
-        if not facts["ends"] or facts["ends"][-1]["kind"] != "completed":
-            raise ACPError("native_turn_unconfirmed")
-        proof = {"turns": len(facts["ends"]), "log_offset": before.get(session_id, (None, 0))[1],
-                 "log_through": facts["log_through"]}
-
-    tracker = None
-    try:
-        async def track():
-            while True:
-                if process is not None:
-                    _remember(process.pid, owned, await asyncio.to_thread(_processes))
-                await asyncio.sleep(.2)
-        tracker = asyncio.create_task(track())
-        if timeout is not None:
-            await asyncio.wait_for(turn(), timeout)
-        else:
-            await turn()
-        result["status"] = "completed"
-    except asyncio.CancelledError as error:
-        cancelled = error
-        if connection is not None and session_id is not None:
-            try:
-                await connection.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
-            except (OSError, RuntimeError):
-                pass
-    except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as error:
-        result["failure_code"] = error.code if isinstance(error, ACPError) else "native_turn_unconfirmed"
-        method = error.rpc_method if isinstance(error, ACPError) else None
-        phase = ("handshake" if method in {"initialize", "authenticate"} else
-                 "session" if method in {"session/new", "session/resume"} else
-                 "configuration" if method == "session/set_config_option" else "prompt")
-        diagnostic = {"phase": phase, "rpc_method": method,
-                      "rpc_code": error.rpc_code if isinstance(error, ACPError) else None, "prompt_sent": prompt_sent}
-    finally:
-        async def cleanup():
-            clean = await _cleanup(process, owned) if process is not None else True
-            if connection is not None:
-                await connection.close()
-            if tracker is not None:
-                tracker.cancel()
-                await asyncio.gather(tracker, return_exceptions=True)
-            return clean
-        clean, interrupted = await _settle_cleanup(cleanup())
-        if interrupted and cancelled is None:
-            cancelled = asyncio.CancelledError()
-        if facts is None and prompt_sent and before is not None:
-            try:
-                facts = await asyncio.to_thread(turn_facts, home, session_id, cwd, before)
-            except (OSError, ValueError, RuntimeError):
-                facts = None  # usage stays unknown; never a guess
-        if diagnostic is not None and facts is not None:
-            code, typed = failure_from(facts)
-            if code is not None:
-                result["failure_code"] = code
-                diagnostic = {**diagnostic, **typed}
-        from .kimi_acp import safe_failure_diagnostic
-        diagnostic = safe_failure_diagnostic(diagnostic) if diagnostic is not None else None
-        by_model = facts["usage"] if facts is not None else {}
-        if receipt_dir is not None:
-            receipt_dir = Path(receipt_dir)
-            receipt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if receipt_dir.is_symlink() or receipt_dir.parent.is_symlink():
-                raise ACPError("native_receipt_unavailable")
-            receipt_path = str(receipt_dir / (str(uuid4()) + ".jsonl"))
-            descriptor = os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(json.dumps({"type": "dsh_native_turn", "session_id": session_id, "model": model,
-                    "permission": permission, "dsh_permission_mode": PERMISSION_MODES[permission], "proof": proof,
-                    "tool_calls": len(updates.tools),
-                    "tool_results": sum(item["state"] in {"completed", "failed"} for item in updates.tools.values()),
-                    "provider_retries": facts["retries"] if facts is not None else None,
-                    "cleanup_confirmed": clean, "failure_diagnostic": diagnostic}, allow_nan=False) + "\n")
-        observation = {"agent": "dsh", "permission": permission, "auth_method": "api_key",
-            "tool_calls": len(updates.tools),
-            "tool_results": sum(item["state"] in {"completed", "failed"} for item in updates.tools.values()),
-            "side_effects_possible": updates.possible_effects, "cleanup_confirmed": clean,
-            "exit_code": process.returncode if process else None, "receipt_path": receipt_path,
-            "duration_seconds": round(time.monotonic() - started, 3)}
-        if diagnostic is not None:
-            observation["failure_diagnostic"] = diagnostic
-        if cancelled is not None:
-            cancelled.native_execution = observation
-            cancelled.api_usage = {"by_model": by_model}
-            raise cancelled
-    result.update(session_id=session_id, text=updates.text, events=updates.events,
-                  cleanup_confirmed=clean, native_execution=observation, usage=total_usage(by_model),
-                  api_usage={"by_model": by_model, "model": model})
-    if updates.permission_required and updates.question is not None:
-        result["native_question"] = updates.question
-    if not clean:
-        result.update(status="failed", failure_code="native_cleanup_unconfirmed")
-    return result
+    hooks = _DshTurn(cwd, environment, home, model=model, effort=effort, permission=permission,
+                     updates=updates, on_update=scrubbed)
+    return await acp_client.run_turn(hooks, prompt, cwd, session_id, timeout, permission=permission,
+                                     updates=updates, receipt_dir=receipt_dir, on_process=on_process)
 
 
 def delete_owned_session(target):

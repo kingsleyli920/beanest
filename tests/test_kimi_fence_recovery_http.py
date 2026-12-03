@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from local_agent_coordinator import kimi_acp, native_adapters
+from local_agent_coordinator import acp_client, kimi_acp, native_adapters
 from test_kimi_fenced_http import FencedACPFixture
 from test_native_room_service import native_reply
 from test_team_store import proposal
@@ -23,18 +23,27 @@ def legacy_schema_adapter():
     The original before-source red run remains verification evidence, while
     this durable test has no dependency on disposable runtime output files.
     """
-    source = inspect.getsource(kimi_acp)
+    # The call's skeleton lives in the shared ACP client; the gate goes there,
+    # in a private copy that only this copy of kimi_acp uses.
+    source = inspect.getsource(acp_client)
     end = '        await connection.request("session/close", {"sessionId": session_id})\n'
     if source.count(end) != 1:
         raise AssertionError('Native schema boundary changed; review legacy regression fixture')
     boundary = source.index(end)
-    gate = ('        if response_schema is not None:\n'
+    # The retired gate ran whenever a response schema was asked for, which is
+    # exactly when the prompt carries the schema instruction.
+    gate = ('        if "\\nReturn your final answer as one JSON object matching this schema" in prompt:\n'
             '            value = adapters._strict_json(updates.text)\n'
             '            if not isinstance(value, dict):\n'
             '                raise ACPError("invalid_response_json")\n')
+    client = types.ModuleType('local_agent_coordinator._legacy_schema_client_test')
+    client.__package__ = 'local_agent_coordinator'
+    exec(compile(source[:boundary] + gate + source[boundary:], '<legacy-schema-regression>', 'exec'), client.__dict__)
+    client.ACPError = acp_client.ACPError  # errors raised by the real Kimi steps keep their codes
     module = types.ModuleType('local_agent_coordinator._legacy_schema_test')
     module.__package__ = 'local_agent_coordinator'
-    exec(compile(source[:boundary] + gate + source[boundary:], '<legacy-schema-regression>', 'exec'), module.__dict__)
+    exec(compile(inspect.getsource(kimi_acp), '<legacy-schema-regression-kimi>', 'exec'), module.__dict__)
+    module.acp_client = client
     return module
 
 
