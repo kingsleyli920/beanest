@@ -110,7 +110,7 @@ class CheckpointRevisionTests(unittest.IsolatedAsyncioTestCase):
             return base(agent, context, cwd)
         self.fake.handler = handler
         created = await self.create()
-        await asyncio.wait_for(ready.wait(), 3)
+        await asyncio.wait_for(ready.wait(), 30)  # Only bounds a failure; a slow CI runner needed more than 3 s.
         room, objective = created["room"]["id"], created["objective"]["id"]
         await self.service.objective_action(room, "pause", "pause-checkpoint-revision", objective_id=objective)
         release.set()
@@ -203,7 +203,7 @@ class CheckpointRevisionTests(unittest.IsolatedAsyncioTestCase):
             return original(agent, context, cwd)
         self.fake.handler = handler
         created = await self.create()
-        await asyncio.wait_for(ready.wait(), 3)
+        await asyncio.wait_for(ready.wait(), 30)  # Only bounds a failure; a slow CI runner needed more than 3 s.
         room, objective = created["room"]["id"], created["objective"]["id"]
         await self.service.objective_action(room, "pause", "pause-third-rejection", objective_id=objective)
         if resume_during_call:
@@ -299,7 +299,7 @@ class CheckpointRevisionTests(unittest.IsolatedAsyncioTestCase):
             return base(agent, context, cwd)
         self.fake.handler = handler
         created = await self.create()
-        await asyncio.wait_for(ready.wait(), 3)
+        await asyncio.wait_for(ready.wait(), 30)  # Only bounds a failure; a slow CI runner needed more than 3 s.
         room = created["room"]["id"]
         await self.service.send_message(room, "Use the existing authorized evidence and keep the original scope.", "codex", "new-checkpoint-direction")
         release.set()
