@@ -6435,6 +6435,26 @@ class RoomStore:
     # budget for ordinary rooms, so visiting a small room does not evict it.
     _TIMELINE_EVENTS = 60_000
 
+    def events_of_kinds(self, room_id, kinds):
+        """A room's events of the given kinds, oldest first, read through the
+        (room_id, kind) index without decoding or copying the rest of its timeline."""
+        kinds = sorted(set(kinds))
+        with self._connection() as db:
+            self._room(db, room_id)
+            return [{"seq": row["seq"], **json.loads(row["value_json"])} for row in db.execute(
+                "SELECT seq,value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind') IN ("
+                + ",".join("?" for _ in kinds) + ") ORDER BY seq", (room_id, *kinds))]
+
+    def job_events(self, room_id, job_id, kinds):
+        """One call's events of the given kinds, oldest first, through the job_id index."""
+        kinds = set(kinds)
+        with self._connection() as db:
+            self._room(db, room_id)
+            rows = db.execute("SELECT seq,value_json FROM events WHERE json_extract(value_json,'$.job_id')=? "
+                              "AND room_id=? ORDER BY seq", (job_id, room_id)).fetchall()
+        events = ({"seq": row["seq"], **json.loads(row["value_json"])} for row in rows)
+        return [event for event in events if event.get("kind") in kinds]
+
     def _timeline(self, db, room_id):
         """This transaction's events for a room, decoding only rows newer than
         the cached ones. Each caller gets its own list of shallow copies."""

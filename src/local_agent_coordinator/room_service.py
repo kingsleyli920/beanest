@@ -411,6 +411,10 @@ def _collect_in_parallel(reads):
     return {key: future.result for key, future in futures.items()}
 
 
+# What _confirm_late_cleanup and _end_cut_off_calls read from a room's events.
+_LATE_CLEANUP_EVENT_KINDS = ("job_cleanup", "job_claimed", "native_process_started", "native_session_cleanup_identity")
+
+
 def _sessions(snapshot):
     """Every identity with a session and a private workspace: the partners and their parallel sessions."""
     return [*snapshot["members"], *snapshot.get("parallel_sessions", ())]
@@ -2698,7 +2702,10 @@ class RoomService(RoomPromptMixin):
         read before that call failed proves nothing about now."""
         if self.partner_manager is None:
             return False
-        failed_at = max((event["created_at"] for event in snapshot["events"]
+        events = snapshot.get("events")
+        if events is None:  # The watchdog's snapshot carries no timeline.
+            events = self.store.job_events(snapshot["room"]["id"], job_id, ("job_finished",))
+        failed_at = max((event["created_at"] for event in events
                          if event["kind"] == "job_finished" and event.get("job_id") == job_id), default=None)
         try:
             checked = ((self.partner_manager.get(provider).get("account") or {}).get("quota") or {}).get("checked_at")
@@ -5398,7 +5405,7 @@ class RoomService(RoomPromptMixin):
         """Schedule once per bound failure, never from error text or account guesses."""
         if self._closed or room_id in self._captures:
             return
-        snapshot = self.store.snapshot(room_id)
+        snapshot = self.store.snapshot(room_id, events=False)  # Run each watchdog tick: no timeline needed.
         objective = snapshot.get("objective") or {}
         policy = objective.get("execution_policy") or {}
         if (snapshot["room"]["lifecycle_state"] != "active"
@@ -5465,13 +5472,13 @@ class RoomService(RoomPromptMixin):
         except (PartnerError, OSError, ValueError):
             pass  # The next recheck tries again.
 
-    def _end_cut_off_calls(self, snapshot):
+    def _end_cut_off_calls(self, snapshot, events=None):
         """A host that was killed mid-call wrote no cleanup for the call it cut
         off, and the process that call launched may have outlived it. The new
         host ends that process by its recorded ID and confirms the cleanup
         itself, so the room can continue instead of waiting for ever. A call
         claimed before processes were recorded proves nothing and is left."""
-        events = snapshot["events"]
+        events = snapshot["events"] if events is None else events
         settled = {event["job_id"] for event in events if event["kind"] == "job_cleanup"}
         claims = {event["job_id"]: event for event in events if event["kind"] == "job_claimed"}
         launched = {event["job_id"]: event for event in events if event["kind"] == "native_process_started"}
@@ -5507,8 +5514,10 @@ class RoomService(RoomPromptMixin):
         adapter's proof that its processes are gone."""
         if snapshot["room"]["mode"] != "native_project":
             return
-        events = snapshot["events"]
-        self._end_cut_off_calls(snapshot)
+        # The watchdog reads rooms without their timelines; only these kinds matter here.
+        events = (snapshot["events"] if snapshot.get("events") is not None
+                  else self.store.events_of_kinds(room_id, _LATE_CLEANUP_EVENT_KINDS))
+        self._end_cut_off_calls(snapshot, events)
         confirmed = {event["job_id"] for event in events if event["kind"] == "job_cleanup" and event.get("cleanup_confirmed") is True}
         unconfirmed = {event["job_id"] for event in events if event["kind"] == "job_cleanup" and event.get("cleanup_confirmed") is False}
         claims = {event["job_id"]: event for event in events if event["kind"] == "job_claimed"}
@@ -7388,7 +7397,10 @@ class RoomService(RoomPromptMixin):
             return
         self._resume_partner_operations()
         for room in self.store.list_rooms()["rooms"]:
-            snapshot = self.store.snapshot(room["id"])
+            # Every 2 s for every room, on the loop every request shares: none of
+            # these steps reads the timeline, and copying a long room's (139k
+            # events) each time kept the app busy and its memory high.
+            snapshot = self.store.snapshot(room["id"], events=False)
             # Archived and removed rooms never hand over, wait for quota or
             # continue by themselves; those steps return early for them, but
             # only after reading the room again. Late cleanup still applies.
@@ -7402,7 +7414,7 @@ class RoomService(RoomPromptMixin):
                 self.store.deliver_held_messages(room["id"])
             self._settle_clean_stop(room["id"])
             if active:
-                self._schedule_auto_continue(room["id"], self.store.snapshot(room["id"]))
+                self._schedule_auto_continue(room["id"], self.store.snapshot(room["id"], events=False))
             else:
                 self._auto_continues.pop(room["id"], None)
             objective = snapshot.get("objective")
