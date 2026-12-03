@@ -4133,7 +4133,11 @@ async function removeProjectRegistration(id) {
 }
 function renderLegacyRoomReview() {
   const status = $('room-lifecycle-status');
-  const operations = state.roomLifecycleSupported ? [...state.lifecycleOperations.values()].filter((operation) => operation.status !== 'completed') : [];
+  // An archive that hid its task but could not confirm the cleanup has done what the user asked; it is no
+  // operation still under way. Its reason stays on the task itself, not at the top of the list for good.
+  const settledArchive = (operation) => operation.status === 'failed' && operation.action === 'archive'
+    && lifecycleState(state.rooms.find((room) => room.id === operation.room_id) || {}) === 'archived';
+  const operations = state.roomLifecycleSupported ? [...state.lifecycleOperations.values()].filter((operation) => operation.status !== 'completed' && !settledArchive(operation)) : [];
   status.hidden = !operations.length; status.replaceChildren();
   for (const operation of operations) {
     const row = element('div', '', 'lifecycle-operation');

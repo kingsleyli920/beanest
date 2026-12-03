@@ -5708,6 +5708,21 @@ test('a deletion still being cleaned up is announced once, not on every poll or 
   assert.equal(ui.get('room-lifecycle-status').hidden, true); assert.equal(ui.posts().length, 1);
 });
 
+test('a failed archive whose task is already archived is not listed as an operation still under way', async () => {
+  // Catches: an 11-14 archive that hid its task but could not confirm the cleanup sat at the top of the
+  // task list as "整理未完成：执行清理尚未确认。记录仍保留。" for 18 days, with nothing left to do about it.
+  for (const [lifecycle, listed] of [['archived', false], ['active', true]]) {
+    const saved = snapshot({ status: 'ready_for_user' }); saved.room.lifecycle_state = lifecycle;
+    saved.room.lifecycle_operation = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', room_id: roomId, action: 'archive', status: 'failed',
+      request_id: '00000000-0000-4000-8000-000000000001', error: 'team_cleanup_unconfirmed' };
+    const ui = await browser({ rooms: [saved.room], saved, roomLifecycleSupport: true });
+    assert.equal(ui.get('room-lifecycle-status').hidden, !listed, lifecycle);
+    if (listed) assert.match(ui.get('room-lifecycle-status').textContent, /整理未完成：执行清理尚未确认。记录仍保留。/);
+    else assert.equal(ui.get('room-lifecycle-status').textContent, '');
+    assert.equal(ui.posts().length, 0);
+  }
+});
+
 test('legacy removed rooms remain an explicit dynamic review without automatic deletion or a third normal filter', async () => {
   const saved = snapshot({ status: 'ready_for_user' }); saved.room.lifecycle_state = 'removed';
   const ui = await browser({ rooms: [saved.room], saved, roomLifecycleSupport: true });
