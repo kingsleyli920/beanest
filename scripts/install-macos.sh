@@ -73,17 +73,32 @@ fi
 mkdir -p "$target"
 dest="$target/$APP_NAME"
 
-if pgrep -f "$dest/Contents/MacOS/" >/dev/null 2>&1; then
+# Quits the running app at $1 (bundle id $2). A task in progress makes 豆窝 ask
+# before quitting, which would leave this script waiting. The one-time file in
+# the app's data folder $3 names the processes being quit so 豆窝 skips that
+# question for this quit only; 豆窝 removes it when it reads it, and so does
+# this script afterwards. The task carries on when the new version opens.
+quit_running_app() {
+  local app_path="$1" bundle_id="$2" data_dir="$3" pids marker staged
+  pids=$(pgrep -f "$app_path/Contents/MacOS/" 2>/dev/null) || return 0
   say "正在退出正在运行的豆窝……"
+  marker="$data_dir/installer-quit"
+  if [ -d "$data_dir" ] && staged=$(mktemp "$data_dir/.installer-quit.XXXXXX" 2>/dev/null); then
+    printf '%s\n' $pids > "$staged" && mv -f "$staged" "$marker" || rm -f "$staged"
+  fi
   # By bundle id: a development build may share the display name.
-  osascript -e 'tell application id "io.github.kingsleyli920.beanest" to quit' >/dev/null 2>&1 || true
+  osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
   # The app gives its background service up to 20 seconds to stop.
   for _ in $(seq 1 120); do
-    pgrep -f "$dest/Contents/MacOS/" >/dev/null 2>&1 || break
+    pgrep -f "$app_path/Contents/MacOS/" >/dev/null 2>&1 || break
     sleep 0.5
   done
-  pgrep -f "$dest/Contents/MacOS/" >/dev/null 2>&1 && fail "豆窝还没退出。如果它弹出了提示，点“好”；然后再运行一次这条命令。"
-fi
+  rm -f "$marker"
+  pgrep -f "$app_path/Contents/MacOS/" >/dev/null 2>&1 && fail "豆窝还没退出。如果它弹出了提示，点“好”；然后再运行一次这条命令。"
+  return 0
+}
+
+quit_running_app "$dest" "io.github.kingsleyli920.beanest" "$HOME/Library/Application Support/io.github.kingsleyli920.beanest"
 
 if [ -e "$dest" ]; then
   mv "$dest" "$work/previous.app"

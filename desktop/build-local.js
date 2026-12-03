@@ -77,7 +77,7 @@ function localPackagerOptions({ stage, build, root, metadata, electronVersion })
 }
 
 const SHELL_FILES = ['main.js', 'lifecycle.js', 'menu.js', 'locale.js', 'project-picker.js', 'power-guard.js',
-  'chat-location.js', 'external-pages.js', 'preload.js', 'shell-path.js', 'server-launch.js'];
+  'quit-guard.js', 'chat-location.js', 'external-pages.js', 'preload.js', 'shell-path.js', 'server-launch.js'];
 
 async function stageShell(stage) {
   const config = require('./package.json');
