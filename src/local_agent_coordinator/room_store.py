@@ -99,6 +99,7 @@ class RoomStore:
         # serialized, so each poll only decodes rows newer than the cache.
         self._timelines = OrderedDict()
         self._timelines_lock = threading.Lock()
+        self._kind_events = OrderedDict()
         if not Path(path).is_absolute():
             raise RoomError("invalid_state_path")
         try:
@@ -6438,12 +6439,31 @@ class RoomStore:
     def events_of_kinds(self, room_id, kinds):
         """A room's events of the given kinds, oldest first, read through the
         (room_id, kind) index without decoding or copying the rest of its timeline."""
-        kinds = sorted(set(kinds))
+        kinds = tuple(sorted(set(kinds)))
+        key = (room_id, kinds)
         with self._connection() as db:
             self._room(db, room_id)
-            return [{"seq": row["seq"], **json.loads(row["value_json"])} for row in db.execute(
+            # The watchdog asks every 2 s. Like the timeline, decode only rows
+            # newer than the cached ones; any rewrite drops the cached list.
+            rewrites = (db.execute("SELECT count FROM event_rewrites WHERE room_id=?", (room_id,)).fetchone() or (0,))[0]
+            with self._timelines_lock:
+                cached = self._kind_events.get(key)
+            if cached is None or cached[0] != rewrites:
+                cached = (rewrites, [])
+            events = cached[1]
+            last = events[-1]["seq"] if events else 0
+            fresh = [{"seq": row["seq"], **json.loads(row["value_json"])} for row in db.execute(
                 "SELECT seq,value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind') IN ("
-                + ",".join("?" for _ in kinds) + ") ORDER BY seq", (room_id, *kinds))]
+                + ",".join("?" for _ in kinds) + ") AND seq>? ORDER BY seq", (room_id, *kinds, last))]
+            if fresh or cached is not self._kind_events.get(key):
+                events = events + fresh
+                with self._timelines_lock:
+                    self._kind_events[key] = (rewrites, events)
+                    self._kind_events.move_to_end(key)
+                    while len(self._kind_events) > 64:
+                        self._kind_events.popitem(last=False)
+            through = db.execute("SELECT MAX(seq) FROM events WHERE room_id=?", (room_id,)).fetchone()[0] or 0
+            return [dict(event) for event in events if event["seq"] <= through]
 
     def job_events(self, room_id, job_id, kinds):
         """One call's events of the given kinds, oldest first, through the job_id index."""
