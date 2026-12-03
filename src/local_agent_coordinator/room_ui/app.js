@@ -332,7 +332,7 @@ const state = {
   forkSource: null,
   codeStatusSupported: false, codeStatusEntries: new Map(), codeStatusRendered: null, mediaSupported: false, media: null, mediaHistoryChoices: new Map(), reader: null, materialsRoom: null, runtimeOptions: null, runtimeSettings: null, runtimeScope: null, runtimeDraftDirty: false, runtimePermissionExplicit: false, workModeDraftDirty: false, runtimeDraftToken: null, workModeDraftToken: null, runtimeLoading: false, runtimeRefreshId: null, runtimeMessage: '', runtimePopoverOpen: false, runtimePopoverTrigger: null, runtimePartner: null,
   executionPolicySupported: false, continuousObjectiveSupported: false, naturalContinuationSupported: false, naturalRuntimeSupported: false, roomPagingKnown: false, locationRestoreDeferred: false, roomPagingSupported: false, transportLimits: null,
-  deliveryLimit: 256, deliveryScope: '',
+  deliveryLimit: 256, deliveryScope: '', artifactLimit: 256, projectFileLimit: 256, projectFileScope: '',
   drafts: new Map(), roomNodes: new Map(), eventNodes: new Map(), progressNodes: new Map(),
   renderedRoom: null, jobsFingerprint: '', collaborationFingerprint: '', unseen: 0,
   roomTabs: new Map(), nowFolded: new Set(), interruptingTool: null, deliveryPending: 0, earlierRuns: new Map(),
@@ -1614,14 +1614,22 @@ function fileReadingTitle(file) {
   return file.path.split('/').pop() || file.path;
 }
 
+// A long room carries thousands of files; matching them pairwise froze the
+// page for many seconds on every poll. Path and hash name one exact file.
+function fileIdentity(path, sha256) {
+  return typeof path === 'string' && typeof sha256 === 'string' ? `${sha256}:${path}` : null;
+}
+
 function deliveryDocuments(snapshot) {
   if (!snapshot) return [];
   const documents = [];
+  const fileDocuments = new Set();
   const project = snapshot.project;
   const run = snapshot.current_run;
   if (project?.available && Number.isSafeInteger(project.revision) && Array.isArray(project.files)) {
     for (const file of project.files) {
       if (typeof file.path !== 'string' || typeof file.content !== 'string' || !/^[0-9a-f]{64}$/.test(file.sha256 || '')) continue;
+      fileDocuments.add(fileIdentity(file.path, file.sha256));
       documents.push({ key: `${snapshot.room.id}:${project.revision}:${file.sha256}:${file.path}`, path: file.path,
         title: fileReadingTitle(file), file: true, content: file.content, markdown: /\.(?:md|markdown)$/i.test(file.path),
         meta: t("文件版本 {p0} · {p1}", { p0: project.revision, p1: !file.owner || file.owner === 'source' ? t("项目原稿") : displayName(file.owner) }), revision: project.revision, sha256: file.sha256 });
@@ -1633,9 +1641,10 @@ function deliveryDocuments(snapshot) {
       && delivery.digest === project.snapshot_sha256 && Array.isArray(delivery.files)) {
     for (const file of delivery.files) {
       if (file?.verified !== true || typeof file.path !== 'string' || !file.path || !/^[0-9a-f]{64}$/.test(file.sha256 || '')
-          || documents.some((doc) => doc.file && doc.path === file.path && doc.sha256 === file.sha256)) continue;
+          || fileDocuments.has(fileIdentity(file.path, file.sha256))) continue;
       const binding = runBinding({ id: file.run_id, revision: file.revision, digest: file.digest });
       if (!binding || !Number.isSafeInteger(binding.revision)) continue;
+      fileDocuments.add(fileIdentity(file.path, file.sha256));
       documents.push({ key: `${snapshot.room.id}:delivery:${objective.id}:${binding.run_id}:${binding.revision}:${binding.digest}:${file.sha256}:${file.path}`,
         path: file.path, title: file.path.split('/').pop() || file.path, file: true, lazy: true, objectiveId: objective.id,
         sourceRoomId: snapshot.room.id, binding: { ...binding, path: file.path, sha256: file.sha256 },
@@ -1653,7 +1662,7 @@ function deliveryDocuments(snapshot) {
     if (typeof task.result !== 'string' || !task.result.trim()) continue;
     const taskRecord = snapshot.team?.tasks?.find((entry) => entry.id === task.id) || task;
     const hasFileDelivery = Array.isArray(taskRecord.result_files) && taskRecord.result_files.some((result) =>
-      documents.some((doc) => doc.file && doc.path === result.path && doc.sha256 === result.sha256));
+      fileDocuments.has(fileIdentity(result?.path, result?.sha256)));
     if ((run?.work_mode || snapshot.room.work_mode) !== 'plan' && hasFileDelivery) continue;
     documents.push({ key: `${snapshot.room.id}:${run?.id || ''}:${run?.digest || ''}:task:${task.id || task.title}:${task.result_text_ref?.sha256 || task.result}`,
       path: `task:${task.id || task.title}`, title: task.title ? taskDisplayTitle(task.title) : t("任务答复"), content: task.result, textRef: task.result_text_ref || null, lazy: !!task.result_text_ref, markdown: true,
@@ -1667,9 +1676,17 @@ function deliveryDocuments(snapshot) {
         path: `message:${event.seq}`, title: t("{p0} 的答复", { p0: displayName(event.sender) }), content: event.text, markdown: true, meta: t("本轮方案讨论") });
     }
   }
-  const inherited = baselineDocuments(snapshot).filter((baseline) => !documents.some((doc) => {
-    const source = objectiveDeliveredFile(snapshot, doc);
-    return source && (source.source_room_id ?? snapshot.room.id) === baseline.sourceRoomId
+  const baselines = baselineDocuments(snapshot);
+  const sources = new Map();
+  if (baselines.length) {
+    for (const doc of documents) {
+      const source = objectiveDeliveredFile(snapshot, doc);
+      const identity = source && fileIdentity(source.path, source.sha256);
+      if (identity) sources.set(identity, [...(sources.get(identity) || []), source]);
+    }
+  }
+  const inherited = baselines.filter((baseline) => !(sources.get(fileIdentity(baseline.path, baseline.sha256)) || []).some((source) => {
+    return (source.source_room_id ?? snapshot.room.id) === baseline.sourceRoomId
       && source.run_id === baseline.binding.run_id && source.revision === baseline.binding.revision
       && source.digest === baseline.binding.digest && source.path === baseline.path && source.sha256 === baseline.sha256
       && source.review_kind === baseline.reviewKind;
@@ -1717,10 +1734,23 @@ function baselineDocuments(snapshot) {
   }));
 }
 
+const verifiedDeliveries = new WeakMap();
 function objectiveDeliveredFile(snapshot, doc) {
   const delivery = currentObjective(snapshot)?.delivery; const project = snapshot.project;
   if (!doc.file || doc.historical || !delivery || delivery.revision !== project?.revision || delivery.digest !== project?.snapshot_sha256) return null;
-  return Array.isArray(delivery.files) ? delivery.files.find((file) => file.verified === true && file.path === doc.path && file.sha256 === doc.sha256) || null : null;
+  if (!Array.isArray(delivery.files)) return null;
+  const identity = fileIdentity(doc.path, doc.sha256);
+  if (!identity) return delivery.files.find((file) => file.verified === true && file.path === doc.path && file.sha256 === doc.sha256) || null;
+  let verified = verifiedDeliveries.get(delivery.files);
+  if (!verified) {
+    verified = new Map();
+    for (const file of delivery.files) {
+      const key = file?.verified === true && fileIdentity(file.path, file.sha256);
+      if (key && !verified.has(key)) verified.set(key, file);  // The first match, as a linear search returned.
+    }
+    verifiedDeliveries.set(delivery.files, verified);
+  }
+  return verified.get(identity) || null;
 }
 
 function readerLink(doc, className = 'delivery-file') {
@@ -4872,7 +4902,7 @@ function renderCollaboration(snapshot) {
   const collaboration = projection && ['team', 'legacy'].includes(projection.mode) && projection.outcome
     ? localizedCollaboration(projection) : legacyCollaboration(snapshot);
   const runScope = `${snapshot.room.id}:${snapshot.current_run?.id || ''}`;
-  if (state.deliveryScope !== runScope) { state.deliveryScope = runScope; state.deliveryLimit = 256; }
+  if (state.deliveryScope !== runScope) { state.deliveryScope = runScope; state.deliveryLimit = 256; state.artifactLimit = 256; }
   const objective = currentObjective(snapshot);
   const natural = naturalContinuation(snapshot);
   const quotaFailure = currentQuotaFailure(snapshot);
@@ -4880,7 +4910,7 @@ function renderCollaboration(snapshot) {
   const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), [snapshot.room.id, lifecycleState(snapshot.room), collaboration, snapshot.current_run, objective, state.runtimeSettings,
     state.executionPolicySupported, state.continuousObjectiveSupported, state.naturalContinuationSupported, state.nativeProjectSupported, snapshot.continuation, snapshot.native_workspaces, snapshot.native_handoff, snapshot.project?.revision,
     snapshot.project?.files?.map((file) => [file.path, file.sha256, typeof file.content === 'string']), snapshot.team?.tasks?.map((task) => [task.id, task.status, task.reviewer, task.result_files, task.block_cause]),
-    snapshot.room.work_mode, snapshot.room.runtime_settings, discussionIdle, quotaFailure ? partnerAvailability(quotaFailure.provider) : null, snapshot.events.filter((event) => event.kind === 'task_taken_over'), state.forkSource?.roomId, state.deliveryLimit]]);
+    snapshot.room.work_mode, snapshot.room.runtime_settings, discussionIdle, quotaFailure ? partnerAvailability(quotaFailure.provider) : null, snapshot.events.filter((event) => event.kind === 'task_taken_over'), state.forkSource?.roomId, state.deliveryLimit, state.artifactLimit]]);
   if (fingerprint === state.collaborationFingerprint) return false;
   state.collaborationFingerprint = fingerprint;
   const keepExpanded = plan.dataset.room === runScope && Boolean(plan.firstChild?.open);
@@ -4947,8 +4977,13 @@ function renderCollaboration(snapshot) {
       history.dataset.outcomeDetail = key; history.open = historyOpen;
       history.append(element('summary', `${waitingForReply ? t("此前成果与记录") : t("此前成果")}${documents.length ? t(" · {p0} 份", { p0: documents.length }) : ''}`));
       const files = element('div', '', 'delivery-file-list');
-      for (const doc of documents) files.append(readerLink(doc));
+      for (const doc of documents.slice(0, state.deliveryLimit)) files.append(readerLink(doc));
       history.append(files);
+      if (documents.length > state.deliveryLimit) {
+        const more = element('button', t("再显示一批 · 还有 {p0} 份", { p0: documents.length - state.deliveryLimit }), 'quiet-button'); more.type = 'button'; more.id = 'more-history-files';
+        more.addEventListener('click', () => { state.deliveryLimit += 256; renderCollaboration(state.snapshot); renderControls(); });
+        history.append(more);
+      }
       for (const text of recorded) history.append(element('p', text, 'detail-caption'));
       if (waitingForReply && exportableProject(snapshot)) {
         const download = element('button', t("导出 ZIP"), 'quiet-button'); download.type = 'button'; download.id = 'download-delivery';
@@ -5023,11 +5058,12 @@ function renderCollaboration(snapshot) {
   }
   if (accepted) result.append(element('p', t("你已于 {p0} 接受本轮交付。", { p0: timeLabel(snapshot.current_run.accepted_at, true) }), 'detail-caption'));
   const documents = deliveryDocuments(snapshot);
-  const currentResults = (snapshot.team?.tasks || []).flatMap((task) => Array.isArray(task.result_files) ? task.result_files : []);
+  const currentResults = new Set((snapshot.team?.tasks || []).flatMap((task) => Array.isArray(task.result_files) ? task.result_files : [])
+    .map((file) => fileIdentity(file?.path, file?.sha256)).filter(Boolean));
   // The project snapshot and outcome inventory persist across rounds. Only a
   // current task's exact file binding proves delivery; planning never writes.
   const savedOnly = (doc) => !doc.historical && doc.file && (objective ? !objectiveDeliveredFile(snapshot, doc) : snapshot.current_run && (snapshot.current_run.work_mode === 'plan'
-    || !currentResults.some((file) => file.path === doc.path && file.sha256 === doc.sha256)));
+    || !currentResults.has(fileIdentity(doc.path, doc.sha256))));
   const savedDocuments = documents.filter(savedOnly);
   const inheritedDocuments = documents.filter((doc) => doc.historical);
   const currentDocuments = documents.filter((doc) => !doc.historical && !savedOnly(doc));
@@ -5187,7 +5223,8 @@ function renderCollaboration(snapshot) {
   if (artifacts.length) {
     details.append(element('h3', snapshot.current_run ? t("工作区文件清单（不代表本轮交付）") : t("交付文件")));
     const list = element('ul', '', 'outcome-artifacts');
-    for (const artifact of artifacts) {
+    // A long room's workspace holds thousands of files; build them in batches.
+    for (const artifact of artifacts.slice(0, state.artifactLimit)) {
       if (!artifact || typeof artifact.path !== 'string') continue;
       const item = element('li');
       item.append(element('strong', artifact.path));
@@ -5196,6 +5233,11 @@ function renderCollaboration(snapshot) {
       list.append(item);
     }
     details.append(list);
+    if (artifacts.length > state.artifactLimit) {
+      const more = element('button', t("再显示一批 · 还有 {p0} 份", { p0: artifacts.length - state.artifactLimit }), 'quiet-button'); more.type = 'button'; more.id = 'more-outcome-artifacts';
+      more.addEventListener('click', () => { state.artifactLimit += 256; renderCollaboration(state.snapshot); renderControls(); });
+      details.append(more);
+    }
   }
   if (remaining.length) {
     details.append(element('h3', t("尚未完成")));
@@ -6041,9 +6083,16 @@ function renderProject(project) {
   if (!project) { $('project-files').replaceChildren(); state.projectFingerprint = ''; return; }
   // The room state sends file names only (content_available); a delivered file opens in the reader instead.
   const readable = state.snapshot ? deliveryDocuments(state.snapshot).filter((doc) => doc.file) : [];
-  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), project, readable.map((doc) => doc.key)]);
+  const scope = state.snapshot?.room.id || '';
+  if (state.projectFileScope !== scope) { state.projectFileScope = scope; state.projectFileLimit = 256; }
+  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), project, readable.map((doc) => doc.key), state.projectFileLimit]);
   if (fingerprint === state.projectFingerprint) return;
   state.projectFingerprint = fingerprint;
+  const readableFiles = new Map();
+  for (const doc of readable) {
+    const identity = fileIdentity(doc.path, doc.sha256);
+    if (identity && !readableFiles.has(identity)) readableFiles.set(identity, doc);
+  }
   $('project-files').replaceChildren();
   const folder = project.kind === 'folder' || project.format === 'beanest-folder-project-v1';
   $('download-artifacts').textContent = folder ? t("下载已修改文件") : t("下载成果");
@@ -6072,7 +6121,8 @@ function renderProject(project) {
       $('project-files').append(element('p', t("跳过项统计暂不可用；目录按一项计，不推算目录内文件数量。"), 'detail-caption'));
     }
   }
-  for (const file of project.files) {
+  // Thousands of files are built in batches, not all on every new revision.
+  for (const file of project.files.slice(0, state.projectFileLimit)) {
     const details = element('details', '', 'project-file');
     details.append(element('summary', `${file.path} · ${!file.owner || file.owner === 'source' ? t("项目原稿") : displayName(file.owner)}`),
       element('p', t("版本 {p0} · SHA256 {p1}", { p0: project.revision, p1: file.sha256 }), 'detail-caption'));
@@ -6083,7 +6133,7 @@ function renderProject(project) {
         ? t("二进制文件（例如图片）· {p0} 字节，这里不显示内容。", { p0: Number.isSafeInteger(file.bytes) ? file.bytes : t("未知") })
         : t("二进制文件（例如图片）· {p0} 字节，这里不显示内容；点上面的“{p1}”可以拿到原样文件。", { p0: Number.isSafeInteger(file.bytes) ? file.bytes : t("未知"), p1: $('download-artifacts').textContent }), 'detail-caption'));
     } else {
-      const doc = readable.find((entry) => entry.path === file.path && entry.sha256 === file.sha256);
+      const doc = readableFiles.get(fileIdentity(file.path, file.sha256));
       if (doc) {
         const open = element('button', t("打开阅读"), 'quiet-button'); open.type = 'button'; open.dataset.openProjectFile = file.path;
         open.addEventListener('click', () => openDelivery(doc.key, open));
@@ -6099,6 +6149,11 @@ function renderProject(project) {
       details.append(preview, holder);
     }
     $('project-files').append(details);
+  }
+  if (project.files.length > state.projectFileLimit) {
+    const more = element('button', t("再显示一批 · 还有 {p0} 份", { p0: project.files.length - state.projectFileLimit }), 'quiet-button'); more.type = 'button'; more.id = 'more-project-files';
+    more.addEventListener('click', () => { state.projectFileLimit += 256; renderProject(state.snapshot?.project); });
+    $('project-files').append(more);
   }
   // Captured source files a partner removed are changes too; list them, not hide them.
   for (const file of Array.isArray(project.deleted_files) ? project.deleted_files : []) {
