@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from local_agent_coordinator.room_projection import room_state
 from local_agent_coordinator.room_service import RoomService, RoomError
 from local_agent_coordinator.agent_registry import default_registry
 from local_agent_coordinator.native_workspace import NativeWorkspaceError
@@ -1947,6 +1948,40 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         count = len(final["events"])
         callback({"type": "native_progress", "item_id": "late", "session_id": self.fake.calls[0]["session_id"], "text": "Late callback."})
         self.assertEqual(len(self.service.store.snapshot(created["room"]["id"])["events"]), count)
+
+    async def test_native_commentary_with_choices_records_options_and_is_not_repeated_as_final_chat(self):
+        # Catches: a running partner's optional question losing its options, the live card showing the raw
+        # block, or the same words posted again when the call ends.
+        ready, release = asyncio.Event(), asyncio.Event()
+        original = self.handler
+        text = "Shall the next check use the shorter window? I keep the original one until you say.\n```choices\nShorter window\nOriginal window\n```"
+        async def handler(agent, context, cwd):
+            value = original(agent, context, cwd)
+            if context["job"]["job_phase"] == "work":
+                call = self.fake.calls[-1]
+                call["on_activity"]({"type": "native_progress", "item_id": "bad-1", "session_id": call["session_id"],
+                                     "text": "Pick?\n```choices\nOnly one\n```"})
+                call["on_activity"]({"type": "native_progress", "item_id": "choice-1", "session_id": call["session_id"], "text": text})
+                value["message"] = text
+                ready.set()
+                await release.wait()
+            return value
+        self.fake.handler = handler
+        created = await self.create()
+        await within(ready.wait(), 5)
+        snapshot = self.service.store.snapshot(created["room"]["id"])
+        messages = [event for event in snapshot["events"] if event.get("native_progress")]
+        self.assertEqual([event["text"] for event in messages], ["Pick?\n```choices\nOnly one\n```", text])
+        self.assertNotIn("choices", messages[0])
+        self.assertEqual(messages[1]["choices"], [{"id": "c1", "label": "Shorter window"}, {"id": "c2", "label": "Original window"}])
+        self.assertIs(messages[1]["non_blocking"], True)
+        projected = room_state(snapshot, {}, lambda job: "full_access")
+        job = next(job for job in projected["jobs"] if job["id"] == messages[1]["job_id"])
+        self.assertEqual(job["latest_public_progress"]["choices"], messages[1]["choices"])
+        release.set()
+        await self.settle()
+        final = await self.service.read_room(created["room"]["id"])
+        self.assertEqual(sum(event.get("text") == text for event in final["events"]), 1)
 
     async def test_unchanged_metadata_outside_task_scope_is_dropped_without_import(self):
         original = self.handler

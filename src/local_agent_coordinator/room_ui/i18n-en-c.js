@@ -1327,5 +1327,9 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "来源工作副本：{p0}。": "Source working copy: {p0}.",
   "请先定位这份工作副本，确认具体来源后再处理。": "Locate this working copy and confirm its exact source before handling it.",
   "两处目前均无该文件。可关闭并刷新提示；这里不会更改成果记录。": "Neither side currently has this file. Close this view and refresh the notice; this view does not change saved results.",
+  "现在不能回答这道选择题，请先查看任务状态。": "This question cannot be answered right now. Check the task status first.",
+  "已回答：{p0}": "Answered: {p0}",
+  "正在发送：{p0}": "Sending: {p0}",
+  "不回答也会按原计划继续": "Work continues as planned if you don't answer",
 
 });

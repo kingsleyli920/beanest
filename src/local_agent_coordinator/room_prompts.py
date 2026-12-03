@@ -305,6 +305,10 @@ _DIRECTED_CONTEXT_INSTRUCTION = (
     "addressed requests; another peer's directed supplement is shared context, not an extra request for you to reply. "
     "Other peers may continue their existing owned work. A directed answer/resume/recovery message does not change "
     "the whole task's existing owners, dependencies, scope or permissions. "
+    "To offer the user an optional choice while you keep working under the current plan, end that message with a line "
+    "```choices, then 2-4 short options one per line (under 80 characters each), then a line ```. The user sees buttons, "
+    "and a click sends the chosen option back as the user's message. It never pauses you, so say what you do meanwhile; "
+    "a decision you cannot proceed without still uses needs_user or a user_decision block. "
 )
 
 
