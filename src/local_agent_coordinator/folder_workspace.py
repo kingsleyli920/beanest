@@ -174,11 +174,13 @@ class FolderWorkspace(ProjectWorkspace):
         raw = self._read(revisions, commit["snapshot_id"] + ".json")
         if _hash(raw) != commit["sha256"]:
             raise ProjectWorkspaceError("project_storage_corrupt")
-        value = self._decode_json(raw)
         # Bytes are re-read and hashed every time; only the per-file checks of
-        # identical, already validated bytes are skipped on each UI poll.
+        # identical, already validated bytes are skipped on each UI poll. Those
+        # bytes already passed the duplicate-key decoder, so the fast one gives
+        # the same value; a long room's index has thousands of entries.
         if (commit["sha256"], revision) in _VALIDATED_INDEXES:
-            return value
+            return json.loads(raw)
+        value = self._decode_json(raw)
         if (not isinstance(value, dict)
                 or set(value) - {"deleted"} != {"format", "revision", "files", "source", "excluded"}
                 or value["format"] != FORMAT or value["revision"] != revision

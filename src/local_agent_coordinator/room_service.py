@@ -420,6 +420,19 @@ def _sessions(snapshot):
     return [*snapshot["members"], *snapshot.get("parallel_sessions", ())]
 
 
+def _metadata_in_batches(project, paths):
+    """What metadata_for_paths over successive 16-path batches returned, read
+    from one index decode. Each call re-reads and hashes the whole index, and a
+    long room's poll made dozens of them."""
+    if not paths:
+        return []
+    position = {path: offset for offset, path in enumerate(paths)}
+    files = project.metadata_for_paths(list(paths))
+    if len(position) != len(paths) or any(file["path"] not in position for file in files):
+        return [file for offset in range(0, len(paths), 16) for file in project.metadata_for_paths(paths[offset:offset + 16])]
+    return sorted(files, key=lambda file: position[file["path"]] // 16)
+
+
 class RoomService(RoomPromptMixin):
     def __init__(self, state_path: Path, workspace: Path, *, invoke=None, clock=time.time,
                  registry: AgentRegistry | None = None, runner=None, partners=None, native_invoke=None):
@@ -1531,7 +1544,7 @@ class RoomService(RoomPromptMixin):
             root = self.workspace.parent / "project-artifacts"
             # Only fresh room creation may initialize files. History reads must
             # not silently replace a missing/corrupt repository with an empty one.
-            mode = self.store.snapshot(room_id)["room"]["mode"]
+            mode = self.store.snapshot(room_id, events=False)["room"]["mode"]
             if mode in {"project_folder", "native_project"}:
                 self._projects[room_id] = FolderWorkspace(self.workspace.parent / "folder-artifacts", room_id, create=create)
             else:
@@ -1563,8 +1576,7 @@ class RoomService(RoomPromptMixin):
                                                             None if snapshot["room"]["mode"] == "python_sandbox" else "not_requested")}
                 if snapshot["room"]["mode"] == "native_project":
                     paths = sorted({path for task in (snapshot.get("team") or {}).get("tasks", []) for path in task["write_paths"]})
-                    metadata = [file for offset in range(0, len(paths), 16)
-                                for file in self._project(room_id).metadata_for_paths(paths[offset:offset + 16])]
+                    metadata = _metadata_in_batches(self._project(room_id), paths)
                     changed = {file["path"]: file for file in project["files"]}
                     changed.update({file["path"]: changed.get(file["path"], file) for file in metadata})
                     snapshot["project"]["files"] = list(changed.values())
@@ -1580,9 +1592,8 @@ class RoomService(RoomPromptMixin):
                         try:
                             pending_paths = sorted({item["path"] for item in [*workspace["blocked"], *workspace["conflicts"]]}
                                                    - changed.keys())
-                            for offset in range(0, len(pending_paths), 16):
-                                changed.update({file["path"]: file for file in self._project(room_id).metadata_for_paths(
-                                    pending_paths[offset:offset + 16])})
+                            changed.update({file["path"]: file for file in _metadata_in_batches(
+                                self._project(room_id), pending_paths)})
                             projection = native_workspace.pending_blocked(state,
                                 {path: file["sha256"] for path, file in changed.items()})
                         except (native_workspace.NativeWorkspaceError, ProjectWorkspaceError, OSError):
@@ -1605,8 +1616,7 @@ class RoomService(RoomPromptMixin):
                 # An assessment run has no tasks of its own. Earlier delivered
                 # unchanged source files still need exact current-head proof.
                 paths = sorted({file["path"] for file in deliveries} - actual.keys())
-                for offset in range(0, len(paths), 16):
-                    actual.update({file["path"]: file for file in self._project(room_id).metadata_for_paths(paths[offset:offset + 16])})
+                actual.update({file["path"]: file for file in _metadata_in_batches(self._project(room_id), paths)})
             # A file an unfinished task is reworking is checked once that task
             # delivers; until then it is neither verified nor a mismatch.
             reworking = {path for task in (snapshot.get("team") or {}).get("tasks", [])
