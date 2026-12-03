@@ -128,8 +128,12 @@ class TeamRunHTTPTests(unittest.TestCase):
         client=RoomHTTPClient(publish_connection(self.server,self.root))
         value=asyncio.run(client.continue_run(first["room"]["id"],"Another explicit goal","all","mcp-next",
                         run_id=current["id"],revision=current["revision"],digest=current["digest"]))
-        self.assertEqual(value["current_run"]["number"],2)
+        # The app serves bounded views, so the reply is a small acknowledgement naming the new run.
+        self.assertTrue(value["acknowledged"])
+        started=value["current_run_id"]
+        self.assertNotEqual(started,current["id"])
         value=self.ready(first["room"]["id"])
+        self.assertEqual((value["current_run"]["id"],value["current_run"]["number"]),(started,2))
         self.assertTrue(any(event["kind"]=="run_started" and event["sender"]=="mcp" for event in value["events"]))
         archive=asyncio.run(client.export(first["room"]["id"],value["project"]["revision"]))
         self.assertEqual(archive["files_count"],2)
