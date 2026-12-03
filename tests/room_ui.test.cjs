@@ -4433,6 +4433,37 @@ test('objective delivery aggregates verified stages at a checkpoint without prom
   assert.equal(ui.posts().length, 0);
 });
 
+test('a long objective with thousands of delivered and inherited files stays quick and lists each file once', { timeout: 60000 }, async () => {
+  // Catches the pairwise (and, for inherited files, cubic) matching that froze
+  // the page for many seconds on every poll once a room delivered ~4000 files.
+  const saved = objectiveDeliveryFixture(); const baseline = addObjectiveBaseline(saved);
+  const run = saved.current_run; const digest = saved.project.snapshot_sha256;
+  const hash = (text) => createHash('sha256').update(text).digest('hex');
+  const bulk = Array.from({ length: 2000 }, (_, index) => ({ path: `scripts/part_${index}.gd`, sha256: hash(`part ${index}`) }));
+  saved.objective.delivery.files.push(
+    ...bulk.map((file) => ({ ...file, verified: true, run_id: run.id, revision: 3, digest, review_kind: 'self_check' })),
+    // A file delivered twice in the list is still one document.
+    { path: 'second.md', sha256: saved.project.files[1].sha256, verified: true, run_id: run.id, revision: 3, digest, review_kind: 'self_check' },
+    // The current delivery carries the inherited first.md exactly, so its baseline copy is not listed again.
+    { path: 'first.md', sha256: baseline.binding.sha256, verified: true, run_id: baseline.binding.run_id,
+      revision: baseline.binding.revision, digest: baseline.binding.digest, review_kind: 'independent_review' });
+  const carried = { run_id: baseline.binding.run_id, path: 'carried.md', sha256: hash('carried'), review_kind: 'self_check' };
+  saved.objective.baseline.files.push(carried, ...bulk.map((file) => ({ ...file, run_id: baseline.binding.run_id, review_kind: 'self_check' })));
+  const started = Date.now();
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  for (let poll = 0; poll < 3; poll++) await ui.poll();
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 8000, `opening and polling a 4000-file objective took ${elapsed} ms`);
+  const keys = [...descendants(ui.get('document-shortcuts')), ...descendants(ui.get('document-more-items'))]
+    .map((node) => node.dataset.documentKey).filter(Boolean);
+  const baselineKeys = keys.filter((key) => key.includes(':baseline:'));
+  assert.deepEqual(baselineKeys.map((key) => key.split(':').at(-1)).sort(), ['carried.md'],
+    'only the inherited file the current delivery does not carry is listed as earlier work');
+  assert.equal(keys.filter((key) => key.endsWith(':second.md') && !key.includes(':baseline:')).length, 1, 'second.md is listed once');
+  assert.equal(keys.filter((key) => key.endsWith(':first.md') && !key.includes(':baseline:')).length, 2,
+    'the current first.md and the re-delivered older first.md are distinct files');
+});
+
 test('a delivery mismatch is reported when the objective ends, not while it is still advancing', async () => {
   // Catches 部分目标成果与已交付版本不一致 shown mid-run while a later task was still reworking the file.
   const saved = objectiveDeliveryFixture(); saved.objective.status = 'running';
