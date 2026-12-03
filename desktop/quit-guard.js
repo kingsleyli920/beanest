@@ -49,7 +49,6 @@ function withTimeout(promise, timeoutMs) {
     promise,
     new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error('quit_status_timeout')), timeoutMs);
-      timer.unref?.();
     }),
   ]).finally(() => clearTimeout(timer));
 }
