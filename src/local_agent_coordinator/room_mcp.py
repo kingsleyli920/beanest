@@ -156,6 +156,7 @@ class RoomHTTPClient:
         self.connection = _read_connection(self.path)
         self.timeout = timeout
         self.paging_supported = False
+        self._negotiated = False
 
     def _check_connection(self):
         current = _read_connection(self.path)
@@ -239,19 +240,37 @@ class RoomHTTPClient:
         result = await self._request("GET", "/api/mcp/status")
         capabilities = result.get("capabilities")
         self.paging_supported = isinstance(capabilities, dict) and capabilities.get("room_paging_v1") is True
+        self._negotiated = True
         return result
 
-    def _mutation_path(self, path):
-        return path + "?response=ack" if self.paging_supported else path
+    async def _paging(self):
+        """Whether the app serves bounded room views, read once on first need.
+
+        Without it a read or a reply to a change carries the room's whole
+        history: tens of MB for a long room, in every reply, to a caller that
+        never asked for room_status first."""
+        if not self._negotiated:
+            try:
+                await self.status()
+            except RoomClientError as error:
+                if error.code in {"stale_instance", "connection_changed"}:
+                    raise  # Not the app this client was given: nothing more goes to it.
+                # Otherwise the request still goes out the old way and reports its own
+                # outcome; the capabilities are asked for again next time.
+                return False
+        return self.paging_supported
+
+    async def _mutation_path(self, path):
+        return path + "?response=ack" if await self._paging() else path
 
     async def list_rooms(self):
-        return await self._request("GET", "/api/mcp/rooms?view=compact" if self.paging_supported else "/api/mcp/rooms")
+        return await self._request("GET", "/api/mcp/rooms?view=compact" if await self._paging() else "/api/mcp/rooms")
 
     async def projects(self):
         return await self._request("GET", "/api/mcp/projects")
 
     async def partners(self):
-        return await self._request("GET", "/api/mcp/partners?view=compact" if self.paging_supported else "/api/mcp/partners")
+        return await self._request("GET", "/api/mcp/partners?view=compact" if await self._paging() else "/api/mcp/partners")
 
     async def start(self, goal, target, request_id, *, mode="text", participants=None, project_id=None,
                     collaboration=False, work_mode=None):
@@ -277,15 +296,15 @@ class RoomHTTPClient:
             raise RoomClientError("invalid_arguments")
         if collaboration:
             body["collaboration"] = True
-        return await self._request("POST", self._mutation_path("/api/mcp/rooms"), body)
+        return await self._request("POST", await self._mutation_path("/api/mcp/rooms"), body)
 
     async def read(self, room_id):
         path = "/api/mcp/rooms/" + _room_id(room_id)
-        return await self._request("GET", path + "/state" if self.paging_supported else path)
+        return await self._request("GET", path + "/state" if await self._paging() else path)
 
     async def events(self, room_id, *, before_seq=None, after_seq=None, through_seq=None,
                      limit=None, max_bytes=None):
-        if not self.paging_supported:
+        if not await self._paging():
             raise RoomClientError("paging_unavailable")
         if before_seq is not None and after_seq is not None:
             raise RoomClientError("invalid_arguments")
@@ -304,7 +323,7 @@ class RoomHTTPClient:
 
     async def text(self, room_id, kind, sha256, *, run_id=None, objective_id=None,
                    job_id=None, task_id=None, result_version=None, seq=None, execution_id=None):
-        if not self.paging_supported:
+        if not await self._paging():
             raise RoomClientError("paging_unavailable")
         fields_by_kind = {
             "room_goal": set(), "run_goal": {"run_id"}, "objective_goal": {"objective_id"},
@@ -334,21 +353,21 @@ class RoomHTTPClient:
         return await self._request("GET", path)
 
     async def job(self, room_id, job_id):
-        if not self.paging_supported:
+        if not await self._paging():
             raise RoomClientError("paging_unavailable")
         return await self._request("GET", "/api/mcp/rooms/" + _room_id(room_id) + "/jobs?job_id=" + _room_id(job_id))
 
     async def run(self, room_id, run_id):
-        if not self.paging_supported:
+        if not await self._paging():
             raise RoomClientError("paging_unavailable")
         return await self._request("GET", "/api/mcp/rooms/" + _room_id(room_id) + "/runs?run_id=" + _room_id(run_id) + "&view=compact")
 
     async def send(self, room_id, text, target, request_id):
-        return await self._request("POST", self._mutation_path("/api/mcp/rooms/" + _room_id(room_id) + "/messages"), {
+        return await self._request("POST", await self._mutation_path("/api/mcp/rooms/" + _room_id(room_id) + "/messages"), {
             "text": _message(text), "target": _target(target), "request_id": _text(request_id, 512)})
 
     async def cancel(self, room_id):
-        return await self._request("POST", self._mutation_path("/api/mcp/rooms/" + _room_id(room_id) + "/cancel"), {})
+        return await self._request("POST", await self._mutation_path("/api/mcp/rooms/" + _room_id(room_id) + "/cancel"), {})
 
     async def continue_run(self, room_id, text, target, request_id, *, run_id, revision, digest, retry=False, work_mode=None):
         if (type(retry) is not bool or (revision is not None and (type(revision) is not int or revision < 0))
@@ -361,7 +380,7 @@ class RoomHTTPClient:
             if not isinstance(work_mode, str) or work_mode not in WORK_MODES:
                 raise RoomClientError("invalid_arguments")
             body["work_mode"] = work_mode
-        return await self._request("POST",self._mutation_path("/api/mcp/rooms/"+_room_id(room_id)+"/runs"),body)
+        return await self._request("POST",await self._mutation_path("/api/mcp/rooms/"+_room_id(room_id)+"/runs"),body)
 
     async def export(self, room_id, revision):
         if type(revision) is not int or revision < 0:

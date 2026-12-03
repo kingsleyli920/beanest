@@ -263,7 +263,8 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.is_error)
             wire = str(result)
             self.assertIn("remote_state_unknown=true", wire)
-            self.assertEqual(len(self.http.requests), 1)
+            # The client reads the app's capabilities once, then makes the one attempt.
+            self.assertEqual(len(self.http.requests), 2)
             self.assertEqual(self.http.creates, 1)
             self.http.mode = "error"
             result = await client.call_tool("room_send", {"room_id": ROOM_ID, "text": "Info",
@@ -272,7 +273,7 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("remote_error", str(result))
             self.assertNotIn("PRIVATE_PROVIDER_DETAIL", str(result))
             self.assertNotIn(self.http.token, str(result))
-            self.assertEqual(len(self.http.requests), 2)
+            self.assertEqual(len(self.http.requests), 3)
 
     async def test_artifact_mode_and_recoverable_or_unknown_project_errors_cross_stdio(self):
         async with Client(self.parameters(), read_timeout_seconds=10) as client:
@@ -291,7 +292,7 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.is_error)
             self.assertIn("project_initialization_unconfirmed", str(result))
             self.assertIn("remote_state_unknown=true", str(result))
-            self.assertEqual(len(self.http.requests), 3, "no automatic retry")
+            self.assertEqual(len(self.http.requests), 4, "one capability read, then no automatic retry")
 
     async def test_sandbox_mode_and_unknown_initialization_cross_stdio_without_retry(self):
         async with Client(self.parameters(), read_timeout_seconds=10) as client:
@@ -305,7 +306,7 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.is_error)
             self.assertIn("execution_initialization_unconfirmed", str(result))
             self.assertIn("remote_state_unknown=true", str(result))
-            self.assertEqual(len(self.http.requests), 2)
+            self.assertEqual(len(self.http.requests), 3)
 
 
     async def test_project_and_partner_catalogues_are_readonly_real_stdio_tools(self):
@@ -329,7 +330,7 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("partner_enable", tools)
             self.assertNotIn("partner_check", tools)
         self.assertEqual([(method, path) for method, path, _ in self.http.requests],
-                         [("GET", "/api/mcp/projects"), ("GET", "/api/mcp/partners")])
+                         [("GET", "/api/mcp/projects"), ("GET", "/api/mcp/status"), ("GET", "/api/mcp/partners")])
         self.assertEqual(self.http.creates, 0)
 
     async def test_selected_participants_and_project_id_cross_stdio_unchanged(self):
@@ -338,7 +339,7 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
         async with Client(self.parameters(), read_timeout_seconds=10) as client:
             result = await client.call_tool("room_start", arguments)
             self.assertFalse(result.is_error)
-            self.assertEqual(self.http.requests, [("POST", "/api/mcp/rooms", arguments)])
+            self.assertEqual(self.http.requests, [("GET", "/api/mcp/status", None), ("POST", "/api/mcp/rooms", arguments)])
             self.assertEqual(result.structured_content["room"]["id"], ROOM_ID)
             # A later user clarification has no participant/project mutation fields.
             message = {"room_id": ROOM_ID, "text": "Keep the scope small", "target": "helper", "request_id": "clarify"}
@@ -384,7 +385,9 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result.is_error)
                 self.assertIn(code, str(result))
                 self.assertIn("remote_state_unknown=" + unknown, str(result))
-                self.assertEqual(len(self.http.requests), number, "one transport attempt per explicit call")
+                # The app refuses the capability read too, so each call asks again and then
+                # makes its one attempt the old way.
+                self.assertEqual(len(self.http.requests), 2 * number, "one transport attempt per explicit call")
         self.assertEqual(self.http.creates, 0)
 
     async def test_invalid_participant_shapes_and_project_ids_do_not_dispatch_http(self):
@@ -442,6 +445,23 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page["events"], self.http.page_events)
         self.assertIn("after_seq=0&through_seq=4&limit=1", self.http.requests[-1][1])
         self.assertEqual(len(self.http.requests), 4)
+
+    async def test_a_caller_that_skips_room_status_still_gets_a_small_ack_and_bounded_state(self):
+        # Catches: room_send and room_read before any room_status getting the room's whole history
+        # back. On the 九烛 room that was a 62 MB reply per message, and +250 MB in the app's process.
+        self.http.paging = True
+        client = RoomHTTPClient(self.connection)
+        ack = await client.send(ROOM_ID, "继续", "all", "no-status-first")
+        self.assertTrue(ack["acknowledged"])
+        self.assertEqual([request[:2] for request in self.http.requests],
+                         [("GET", "/api/mcp/status"), ("POST", "/api/mcp/rooms/" + ROOM_ID + "/messages?response=ack")])
+        state = await RoomHTTPClient(self.connection).read(ROOM_ID)
+        self.assertEqual(state["projection"], "room_state_v1")
+        self.assertNotIn("events", state)
+        self.assertEqual(self.http.requests[-1][:2], ("GET", "/api/mcp/rooms/" + ROOM_ID + "/state"))
+        await client.send(ROOM_ID, "再说一句", "all", "second")
+        self.assertEqual(sum(request[1] == "/api/mcp/status" for request in self.http.requests), 2,
+                         "each client negotiates once, not before every request")
 
     async def test_paged_unknown_ack_is_not_retried_or_recreated(self):
         self.http.paging = True
@@ -620,8 +640,9 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
         await client.send(ROOM_ID, text, "all", "long-send")
         await client.continue_run(ROOM_ID, text, "all", "long-run", run_id=ROOM_ID,
                                   revision=1, digest="a" * 64)
-        self.assertEqual(len(self.http.requests), 3)
-        for _, _, body in self.http.requests:
+        posts = [body for method, _, body in self.http.requests if method == "POST"]
+        self.assertEqual(len(posts), 3)
+        for body in posts:
             self.assertEqual(body.get("goal", body.get("text")), text)
 
     async def test_message_past_the_old_1_mib_limit_is_dispatched_whole(self):
@@ -632,8 +653,9 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
         self.http.mode = "message_ack"
         await client.send(ROOM_ID, text, "all", "large-send")
         await client.continue_run(ROOM_ID, text, "all", "large-run", run_id=ROOM_ID, revision=1, digest="a" * 64)
-        self.assertEqual(len(self.http.requests), 3)
-        for _, _, body in self.http.requests:
+        posts = [body for method, _, body in self.http.requests if method == "POST"]
+        self.assertEqual(len(posts), 3)
+        for body in posts:
             self.assertEqual(len(body.get("goal", body.get("text")).encode()), 2097156)
 
     async def test_json_escaped_message_and_a_body_past_the_old_8_mib_limit_are_sent(self):
@@ -646,7 +668,7 @@ class RoomMCPTests(unittest.IsolatedAsyncioTestCase):
         text = "\x01" * (4 * 1024 * 1024)
         await client.send(ROOM_ID, text, "all", "escaped-large")
         self.assertEqual(self.http.requests[-1][2]["text"], text)
-        self.assertEqual(len(self.http.requests), 2)
+        self.assertEqual(len([request for request in self.http.requests if request[0] == "POST"]), 2)
 
     async def test_registered_agent_targets_are_not_frozen_in_mcp_schema(self):
         async with Client(self.parameters(), read_timeout_seconds=10) as client:
