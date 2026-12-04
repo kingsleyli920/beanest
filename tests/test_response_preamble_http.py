@@ -57,6 +57,9 @@ class PreambleRecoveryFixture(FenceRecoveryFixture):
             except (ValueError, UnicodeError, RecursionError):
                 raise self.old_acp.ACPError('invalid_response_json') from None
         self.old_acp.adapters._strict_json = retired_precheck
+        # The connection and the call skeleton now live in the shared ACP
+        # client; its private copy must read through the same adapters.
+        self.old_acp.acp_client.adapters = self.old_acp.adapters
         self.permissions = []
         self.archived = archived
 
