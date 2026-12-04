@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from local_agent_coordinator import native_adapters
+from local_agent_coordinator import native_adapters as native
 
 # The stand-in CLI: an MCP-like child at once, then after a pause the commands
 # named on its command line, waiting for each and printing how each ended.
@@ -101,6 +102,33 @@ class StuckToolTests(unittest.TestCase):
         self.assertEqual(native_adapters._cpu_seconds("1:02:03.00"), 3723.0)
         self.assertEqual(native_adapters._cpu_seconds("2-01:00:00"), 2 * 86400 + 3600)
         self.assertIsNone(native_adapters._cpu_seconds("n/a"))
+
+
+class CliHelperTests(unittest.TestCase):
+    def test_helpers_from_the_cli_bundle_are_not_commands_but_what_it_runs_is(self):
+        # Catches the 九烛 room: Codex's own node_repl and codex-code-mode-host, started from
+        # ChatGPT.app after launch and idle between uses, were ended as stuck commands every 30
+        # minutes for nine days. Command lines are copied from that room's process table.
+        codex = ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/../CodexCLI.app/Contents/MacOS/codex "
+                 "exec --json --skip-git-repo-check -s danger-full-access")
+        late = 1000.0 + 600
+        table = {
+            100: (1, 1000.0, 1.0, codex),
+            101: (100, late, 0.1, "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"),
+            102: (100, late, 0.1, "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex-code-mode-host"),
+            103: (100, late, 0.6, "npm exec @elgato/mcp-server@0.1.5   "),
+            104: (100, late, 0.0, "/bin/zsh -lc cat /tmp/steam.pipe"),
+            105: (100, late, 0.0, "cat /tmp/steam.pipe"),  # a shell that exec'd its single command
+            106: (100, late, 0.0, codex + " resume"),       # the CLI run again as a command
+        }
+        roots = {root for root, _ in native._tool_trees(100, table)}
+        self.assertEqual(roots, {104, 105, 106})
+        # Claude Code runs from a plain path: nothing is a helper by bundle there.
+        claude = {200: (1, 1000.0, 1.0, "/Users/someone/bin/claude -p --output-format stream-json"),
+                  201: (200, late, 0.0, "/bin/zsh -c source /tmp/snapshot.sh && eval 'sleep 999'")}
+        self.assertEqual({root for root, _ in native._tool_trees(200, claude)}, {201})
+        # A bundle path with a space is not split into a bogus bundle.
+        self.assertIsNone(native._cli_bundle("/Applications/Some App.app/Contents/MacOS/cli exec"))
 
 
 from tests import test_partner_resolved_blocks as blocks  # noqa: E402
