@@ -851,11 +851,32 @@ def _process_details():
     return result
 
 
+def _cli_bundle(command):
+    """The app bundle a CLI runs from (its outermost .app), if its path shows one."""
+    end = command.find('.app/')
+    if end < 0 or ' ' in command[:end]:
+        return None
+    return command[:end + 4] + '/'
+
+
+def _cli_helper(cli_command, command):
+    """A program from the CLI's own bundle that is not the CLI itself.
+
+    Codex starts node_repl and codex-code-mode-host from ChatGPT.app well after
+    launch and leaves them idle between uses: they are its own servers, not a
+    command, and ending them every 30 minutes only broke its tools.
+    """
+    bundle = _cli_bundle(cli_command)
+    return (bundle is not None and command.startswith(bundle)
+            and command.split(' ', 1)[0] != cli_command.split(' ', 1)[0])
+
+
 def _tool_trees(cli_pid, table):
     """Each command the CLI is running now: its root process and every process under it.
 
     A command is a child the CLI started after its first seconds that is not one
-    of its MCP servers. Codex and Claude Code both run commands as children.
+    of its MCP servers or other helpers from its own bundle. Codex and Claude
+    Code both run commands as children.
     """
     cli = table.get(cli_pid)
     if cli is None:
@@ -866,7 +887,8 @@ def _tool_trees(cli_pid, table):
     trees = {}
     for root in children.get(cli_pid, ()):
         parent, birth, _cpu, command = table[root]
-        if birth < cli[1] + _TOOL_START_GRACE_SECONDS or 'mcp' in command.lower():
+        if (birth < cli[1] + _TOOL_START_GRACE_SECONDS or 'mcp' in command.lower()
+                or _cli_helper(cli[3], command)):
             continue
         members, pending = set(), [root]
         while pending:
