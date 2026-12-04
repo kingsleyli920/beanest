@@ -440,6 +440,23 @@ class FolderWorkspace(ProjectWorkspace):
             finally:
                 os.close(blobs)
 
+    def verified_metadata_snapshot(self):
+        """Metadata plus a digest computed now from every stored file.
+
+        Each file is read and hash-checked afresh, as a full snapshot does, but
+        only one file's text is held at a time. A long room's action snapshot
+        otherwise kept ~400M characters of project text in memory to compute a
+        digest, and the service process stayed at ~1.8 GB afterwards.
+        """
+        with self._locked() as (room, revisions, _):
+            index = self._index(revisions, self._manifest(room))
+            blobs = _open_directory("blobs", parent=room)
+            try:
+                summary = self._summary(index, blobs, include_content=False)
+                return summary, self._display_digest(summary, index, blobs)
+            finally:
+                os.close(blobs)
+
     def materialize_snapshot(self, destination, revision=None, *, cancelled=None):
         """Export immutable private bytes into a fresh host-owned directory.
 

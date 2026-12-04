@@ -1553,9 +1553,11 @@ class RoomService(RoomPromptMixin):
                                                       allow_new_text_files=mode == "text_artifacts")
         return self._projects[room_id]
 
-    def _snapshot(self, room_id, *, list_view=False, poll=False, metadata_only=False):
+    def _snapshot(self, room_id, *, list_view=False, poll=False, metadata_only=False, content=False):
         """poll=True only for display reads: can_recover_native may then come
-        from _recovery_display's cached audit. Every action keeps poll=False."""
+        from _recovery_display's cached audit. Every action keeps poll=False.
+        content=True only for the legacy full room read, which shows file text;
+        no decision reads it, and a long room's text ran to ~800 MB."""
         snapshot = self.store.snapshot(room_id, events=not list_view)
         for workspace in snapshot["native_workspaces"]:
             workspace["workspace_id"] = workspace["provider"]
@@ -1565,6 +1567,9 @@ class RoomService(RoomPromptMixin):
                 workspace = self._project(snapshot["room"]["id"])
                 if (metadata_only or list_view) and isinstance(workspace, FolderWorkspace):
                     project, digest = workspace.display_snapshot()
+                elif isinstance(workspace, FolderWorkspace) and not content:
+                    # Actions still verify every file now; nothing here reads the text.
+                    project, digest = workspace.verified_metadata_snapshot()
                 else:
                     project = workspace.snapshot()
                     digest = _project_digest(project)
@@ -4165,7 +4170,7 @@ class RoomService(RoomPromptMixin):
 
     async def read_room(self, room_id):
         self._available()
-        return self._snapshot(room_id, poll=True)
+        return self._snapshot(room_id, poll=True, content=True)
 
     async def read_native_changes(self, room_id, *, workspace_id, path):
         if self._closed:
