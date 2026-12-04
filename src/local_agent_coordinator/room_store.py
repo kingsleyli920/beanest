@@ -22,6 +22,7 @@ from .parallel_sessions import is_lane, lane_number, partner_of
 from .runtime_settings import normalized_settings, RuntimeSettingsError, read_only, native_permission
 from .execution_policy import public_call_limit, calls_available, stage_available, public_deadline, deadline_reached, task_settled
 from .room_contract import RoomError, checked_message, checked_text  # re-exported: callers import these from room_store
+from .message_choices import choice_fields
 
 PROJECT_MODES = ("python_artifacts", "python_sandbox", "project_files", "project_folder", "text_artifacts", "native_project")
 from .stop_policy import continues_automatically, OWN_RECOVERY
@@ -4237,7 +4238,8 @@ class RoomStore:
                 original_characters = len(text)
             self._event(db, job["room_id"], "message", sender=job["provider"], recipient="all", job_id=job_id,
                         text=text, native_progress=True, native_item_id=item_id, native_identity_sha256=identity_hash,
-                        truncated=event.get("truncated") is True, original_characters=original_characters)
+                        truncated=event.get("truncated") is True, original_characters=original_characters,
+                        **choice_fields(text))
             return True
 
     def record_native_execution(self, job_id, observation, status, binding=None):
@@ -5966,9 +5968,11 @@ class RoomStore:
                         recipient = help_request["to"] or "all"
                     elif team_context["job_phase"] in {"help", "review"}:
                         recipient = self._team.task(db, room_id, team_context["task_id"])["owner"]
+                # Choices never stand in for needs_user: a partner waiting on the user keeps the answer path.
                 self._event(db, room_id, "message", sender=provider, recipient=recipient,
                             text=message, job_id=job_id,
-                            **({"artifact_revision": artifact_revision} if artifact_revision is not None else {}))
+                            **({"artifact_revision": artifact_revision} if artifact_revision is not None else {}),
+                            **(choice_fields(message) if state != "needs_user" else {}))
             if artifact_revision is not None:
                 self._event(db, room_id, "artifact", sender=provider, job_id=job_id,
                             revision=artifact_revision, execution="disabled")

@@ -212,7 +212,8 @@ def room_state(snapshot, roles, permission_for, *, job_ids=None):
         public = ({"seq": message["seq"], "sender": message["sender"], "created_at": message["created_at"],
                    **text_fields("text", message["text"], "event_text", room_id, seq=message["seq"]),
                    "producer_truncated": message.get("truncated") is True,
-                   "original_characters": message.get("original_characters", len(message["text"]))} if message else None)
+                   "original_characters": message.get("original_characters", len(message["text"])),
+                   **({"choices": message["choices"]} if message.get("choices") else {})} if message else None)
         view = {**{key: job[key] for key in ("id", "provider", "kind", "status")},
             **dict.fromkeys(("phase", "run_id", "task_id", "result_version", "assignment_epoch")), **roles.get(job["id"], {}),
             "work_mode": mode, "runtime_settings": settings, "claim_seq": claim["seq"] if claim else None,

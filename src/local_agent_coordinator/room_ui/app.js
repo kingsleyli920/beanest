@@ -330,7 +330,7 @@ const state = {
   actionError: null, noticeReadFailure: false, busy: false, busyRequest: null, refreshing: false, pending: null, epoch: 0, authScope: null, scopeChanged: false,
   exportBusy: false, exportMessage: '', exportRoom: null,
   forkSource: null,
-  codeStatusSupported: false, codeStatusEntries: new Map(), codeStatusRendered: null, mediaSupported: false, media: null, mediaHistoryChoices: new Map(), reader: null, materialsRoom: null, runtimeOptions: null, runtimeSettings: null, runtimeScope: null, runtimeDraftDirty: false, runtimePermissionExplicit: false, workModeDraftDirty: false, runtimeDraftToken: null, workModeDraftToken: null, runtimeLoading: false, runtimeRefreshId: null, runtimeMessage: '', runtimePopoverOpen: false, runtimePopoverTrigger: null, runtimePartner: null,
+  codeStatusSupported: false, codeStatusEntries: new Map(), messageChoiceSends: new Map(), codeStatusRendered: null, mediaSupported: false, media: null, mediaHistoryChoices: new Map(), reader: null, materialsRoom: null, runtimeOptions: null, runtimeSettings: null, runtimeScope: null, runtimeDraftDirty: false, runtimePermissionExplicit: false, workModeDraftDirty: false, runtimeDraftToken: null, workModeDraftToken: null, runtimeLoading: false, runtimeRefreshId: null, runtimeMessage: '', runtimePopoverOpen: false, runtimePopoverTrigger: null, runtimePartner: null,
   executionPolicySupported: false, continuousObjectiveSupported: false, naturalContinuationSupported: false, naturalRuntimeSupported: false, roomPagingKnown: false, locationRestoreDeferred: false, roomPagingSupported: false, transportLimits: null,
   deliveryLimit: 256, deliveryScope: '', artifactLimit: 256, projectFileLimit: 256, projectFileScope: '',
   drafts: new Map(), roomNodes: new Map(), eventNodes: new Map(), progressNodes: new Map(),
@@ -1308,6 +1308,36 @@ async function sendCodeMergeRequest() {
   await submitPending();
 }
 $('code-merge-send').addEventListener('click', () => void sendCodeMergeRequest());
+// A partner's optional question answered with one click. The answer is an ordinary durable user
+// message whose text is the chosen option, sent apart from the composer so the draft and recipient
+// stay as they were. The partner was never waiting on it, so nothing here pauses or resumes work.
+function messageChoiceKey(roomId, seq) { return `${roomId}:${seq}`; }
+function messageChoiceSending(roomId, seq) {
+  const sent = state.messageChoiceSends.get(messageChoiceKey(roomId, seq));
+  // A request the host refused outright gives the buttons back; one still unconfirmed never does.
+  return sent && sent.request.receiptBlocked !== true ? sent : null;
+}
+async function submitMessageChoice(event, choice) {
+  const snapshot = state.snapshot; const room = state.selected;
+  if (!room || snapshot?.room.id !== room || !state.connected || state.busy || state.managementBusy || state.pending
+      || !activeEntry(snapshot.room) || messageChoiceSending(room, event.seq) || typeof choice?.label !== 'string') return;
+  const text = choice.label.trim(); if (!text || !checkUserText(text)) return;
+  const asker = (snapshot.members || []).some((member) => (member.id || member.provider) === event.sender) ? event.sender : 'all';
+  let body = { request_id: crypto.randomUUID(), text, target: asker };
+  if (naturalContinuation(snapshot, asker)) {
+    // A running team takes the user's words as a continuation of the same run, like the composer does.
+    const target = [asker, 'all'].find((candidate) => { const natural = naturalContinuation(snapshot, candidate); return natural?.canSend || natural?.canHold; });
+    if (!target) { showNotice(t("现在不能回答这道选择题，请先查看任务状态。"), 'error'); return; }
+    body = { ...body, target, intent: 'continue', binding: { ...naturalContinuation(snapshot, target).binding } };
+  }
+  saveDraft();
+  const request = capturePendingIntent({ kind: 'message', roomId: room, detached: true, composerIndependent: true, body }, snapshot);
+  state.messageChoiceSends.set(messageChoiceKey(room, event.seq), { label: text, request });
+  state.pending = request;
+  renderEvents(snapshot, { preservePosition: true });
+  await submitPending();
+  if (state.snapshot?.room.id === room) renderEvents(state.snapshot, { preservePosition: true });
+}
 $('code-merge-target').addEventListener('change', renderCodeStatus);
 
 async function refreshCodeStatus(force = false, refreshRemote = false) {
@@ -5769,11 +5799,13 @@ function renderMemberPublicProgress(snapshot, member) {
   }
   const details = element('details', '', 'public-progress-details'); details.open = expanded;
   const summary = element('summary');
-  const characters = [...publicMessage.text];
+  // Options a partner offered are answered in the conversation; here only the words themselves.
+  const shownText = Array.isArray(publicMessage.choices) ? withoutChoicesBlock(publicMessage.text) : publicMessage.text;
+  const characters = [...shownText];
   summary.append(element('span', `${active ? t("本次进展原话") : t("此前进展原话（已结束）")} · ${timeLabel(publicMessage.created_at)}`, 'public-progress-source'));
-  if (active) summary.append(element('span', characters.length > 160 ? `${characters.slice(0, 160).join('')}…` : publicMessage.text, 'public-progress-preview'));
+  if (active) summary.append(element('span', characters.length > 160 ? `${characters.slice(0, 160).join('')}…` : shownText, 'public-progress-preview'));
   details.append(summary);
-  const original = element('p', publicMessage.text, 'public-progress-original'); details.append(original);
+  const original = element('p', shownText, 'public-progress-original'); details.append(original);
   if (projectedProgress?.text_truncated) {
     const read = element('button', t("读取完整原话"), 'quiet-button'); read.type = 'button';
     read.addEventListener('click', async () => {

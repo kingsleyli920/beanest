@@ -460,6 +460,58 @@ function messageTextNode(event, body) {
   window.BeanestMarkdown.render(body, node);
   return node;
 }
+// A partner may end a message with a few options the user can pick while it keeps working. The host
+// records them only from a well-formed block at the very end, so leaving that block out of the shown
+// text hides nothing else; anything malformed was never recorded and shows as written.
+function messageChoices(event) {
+  if (event.kind !== 'message' || event.sender === 'user' || event.non_blocking !== true || !Array.isArray(event.choices)
+      || event.choices.length < 2 || event.choices.length > 4) return null;
+  const labels = event.choices.map((choice) => choice?.label);
+  if (labels.some((label) => typeof label !== 'string' || !label.trim() || label.length > 80) || new Set(labels).size !== labels.length) return null;
+  return event.choices;
+}
+function withoutChoicesBlock(text) {
+  const lines = text.trimEnd().split('\n');
+  if (lines.at(-1)?.trim() !== '```') return text;
+  const start = lines.slice(0, -1).map((line) => line.trim()).lastIndexOf('```choices');
+  return start > 0 ? lines.slice(0, start).join('\n').trimEnd() : text;
+}
+// Which option answered each question, read from the conversation itself so it survives a reload: the
+// first later user message whose text is one of the options. A newer open question with the same option
+// takes the answer first. A click whose message is still on its way shows as sending.
+function messageChoiceAnswers(events, roomId) {
+  const open = []; const answers = new Map();
+  for (const event of events) {
+    if (messageChoices(event)) { open.push(event); continue; }
+    if (event.kind !== 'message' || event.sender !== 'user') continue;
+    const said = typeof event.text === 'string' ? event.text : typeof event.text_preview === 'string' ? event.text_preview : '';
+    const index = open.findLastIndex((question) => question.choices.some((choice) => choice.label === said.trim()));
+    if (index >= 0) { answers.set(open[index].seq, { label: said.trim(), sent: true }); open.splice(index, 1); }
+  }
+  for (const question of open) {
+    const sending = messageChoiceSending(roomId, question.seq);
+    if (sending) answers.set(question.seq, { label: sending.label, sent: false });
+  }
+  return answers;
+}
+function messageChoiceCard(event, choices, readOnly) {
+  const card = element('div', '', 'message-choices'); card.dataset.choiceSeq = String(event.seq);
+  const answer = event.choice_answer || null;
+  const options = element('div', '', 'message-choice-options');
+  for (const choice of choices) {
+    const chosen = answer?.label === choice.label;
+    const button = element('button', choice.label, `message-choice${chosen ? ' chosen' : ''}`);
+    button.type = 'button'; button.dataset.choiceId = String(choice.id ?? '');
+    button.disabled = !!answer || readOnly;
+    if (chosen) button.setAttribute('aria-pressed', 'true');
+    if (!answer && !readOnly) button.addEventListener('click', () => void submitMessageChoice(event, choice));
+    options.append(button);
+  }
+  const note = answer ? (answer.sent ? t("已回答：{p0}", { p0: answer.label }) : t("正在发送：{p0}", { p0: answer.label }))
+    : t("不回答也会按原计划继续");
+  card.append(options, element('p', note, 'message-choice-note'));
+  return card;
+}
 function eventNode(event, jobs, sourceMembers = null) {
   event = checkpointQuestionEvent(event, null);
   const request = peerRequest(event, jobs);
@@ -508,9 +560,12 @@ function eventNode(event, jobs, sourceMembers = null) {
     : element('span', `→ ${event.recipient ? recipientName : t("房间")}`, 'event-recipient'));
   if (request) heading.append(element('span', jobKind(event, jobs) === 'review' ? t("审核请求") : t("求助"), 'request-label'));
   heading.append(element('time', timeLabel(event.created_at, !!sourceMembers), 'event-time'));
-  const body = typeof event.text === 'string' ? event.text : typeof event.text_preview === 'string' ? event.text_preview : t("消息正文暂不可用");
+  const choices = messageChoices(event);
+  const raw = typeof event.text === 'string' ? event.text : typeof event.text_preview === 'string' ? event.text_preview : t("消息正文暂不可用");
+  const body = choices ? withoutChoicesBlock(raw) : raw;
   content.append(heading, messageTextNode(event, body));
   appendMediaReferences(content, body);
+  if (choices) content.append(messageChoiceCard(event, choices, !!sourceMembers));
   if (event.text_truncated === true) appendBoundText(content, t("读取完整原文"), event.text_text_ref || event.text_ref);
   const shownCharacters = [...body].length;
   if (event.native_progress === true && event.truncated === true
@@ -666,11 +721,13 @@ function renderEvents(snapshot, { preservePosition = false } = {}) {
   // Partners with a clone speaking in this room: their own messages are marked "main" so the two tell apart.
   const split = new Set(events.filter((event) => event.kind === 'message' && Number.isInteger(event.parallel_session) && event.parallel_session >= 2)
     .map((event) => event.sender));
+  const choiceAnswers = messageChoiceAnswers(events, roomId);
   let added = 0;
   for (const original of events) {
     const checked = checkpointQuestionEvent(original, snapshot);
-    const event = checked.kind === 'message' && split.has(checked.sender) && !Number.isInteger(checked.parallel_session)
+    const marked = checked.kind === 'message' && split.has(checked.sender) && !Number.isInteger(checked.parallel_session)
       ? { ...checked, main_session: true } : checked;
+    const event = choiceAnswers.has(marked.seq) ? { ...marked, choice_answer: choiceAnswers.get(marked.seq) } : marked;
     const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), event]);
     const existing = state.eventNodes.get(event.seq);
     if (existing?.fingerprint === fingerprint) continue;

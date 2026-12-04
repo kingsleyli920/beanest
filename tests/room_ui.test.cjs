@@ -12870,3 +12870,110 @@ test('working-copy impact uses actual waiting and terminal status instead of cal
   assert.match(ui.get('message').value, /^请先定位这份工作副本/); assert.equal(ui.posts().length, 0);
   assert.equal(ui.get('dismiss-native-workspace-warning').getAttribute('aria-label'), '暂时忽略'); assert.equal(ui.get('dismiss-native-workspace-warning').title, '暂时忽略');
 });
+
+// A partner's optional question: the host records its options, the page turns them into one-click answers.
+function choiceRoom({ answered = null } = {}) {
+  const source = withNaturalContinuation(objectiveSnapshot({ status: 'running' })); source.team.phase = 'working';
+  const run = source.current_run.id;
+  const question = '第 9 日已有冷读，原定窗口无法证明连续稳定。是否改用第 22 日阶段验收？未获同意前继续按原规则运行。';
+  const events = [
+    { seq: 1, kind: 'message', sender: 'user', recipient: 'all', text: '完成这份虚构的小工具', created_at: 1000, run_id: run },
+    { seq: 2, kind: 'message', sender: 'codex', recipient: 'all', job_id: jobId, native_progress: true, created_at: 1001, run_id: run,
+      text: `${question}\n\`\`\`choices\n同意第 22 日阶段验收\n继续原 30 日验收\n\`\`\``, non_blocking: true,
+      choices: [{ id: 'c1', label: '同意第 22 日阶段验收' }, { id: 'c2', label: '继续原 30 日验收' }] },
+    // Never recorded as choices by the host: shown exactly as written, with no buttons.
+    { seq: 3, kind: 'message', sender: 'claude', recipient: 'all', created_at: 1002, run_id: run,
+      text: '要不要顺手整理说明？\n```choices\n只有一个选项\n```' },
+  ];
+  if (answered) events.push({ seq: 4, kind: 'message', sender: 'user', recipient: 'codex', text: answered, created_at: 1003, run_id: run });
+  return { source, events, question };
+}
+async function choiceBrowser({ source, events }, peer, options = {}) {
+  return browser({ rooms: [source.room], saved: pagedFixture(source, events), executionPolicySupport: true, naturalContinuationSupport: true,
+    pagingSupport: true, hostOutboxScope: peer.scope, messageReceiptsSupport: true, ...options,
+    route: async (request) => {
+      const result = await peer.route(request); if (result !== undefined) return result;
+      if (request.path.endsWith('/state')) return pagedFixture(source, events);
+      return eventPageRoute(request, events);
+    } });
+}
+function choiceButtons(ui) { return descendants(ui.get('events')).filter((node) => node.classList.contains('message-choice')); }
+function choiceCard(ui, seq = 2) { return descendants(ui.get('events')).find((node) => node.dataset.choiceSeq === String(seq)); }
+
+test('a partner question with recorded options shows clickable choices, says work goes on, and hides only the options block', async () => {
+  // Catches: options left as a plain list, the fence shown as text, or a malformed block losing words or gaining buttons.
+  const room = choiceRoom(); const peer = hostOutboxPeer(); const ui = await choiceBrowser(room, peer);
+  const buttons = choiceButtons(ui);
+  assert.deepEqual(buttons.map((button) => button.textContent), ['同意第 22 日阶段验收', '继续原 30 日验收']);
+  assert.deepEqual(buttons.map((button) => button.disabled), [false, false]);
+  assert.equal(buttons[0].tagName, 'BUTTON'); assert.equal(buttons[0].type, 'button');
+  const card = choiceCard(ui); assert.match(card.textContent, /不回答也会按原计划继续/);
+  const bubble = state => descendants(ui.get('events')).find((node) => node.dataset.seq === state);
+  const asked = bubble('2'); assert.match(asked.textContent, /是否改用第 22 日阶段验收/); assert.doesNotMatch(asked.textContent, /```|choices/);
+  const words = descendants(asked).find((node) => node.classList.contains('event-text'));
+  assert.equal(words.textContent, room.question);
+  const malformed = bubble('3'); assert.match(malformed.textContent, /要不要顺手整理说明？/); assert.match(malformed.textContent, /只有一个选项/);
+  assert.equal(choiceCard(ui, 3), undefined); assert.equal(ui.posts().length, 0);
+});
+
+test('clicking a choice sends one durable user message to the asking partner, keeps the draft, and the answer survives a reload', async () => {
+  // Catches: a double click sending twice, the click consuming the composer draft, or the card re-arming after the answer lands.
+  const room = choiceRoom(); const held = deferred(); let dispatched;
+  const peer = hostOutboxPeer({ onDispatch(request, row) { dispatched = { request, row }; return held.promise; } });
+  const storage = new Map(); const ui = await choiceBrowser(room, peer, { storage });
+  ui.type('另一条还没发的想法');
+  const [agree] = choiceButtons(ui);
+  agree.fire('click'); agree.fire('click'); await settle();
+  assert.equal(peer.dispatchCalls, 1);
+  assert.equal(dispatched.request.body.text, '同意第 22 日阶段验收'); assert.equal(dispatched.request.body.target, 'codex');
+  assert.equal(dispatched.request.body.intent, 'continue'); assert.equal(dispatched.request.body.binding.run_id, room.source.current_run.id);
+  assert.match(dispatched.request.path, /\/messages\?response=ack&outbox_scope=/);
+  // While the message is on its way the card already shows it and cannot send another.
+  assert.deepEqual(choiceButtons(ui).map((button) => button.disabled), [true, true]);
+  assert.match(choiceCard(ui).textContent, /正在发送：同意第 22 日阶段验收/);
+  choiceButtons(ui)[1].fire('click'); await settle(); assert.equal(peer.dispatchCalls, 1);
+  room.events.push({ seq: 4, kind: 'message', sender: 'user', recipient: 'codex', text: '同意第 22 日阶段验收', created_at: 1003, run_id: room.source.current_run.id });
+  dispatched.row.delivery = { state: 'received', can_send: false, can_retire: true, reason: null, result_room_id: roomId };
+  held.resolve({ acknowledged: true, room_id: roomId, request_id: dispatched.row.request_id }); await settle(); await ui.poll();
+  assert.equal(ui.get('message').value, '另一条还没发的想法');
+  const after = choiceButtons(ui);
+  assert.deepEqual(after.map((button) => button.disabled), [true, true]);
+  assert.deepEqual(after.map((button) => button.classList.contains('chosen')), [true, false]);
+  assert.match(choiceCard(ui).textContent, /已回答：同意第 22 日阶段验收/);
+  after[1].fire('click'); await settle(); assert.equal(peer.dispatchCalls, 1);
+  // A fresh page reads the answer from the conversation alone.
+  const reloaded = await choiceBrowser(room, hostOutboxPeer()); const posts = reloaded.posts().length;
+  assert.deepEqual(choiceButtons(reloaded).map((button) => [button.disabled, button.classList.contains('chosen')]), [[true, true], [true, false]]);
+  assert.match(choiceCard(reloaded).textContent, /已回答：同意第 22 日阶段验收/);
+  choiceButtons(reloaded)[1].fire('click'); await settle(); assert.equal(reloaded.posts().length, posts);
+});
+
+test('a typed reply matching an option answers the question, and a refused send gives the buttons back', async () => {
+  // Catches: only clicks counting as answers, and a send the host refused leaving the question locked forever.
+  const typed = await choiceBrowser(choiceRoom({ answered: '继续原 30 日验收' }), hostOutboxPeer());
+  assert.deepEqual(choiceButtons(typed).map((button) => button.classList.contains('chosen')), [false, true]);
+  assert.match(choiceCard(typed).textContent, /已回答：继续原 30 日验收/);
+  const room = choiceRoom(); const peer = hostOutboxPeer({ onDispatch() { return { error: 'agent_unavailable' }; } });
+  const ui = await choiceBrowser(room, peer);
+  choiceButtons(ui)[1].fire('click'); await settle(); await ui.poll();
+  assert.equal(peer.dispatchCalls, 1);
+  assert.deepEqual(choiceButtons(ui).map((button) => button.disabled), [false, false]);
+  assert.match(choiceCard(ui).textContent, /不回答也会按原计划继续/);
+});
+
+test('in a plain conversation without a team run a choice goes to the asking partner as an ordinary message', async () => {
+  // Catches: the answer broadcast to everyone, or a continuation binding invented where there is no run.
+  const events = [message(1, 'user', '完全虚构的文字目标'),
+    { ...message(2, 'claude', '先写哪一部分？我先按原顺序写。\n```choices\n先写开头\n先写结尾\n```'), non_blocking: true,
+      choices: [{ id: 'c1', label: '先写开头' }, { id: 'c2', label: '先写结尾' }] }];
+  const saved = snapshot({ events, status: 'running' }); let sent;
+  const ui = await browser({ rooms: [saved.room], saved, route(request) {
+    if (request.method === 'POST' && request.path.endsWith('/messages')) {
+      sent = request.body; saved.events.push(message(3, 'user', request.body.text, request.body.target)); return saved;
+    }
+  } });
+  choiceButtons(ui)[1].fire('click'); await settle(); await ui.poll();
+  assert.deepEqual(Object.keys(sent).sort(), ['request_id', 'target', 'text']);
+  assert.equal(sent.text, '先写结尾'); assert.equal(sent.target, 'claude');
+  assert.match(choiceCard(ui).textContent, /已回答：先写结尾/);
+});
