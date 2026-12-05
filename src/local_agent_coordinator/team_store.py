@@ -3958,6 +3958,12 @@ class TeamStore:
             status = "needs_user"
         elif team["phase"] in {"ready_for_user", "interrupted", "cancelled"}:
             status = team["phase"]
+        elif (objective is not None and objective["status"] == "running" and team["phase"] == "working"
+              and db.execute("SELECT 1 FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' "
+                             "AND internal_replan_revision=-1 AND block_cause IN " + _REPLAN_CAUSES_SQL,
+                             (room_id, team["current_run_id"])).fetchone()):
+            # A replan the partners asked for starts once the last call's cleanup is confirmed.
+            status = "running"
         else:
             status = "needs_user"
         if status != room["status"]:
