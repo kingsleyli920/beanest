@@ -36,11 +36,15 @@ def _claude_tool_name_valid(name):
 
 
 _CLEANUP_SETTLE_SECONDS = 10
-# A command a partner runs is ended when its whole process tree has used less
-# than STUCK_TOOL_CPU_SECONDS of CPU for STUCK_TOOL_IDLE_SECONDS: it is waiting
-# on something that will not come (a named pipe, a prompt, a lock). The partner
-# itself keeps running and gets the command's failure back. Busy commands, long
-# test runs included, are never touched. Module level so tests can shorten them.
+# A command a partner runs is ended when no process in its tree has run at all
+# for STUCK_TOOL_IDLE_SECONDS: every one of them is blocked on something that
+# will not come (a named pipe nobody writes, a prompt). The partner itself keeps
+# running and gets the command's failure back. A command that wakes now and then
+# is left alone however little CPU it uses: it may be reading the output of work
+# it handed to an app outside its tree, or waiting on a lock another program
+# holds. Where the system will not say whether a process ran, a tree that gained
+# less than STUCK_TOOL_CPU_SECONDS counts as idle. Module level so tests can
+# shorten them.
 STUCK_TOOL_IDLE_SECONDS = 1800
 STUCK_TOOL_CPU_SECONDS = 2.0
 STUCK_TOOL_POLL_SECONDS = 30
@@ -828,6 +832,46 @@ def _cpu_seconds(text):
         return None
 
 
+def _libproc():
+    if sys.platform != 'darwin':
+        return None
+    import ctypes
+    import ctypes.util
+    try:
+        library = ctypes.CDLL(ctypes.util.find_library('proc') or '/usr/lib/libproc.dylib')
+        library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        library.proc_pidinfo.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    return library
+
+
+_LIBPROC = _libproc()
+_PROC_PIDTASKINFO, _TASKINFO_SIZE = 4, 96  # struct proc_taskinfo: six uint64 then twelve int32
+
+
+def _times_run(pid):
+    """How many times a process has run: its context switches and system calls, or None if unknown.
+
+    A process blocked on a read nobody will satisfy keeps the same count; one that
+    wakes to poll, read a line or print progress does not.
+    """
+    if _LIBPROC is not None:
+        import ctypes
+        import struct
+        buffer = ctypes.create_string_buffer(_TASKINFO_SIZE)
+        if _LIBPROC.proc_pidinfo(pid, _PROC_PIDTASKINFO, 0, buffer, _TASKINFO_SIZE) != _TASKINFO_SIZE:
+            return None
+        fields = struct.unpack('6Q12i', buffer.raw)
+        return fields[12], fields[13], fields[14]  # Mach calls, Unix calls, context switches
+    try:
+        status = Path(f'/proc/{pid}/status').read_text()
+    except OSError:
+        return None
+    switches = re.findall(r'^(?:non)?voluntary_ctxt_switches:\s*(\d+)$', status, re.M)
+    return tuple(int(value) for value in switches) if len(switches) == 2 else None
+
+
 def _process_details():
     """pid -> (ppid, start epoch, cumulative CPU seconds, command) for every process."""
     completed = subprocess.run(['ps', '-axo', 'pid=,ppid=,lstart=,time=,command='],
@@ -946,9 +990,13 @@ class _StuckTools:
                 del self.windows[key]
         for key, members in trees.items():
             cpu = sum(table[pid][2] for pid in members)
+            ran = {(pid, table[pid][1]): _times_run(pid) for pid in members}
+            known = {member: count for member, count in ran.items() if count is not None}
             start = self.windows.get(key)
-            if start is None or cpu - start[1] >= STUCK_TOOL_CPU_SECONDS:
-                self.windows[key] = (now, cpu)
+            if (start is None or cpu - start[1] >= STUCK_TOOL_CPU_SECONDS
+                    or (known and known != start[2])):
+                # Busy, or some process in it ran since the last look: not stuck.
+                self.windows[key] = (now, cpu, known)
                 continue
             if now - start[0] >= STUCK_TOOL_IDLE_SECONDS:
                 _end_tree(members, table)

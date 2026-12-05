@@ -84,6 +84,57 @@ class StuckToolTests(unittest.TestCase):
             self.assertTrue(self.alive(cli.pid), "the partner's own process is never touched")
             self.assertEqual(cli.stdout.readline().strip().split()[0], "ended", "the CLI sees its command end and carries on")
 
+    def test_a_quiet_command_that_still_wakes_is_not_ended(self):
+        # Catches the 九烛 perf room: a measurement script handed each save run to a game app
+        # launched outside its process tree and only read its progress once a minute. Its own
+        # tree used under 2 CPU-seconds in 30 minutes and it was ended mid-group as stuck.
+        # Here a poller (a script waiting on another program's file or lock) stands in for it.
+        with mock.patch.object(native_adapters, "_TOOL_START_GRACE_SECONDS", 1), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_IDLE_SECONDS", 3), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_CPU_SECONDS", 0.5):
+            cli = self.launch(f"cat {self.pipe}", "python3 -c 'import time\nwhile True: time.sleep(0.3)' quiet-poller")
+            table = native_adapters._process_details()
+            trees = native_adapters._tool_trees(cli.pid, table)
+            quiet = next(members for members in trees.values() if any("quiet-poller" in table[pid][3] for pid in members))
+            watch = native_adapters._StuckTools(cli.pid)
+            ended, deadline = [], time.monotonic() + 9
+            while time.monotonic() < deadline:
+                ended += watch.check()
+                time.sleep(0.5)
+            self.assertEqual(len(ended), 1, "only the command blocked on the pipe is ended")
+            self.assertTrue(all(self.alive(pid) for pid in quiet), "the quiet command that keeps waking runs on")
+            self.assertLess(sum(native_adapters._process_details()[pid][2] for pid in quiet), 0.5,
+                            "the quiet command really used less CPU than the old idle line")
+
+    def test_where_the_system_says_nothing_the_cpu_line_still_ends_a_blocked_command(self):
+        # Catches the fallback being lost: with no run counts, the pipe reader must still end.
+        with mock.patch.object(native_adapters, "_TOOL_START_GRACE_SECONDS", 1), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_IDLE_SECONDS", 3), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_CPU_SECONDS", 0.5), \
+                mock.patch.object(native_adapters, "_times_run", lambda pid: None):
+            cli = self.launch(f"cat {self.pipe}")
+            watch = native_adapters._StuckTools(cli.pid)
+            ended, deadline = [], time.monotonic() + 30
+            while not ended and time.monotonic() < deadline:
+                ended = watch.check()
+                time.sleep(0.5)
+            self.assertEqual(len(ended), 1)
+
+    def test_run_counts_hold_still_only_for_a_blocked_process(self):
+        # Catches a run count that moves while a process is blocked (it would never end anything)
+        # or that stays still while a process polls (it would end working commands).
+        blocked = subprocess.Popen(["/bin/sh", "-c", f"exec cat {self.pipe}"], start_new_session=True)
+        polling = subprocess.Popen([sys.executable, "-c", "import time\nwhile True: time.sleep(0.2)"],
+                                   start_new_session=True)
+        self.processes += [blocked, polling]
+        time.sleep(1)
+        before = {"blocked": native_adapters._times_run(blocked.pid), "polling": native_adapters._times_run(polling.pid)}
+        time.sleep(2)
+        after = {"blocked": native_adapters._times_run(blocked.pid), "polling": native_adapters._times_run(polling.pid)}
+        self.assertIsNotNone(before["blocked"])
+        self.assertEqual(before["blocked"], after["blocked"])
+        self.assertNotEqual(before["polling"], after["polling"])
+
     def test_the_user_can_end_the_running_commands_and_the_cli_carries_on(self):
         with mock.patch.object(native_adapters, "_TOOL_START_GRACE_SECONDS", 1):
             # A server the CLI starts later (an MCP server it connects on demand) is not a command either.
