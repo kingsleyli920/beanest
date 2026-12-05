@@ -296,7 +296,7 @@ allocate 写错不会停下房间：`shares` 不是对象或为空、点了不�
 
 团队不在 working（还在规划，或任务已全部交付、正在阶段小结）时，回复用户消息的调用改不了任务板：`propose` 和 `adjust` 会以 `team_plan_locked` 整份退回并重来一次。所以这类调用的上下文里带 `board_closed`（`team_phase` 和一句说明），告诉伙伴只在 message 里回复、写清这条消息需要做什么，新任务由正在进行的规划或阶段小结安排；用户的消息在那一步会被读到，不会丢。
 
-`request_help{type,task_id,to,capability,text}`绑定当前工作任务和本间另一成员的具体问题，原任务进入waiting_peer；被请求者回复后，服务把message保存为help_result并排回原负责人继续，协助者不能改对方文件。`image`能力对所有当前成员明确不可用。提案里出现 image 时整个回复以 `team_capability_unavailable` 退回，计划作者按纠错提示当场改计划，不会留下一个从提出就阻塞、把整板卡在 planning 的任务；求助需要image时仍记录capability_unavailable并阻塞。不虚构图片、不换新API或计费路径。计划确认后，板上还有阻塞任务也照常进入 working（只有重排后还没人提出前置任务的情况除外）；阶段还在 planning 时遇到的阻塞同样可以由宿主的自动继续重开，用户的回答也照常受理。python能力仅文件模式可用，并不授予模型执行权限。
+`request_help{type,task_id,to,capability,text}`绑定当前工作任务和本间另一成员的具体问题，原任务进入waiting_peer；被请求者回复后，服务把message保存为help_result并排回原负责人继续，协助者不能改对方文件。`image`能力只在原生项目的构建模式（非只读）里、交给自己的CLI会出图的成员（目前是用自己订阅登录的Codex，见 `TeamStore.image_members`）：image 任务只派给它，image 求助只能发给它；提示词的 `available_capabilities` 和 `image_members` 告诉伙伴谁能出图。房间里没有这样的成员时，提案里出现 image 整个回复以 `team_capability_unavailable` 退回，计划作者按纠错提示当场改计划，不会留下一个从提出就阻塞、把整板卡在 planning 的任务；image 求助发给不会出图的成员时记录capability_unavailable并阻塞。不虚构图片、不换新API或计费路径。计划确认后，板上还有阻塞任务也照常进入 working（只有重排后还没人提出前置任务的情况除外）；阶段还在 planning 时遇到的阻塞同样可以由宿主的自动继续重开，用户的回答也照常受理。python能力仅文件模式可用，并不授予模型执行权限。
 
 文件夹模式的普通work读取完成后，可在该安全边界先处理本间已等待的具体求助，再恢复原任务；不打断在途调用。格式纠正、容量纠正和执行修复仍绑定其确切任务与来源，不让出该续派位置。原有单成员在途、owner、版本、取消和清理门槛保持。
 
