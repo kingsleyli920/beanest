@@ -519,6 +519,7 @@ def _usage(value: object) -> dict | None:
 
 
 # Codex diagnostics that accompany a turn which still completed.
+_CODEX_USAGE_LIMIT = re.compile(r"You[\u2019']ve hit your usage limit\.(?: [^\n]{1,400})?")
 CODEX_NOTICES = frozenset({'code_mode_disabled_notice', 'ignored_legacy_config_notice', 'model_resume_notice'})
 
 
@@ -543,6 +544,14 @@ def _provider_error_code(message: object) -> str:
             r'`[A-Za-z0-9._:/-]{1,128}`\. Consider switching back to `[A-Za-z0-9._:/-]{1,128}` '
             r'as it may affect Codex performance\.', message):
         return 'model_resume_notice'
+    # Observed from the installed Codex CLI with a ChatGPT plan out of usage, as both the
+    # top-level error and the turn.failed error: "You’ve hit your usage limit. Visit
+    # https://chatgpt.com/settings/usage to purchase more credits or try again at Dec
+    # 10th, 2026 12:57 AM." Codex words the rest by plan, so only its fixed opening
+    # sentence and one line are required; the text arrives in the provider's own error
+    # field, never from the model or a tool.
+    if len(message) <= 512 and _CODEX_USAGE_LIMIT.fullmatch(message):
+        return 'subscription_limit_reached'
     # Add recovery rules only after observing and verifying an exact CLI
     # diagnostic. A completed turn alone does not make an unknown error safe.
     return 'unknown_provider_error'
@@ -757,7 +766,11 @@ def parse_events(agent: str, lines: list[bytes], *, structured: bool = False,
                 if kind != 'error' or not codex_compatibility:
                     turn_failed = True
                 result['status'] = 'failed'
-                result['events'].append({'type': kind})
+                error = event.get('error') if kind == 'turn.failed' else event
+                quota = (isinstance(error, dict)
+                         and _provider_error_code(error.get('message')) == 'subscription_limit_reached')
+                # A plan out of usage names itself; only that classification is kept.
+                result['events'].append({'type': kind, **({'code': 'subscription_limit_reached'} if quota else {})})
                 if kind == 'error' and codex_compatibility:
                     codex_diagnostics.append(len(result['events']) - 1)
                     if (codex_terminals or not isinstance(event.get('message'), str)
