@@ -339,6 +339,8 @@ complete必须有具体result，文件任务还要有其声明路径的实际交
 
 每次送达记一条 `call_inbox_delivered` 事件，带 `job_id`、`recipient`、`inbox_kind`（`user_message` 或 `held_file_request`）、`task_id`。写文件失败不影响调用，也不影响消息原有的投递：消息照样进房间，伙伴下一次调用仍会看到。
 
+伙伴可能到交差都没再读收件文件。如果这次调用交差时把任务标成等用户决定或等用户批准（`user_decision`、`permission_required`），而调用被认领之后、交差之前，用户对它说过话（发给全体或点名发给它），主机先不问用户：把这些话连同它的问题作为 `help_result` 交回这项任务，任务回到它手里，再记一条 `task_block_answered`（`said_during_call: true`，`blocking_job_id` 是那次调用，`text` 是用户的原话，不另记一条用户消息）。用户的话要是没解决问题，伙伴会再受阻；那一次之后用户没再说话，问题照常交给用户，同样的话不会交第二次。实际碰到的情况：用户在输入框里答了，伙伴那次调用结束前没看到，房间又停下来问了一遍同样的问题。
+
 ### 等用户决定时到的消息
 
 目标停在等用户决定时主机不派任何调用。这时从不带续接意图的入口（本机 MCP）发来的消息照常进对话，同时记一条 `user_message_waiting` 事件（带 `recipients` 和 `text`）。等到又能派活的那一刻（用户答了问题，或主机自己把受阻的任务续上），主机给当时空着的收件伙伴各排一次回答这条消息的调用，并记一条 `user_message_handed_out`（带 `waiting_seq` 和实际排到的 `recipients`）；每条只补发一次。那一刻正忙的伙伴不另排，它和平时一样在下一次调用的 `current_user_updates` 里读到这条消息。界面里发的消息带续接意图，走的是“先留着、随下一轮交给伙伴”（`held`）那条路，不经过这里。

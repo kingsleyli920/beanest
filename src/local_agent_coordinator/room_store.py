@@ -5127,6 +5127,9 @@ class RoomStore:
                     "WHERE e.room_id=? AND tj.run_id=? AND json_extract(e.value_json,'$.native_question')=1 "
                     "AND json_extract(e.value_json,'$.text')=?", (room_id, binding["run_id"], native_question)).fetchone() is None:
                 return False
+            if native_question is None and self._team.hand_words_said_during_the_call(db, room_id, binding["run_id"]):
+                self._settle(db, room_id)
+                return False  # the owners go on with the user's words; a block they keep is asked next time
             tasks = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' ORDER BY rowid",
                                (room_id, binding["run_id"])).fetchall()
             changed = self._team.objectives.require_task_decision(db, room_id, binding, tasks, native_question=native_question)
