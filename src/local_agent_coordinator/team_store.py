@@ -264,6 +264,20 @@ class TeamStore:
         self.store._event(db, room_id, "run_accepted", sender="user", run_id=run_id,
                           revision=revision, digest=digest)
 
+    def image_members(self, db, room_id):
+        """Members an image task or image help can go to.
+
+        Only a partner whose own CLI makes images (its task_capabilities say so), and only
+        in a native room that may build: there the partner runs its own tool, which the
+        host never narrows. Text, project-folder and read-only rooms have no image member.
+        """
+        room = self.store._room(db, room_id)
+        if room["mode"] != "native_project" or read_only(
+                room["work_mode"], json.loads(room["runtime_settings_json"]) if room["runtime_settings_json"] else None):
+            return set()
+        return {member for member in self.store.member_ids_in_transaction(db, room_id)
+                if "image" in self.store.task_capabilities(member)}
+
     def answer_blocked_task(self, db, room_id, run_id, task_id, text):
         """The user answers one task that waits on their decision or permission; that task alone goes on.
 
@@ -2108,8 +2122,8 @@ class TeamStore:
                 if read_only(room["work_mode"], json.loads(room["runtime_settings_json"]) if room["runtime_settings_json"] else None) and (
                         command["write_paths"] or command["capability"] not in read_only_capabilities(room["mode"])):
                     raise RoomError("plan_read_only" if room["work_mode"] == "plan" else "permission_read_only")
-                if command["capability"] == "image":
-                    # No partner can produce an image. Recorded, such a task was blocked from
+                if command["capability"] == "image" and not self.image_members(db, job["room_id"]):
+                    # No member here can produce an image. Recorded, such a task was blocked from
                     # birth, could never be done and held the whole plan in planning. Refused
                     # with the usual correction, the author plans around it in the same phase.
                     raise RoomError("team_capability_unavailable")
@@ -2548,7 +2562,7 @@ class TeamStore:
                     self._hand_back_repeated(db, job, context, command["task_id"],
                         "The same help request came back with nothing on the board changed: " + command["text"])
                 else:
-                    unavailable = command["capability"] == "image"
+                    unavailable = command["capability"] == "image" and command["to"] not in self.image_members(db, room_id)
                     db.execute("UPDATE shared_tasks SET status=?,help_to=?,help_text=?,help_result=NULL,blocked_reason=?,block_cause=NULL "
                                "WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?", ("blocked" if unavailable else "waiting_peer", command["to"],
                                 command["text"], "capability_unavailable" if unavailable else None, room_id, command["task_id"]))
