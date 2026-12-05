@@ -502,6 +502,10 @@ class RoomPromptMixin:
         remaining = max(0, budget["limit"] - budget["used"]) if budget["limit"] is not None else None
         available = max(0, remaining - queued) if remaining is not None else None
         seconds_remaining = seconds_available(budget["deadline"], self.clock())
+        # Members whose own CLI makes raster images; only a native room that may build runs those tools.
+        image_members = ([member["id"] for member in snapshot["members"]
+                          if "image" in getattr(self.registry.get(member["id"]), "task_capabilities", ())]
+                         if job["mode"] == "native_project" and not read_only(job.get("work_mode"), job.get("runtime_settings")) else [])
         context = {
             "goal": job["goal"], "self": job["provider"], "team": board, "task": task,
             "work_mode": job.get("work_mode", "legacy"), "runtime_settings": job.get("runtime_settings"),
@@ -524,8 +528,9 @@ class RoomPromptMixin:
             "recent_visible_messages": [{"sender": event["sender"], "recipient": event.get("recipient"), **_excerpt(event["text"], 1000)}
                 for event in snapshot["events"] if event["kind"] == "message"][-12:],
             "available_capabilities": (sorted(read_only_capabilities(job["mode"])) if read_only(job.get("work_mode"), job.get("runtime_settings"))
-                                       else ["text"] + (["python"] if job["mode"] in PROJECT_MODES else [])),
-            "unavailable_capabilities": ["image"],
+                                       else ["text"] + (["python"] if job["mode"] in PROJECT_MODES else []) + (["image"] if image_members else [])),
+            "unavailable_capabilities": [] if image_members else ["image"],
+            **({"image_members": image_members} if image_members else {}),
             "objective": snapshot.get("objective"),
             "current_user_updates": _direct_updates(snapshot["events"]),
         }
@@ -680,8 +685,11 @@ class RoomPromptMixin:
             "do not treat unmet acceptance by itself as a user decision. "
             "A partial result does not satisfy unmet acceptance, waive independent review, authorize new paths or certify execution. "
             "Never portray static inspection as a successful game run or test. Keep budget details out of visible chat. "
-            "Image generation is unavailable to ALL current peers; never promise an image or fake one. "
-            "A request_help needing an unavailable capability must be made explicit and will block for the user.\n"
+            + (("Raster images: only " + ", ".join(image_members) + " can make them, with that partner's own CLI image "
+                "generation. Give an image task (capability image) or image help (request_help capability image) only to "
+                "them; anyone else never promises an image or fakes one. ") if image_members else
+               "Image generation is unavailable to ALL current peers; never promise an image or fake one. ")
+            + "A request_help needing an unavailable capability must be made explicit and will block for the user.\n"
             "Return ONLY {message, state:done|working|needs_user, commands:[...]}, plus project fields if required. "
             "done means this call ended, NEVER that the user's whole goal passed acceptance. "
             "Logical commands and their used fields: propose{type,id,title,description,acceptance,dependencies:[task IDs],write_paths:[paths],capability:text|python|image}; "

@@ -474,9 +474,11 @@ class PartnerManager:
             template = AgentSpec(host, host, partial(adapters.invoke, host), usage_source=host + "_cli",
                                  usage_fields=TOKEN_FIELDS, normalize_session_id=uuid_session_id,
                                  invoke_structured=partial(adapters.invoke, host), supports_runtime_settings=True)
+        # Image generation comes with the provider's own account, not with an arbitrary endpoint.
         return replace(template, id=item["id"], name=item["name"], avatar=item["avatar"], adapter=host,
                        provider="api_endpoint", bean_style=item["bean_style"], native_account_status=False,
-                       supports_runtime_settings=True)
+                       supports_runtime_settings=True,
+                       task_capabilities=tuple(value for value in template.task_capabilities if value != "image"))
 
     def _save(self, data):
         self._validate(data)

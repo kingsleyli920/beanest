@@ -169,6 +169,9 @@ def default_registry(invoke=None) -> AgentRegistry:
         invoke_structured=partial(adapters.invoke, agent_id) if invoke is None else None,
         supports_runtime_settings=True,
         native_account_status=invoke is None,
+        # Codex's own CLI makes raster images with its built-in image generation, on the
+        # user's own subscription; a native build room lets it (see TeamStore.image_members).
+        task_capabilities=("text", "python", "image") if agent_id == "codex" else ("text", "python"),
     ) for agent_id, name in LEGACY_NAMES.items())
 
 
