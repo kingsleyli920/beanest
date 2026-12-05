@@ -294,6 +294,54 @@ class TeamStore:
         self.store._event(db, room_id, "task_block_answered", sender="user", run_id=run_id, task_id=task_id,
                           title=task["title"], cause=task["block_cause"], question=task["blocked_reason"], text=text)
 
+    def hand_words_said_during_the_call(self, db, room_id, run_id):
+        """Before a task's question goes to the user, give it what the user said to its owner while that call ran.
+
+        The call was started before those words, so they reached it only through its inbox,
+        which a long call may never reread before it ends. Asking the user then asks again
+        what they may just have answered. The words go to the task first; if they do not
+        settle it, the owner blocks again, and that block, with nothing newer said, is put
+        to the user. Returns the ids of the tasks that were handed words.
+        """
+        handed = []
+        for task in db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' ORDER BY rowid",
+                               (room_id, run_id)).fetchall():
+            if task["block_cause"] not in USER_BLOCK_CAUSES:
+                continue
+            block = db.execute(
+                "SELECT seq,json_extract(value_json,'$.job_id') FROM events WHERE room_id=? "
+                "AND json_extract(value_json,'$.kind')='task_blocked' AND json_extract(value_json,'$.run_id')=? "
+                "AND json_extract(value_json,'$.task_id')=? ORDER BY seq DESC LIMIT 1", (room_id, run_id, task["id"])).fetchone()
+            job = db.execute("SELECT provider FROM jobs WHERE id=?", (block[1],)).fetchone() if block and block[1] else None
+            if job is None:
+                continue
+            # The call's prompt was read when it was claimed; anything later only reached its inbox.
+            started = db.execute("SELECT MIN(seq) FROM events WHERE json_extract(value_json,'$.job_id')=? AND room_id=? "
+                                 "AND json_extract(value_json,'$.kind')='job_claimed'", (block[1], room_id)).fetchone()[0]
+            words = [row[0] for row in db.execute(
+                "SELECT json_extract(value_json,'$.text') FROM events WHERE json_extract(value_json,'$.sender')='user' "
+                "AND json_extract(value_json,'$.kind')='message' AND seq>? AND seq<? AND room_id=? "
+                "AND json_extract(value_json,'$.recipient') IN ('all','both',?) ORDER BY seq",
+                (started, block[0], room_id, partner_of(job["provider"])))
+                if isinstance(row[0], str) and row[0].strip()] if started is not None else []
+            if not words:
+                continue
+            said = "\n\n".join(words)
+            answer = ("You asked the user: " + (task["blocked_reason"] or "") + "\n\nWhile that call was running, the user said this "
+                      "to you; it reached your inbox mid-call, so you may not have read it before you asked. If it settles what "
+                      "you were waiting for, go on. If it does not, block again with the same cause and the question goes to "
+                      "the user. Their words: " + said)
+            db.execute("UPDATE shared_tasks SET status=CASE WHEN owner IS NOT NULL THEN 'assigned' ELSE 'open' END,"
+                       "blocked_reason=NULL,block_cause=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
+                       "assignment_epoch=assignment_epoch+1,ownership_grant_json=NULL WHERE room_id=? AND run_id=? AND id=?",
+                       (answer, room_id, run_id, task["id"]))
+            # Not a new message: the user's words are already in the room, said before the question.
+            self.store._event(db, room_id, "task_block_answered", sender="user", run_id=run_id, task_id=task["id"],
+                              title=task["title"], cause=task["block_cause"], question=task["blocked_reason"], text=said,
+                              said_during_call=True, blocking_job_id=block[1])
+            handed.append(task["id"])
+        return handed
+
     def withdraw(self, db, room_id, run_id, task_id, *, include_dependents, withdrawal_id):
         """The user removes an unfinished task, and every unfinished task that needs it, from this round.
 
