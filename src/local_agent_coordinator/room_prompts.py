@@ -155,10 +155,16 @@ TASK_HANDOFF_INSTRUCTION = (
     "keep it short. null is accepted and only means this session continues. ")
 
 
+# Beanest talks to partners in English; without saying whose language counts, a partner
+# answering a host-written call (a recovery inspection) replied in English to a Chinese room.
+USER_LANGUAGE = ("Reply in the language the user writes their goal and messages in, even though Beanest's own "
+                 "instructions to you are in English.")
+
+
 NATIVE_PROGRESS_INSTRUCTION = (
     " The user watches this work live and cannot see your tool calls. Before your next tool call, write one short "
     "plain sentence saying what you are doing now and why, whenever you turn to a different problem and at least "
-    "every 15 minutes of work. Reply in the user's language; say what you found, not the commands you ran. "
+    "every 15 minutes of work. " + USER_LANGUAGE + " Say what you found, not the commands you ran. "
     "While a single command blocks you, you cannot speak, so any command expected to run for more than a few minutes "
     "(in any project, of any kind) should report through $BEANEST_PROGRESS_FILE: connect it yourself and append one "
     "short line such as \"96/182 done, 0 failed\" to that file. No project change is needed; you can reuse the output "
@@ -475,7 +481,7 @@ class RoomPromptMixin:
             "is no next step; working without an action requires user clarification. Do not invent "
             "sender identities or session IDs. Only request available member IDs listed in context. If no peer is available, "
             "ask the user rather than inventing one. "
-            "Reply in the user's language.\nJOB PROTOCOL:\n"
+            + USER_LANGUAGE + "\nJOB PROTOCOL:\n"
             + job_instruction + "\n" + project_instruction
             + "Parent job IDs and event sequences identify the actual visible version. "
             "If an excerpt is truncated or missing, say what you could not inspect; do not claim full "
@@ -750,7 +756,7 @@ class RoomPromptMixin:
             "requirements or claim full receipt; ask a specific question when the missing portion affects work. "
             "Any partner may take a task on a file another partner wrote and finished; the host hands the file over. "
             "You cannot open another run or accept a delivery for the user. "
-            "Do not claim full inspection of excerpted other-task results. Reply in the user's language. "
+            "Do not claim full inspection of excerpted other-task results. " + USER_LANGUAGE + " "
             "Final delivery is coordinator-derived from all task results, reviews, checks and unresolved items; never certify it from prose.\n"
         )
         if job["mode"] == "native_project":
