@@ -63,10 +63,12 @@ CODE_MODE_DISABLED_NOTICE = (
 _CLAUDE_RESET = (r"resets (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12][0-9]|3[01]) at )?"
                  r"(?:[1-9]|1[0-2])(?::[0-5][0-9])?(?:am|pm)(?: \([A-Za-z_]+(?:/[A-Za-z0-9_+-]+){0,2}\))?")
 _CLAUDE_WINDOW = r"(?:session|weekly|[1-9][0-9]?-hour)"
+# Claude Code 2.1.337 appends this when overage is off for lack of credits.
+_CLAUDE_NO_CREDITS = r"(?: · out of usage credits)?"
 _CLAUDE_SUBSCRIPTION_LIMIT = re.compile(
-    r"You've hit your " + _CLAUDE_WINDOW + r" limit · " + _CLAUDE_RESET
+    r"You've hit your " + _CLAUDE_WINDOW + r" limit · " + _CLAUDE_RESET + _CLAUDE_NO_CREDITS
     + r"|You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your "
-    + _CLAUDE_WINDOW + r" limit " + _CLAUDE_RESET
+    + _CLAUDE_WINDOW + r" limit " + _CLAUDE_RESET + _CLAUDE_NO_CREDITS
     + r"|You're out of usage credits\. (?:Switch to another model, or manage usage credits at "
       r"claude\.ai/settings/usage(?:\?from=[a-z_]{1,40})?, to continue\."
       r"|Run /usage-credits to keep using [A-Za-z0-9 .-]{1,40} or /model to switch models\.)"
