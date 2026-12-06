@@ -21,6 +21,8 @@ OBSERVED = [
     "You're out of usage credits. Switch to another model, or manage usage credits at "
     "claude.ai/settings/usage?from=cc_cli_limit_message, to continue.",
     "You're out of usage credits. Run /usage-credits to keep using Fable 5 or /model to switch models.",
+    # 2.1.337, overage off for lack of credits: two rooms stopped on this.
+    "You've hit your 5-hour limit · resets 10:10pm (America/Vancouver) · out of usage credits",
 ]
 
 
@@ -50,7 +52,8 @@ class ClaudeLimitWordingTests(unittest.TestCase):
         # Catches: widening the match into transient throttling or prose.
         for text in ("API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited",
                      "API Error: Overloaded", OBSERVED[2] + " PRIVATE", "Note: " + OBSERVED[0],
-                     "You've hit your daily limit · resets 4pm (America/Vancouver)"):
+                     "You've hit your daily limit · resets 4pm (America/Vancouver)",
+                     OBSERVED[1] + " · out of usage credits PRIVATE"):
             with self.subTest(text=text):
                 result = parse(assistant_notice(text),
                                {'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': SID})
