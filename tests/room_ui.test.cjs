@@ -6099,6 +6099,38 @@ test('polling an authoritative missing room clears this tabs stale chat, while a
   }
 });
 
+test('a pause taken back during the running call is listed as carrying on, apart from a pause still finishing its call', async () => {
+  // Catches: 九烛 rooms whose pause was withdrawn mid-call listed 正在暂停 for over an hour, and the one not open was filed under 已停止.
+  const activity = (draining) => ({ state: 'working', working_jobs: 1, queued_jobs: 0, draining });
+  const room = (index, goal, resume, draining) => ({ id: `00000000-0000-4000-8000-00000000000${index}`, goal, status: 'running', lifecycle_state: 'active',
+    updated_at: 1000, objective_status: 'paused', objective_pause_requested: true, objective_resume_requested: resume, work_activity: activity(draining) });
+  const rooms = [room(1, '撤销了暂停', true, false), room(2, '还在暂停', false, true)];
+  const ui = await browser({ rooms, selectSaved: false, executionPolicySupport: true });
+  const card = (goal) => [...ui.get('rooms').children].find((entry) => entry.firstChild.textContent === goal);
+  assert.equal(card('撤销了暂停').lastChild.firstChild.textContent, '目标推进中'); assert.equal(card('撤销了暂停').dataset.group, 'go');
+  assert.equal(card('还在暂停').lastChild.firstChild.textContent, '正在暂停');
+  rooms[0].work_activity = { state: 'idle', working_jobs: 0, queued_jobs: 0, draining: false }; await ui.poll();
+  assert.equal(card('撤销了暂停').lastChild.firstChild.textContent, '目标推进中'); assert.equal(card('撤销了暂停').dataset.group, 'go');
+  assert.equal(ui.posts().length, 0);
+});
+
+test('an open room whose pause was taken back shows work carrying on in the card, buttons, partners and status bar', async () => {
+  // Catches: the card kept 正在暂停，等待当前处理结束 with 继续推进 and 正在暂停… buttons after the pause was withdrawn.
+  const saved = withNaturalContinuation(objectiveSnapshot({ status: 'paused' }));
+  saved.objective.pause_requested = true; saved.objective.resume_requested = true;
+  saved.jobs = [{ id: jobId, provider: 'codex', status: 'working' }];
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, naturalContinuationSupport: true });
+  assert.equal(ui.get('now-title').textContent, '暂停已撤销'); assert.match(ui.get('now-label').textContent, /进行中/);
+  assert.equal(ui.get('now-text').textContent, '当前这一步做完后接着推进，不用再点继续。');
+  assert.doesNotMatch(ui.get('now-actions').textContent, /继续推进|正在暂停/); assert.equal(ui.get('pause-objective').hidden, true);
+  for (const id of ['room-status', 'status-codex', 'task-codex', 'work-indicator-text']) assert.doesNotMatch(ui.get(id).textContent, /正在暂停|已暂停|结束后暂停|不再派发|正在结束当前处理/, id);
+  assert.doesNotMatch(ui.get('rooms').firstChild.lastChild.textContent, /暂停/);
+  assert.doesNotMatch(ui.get('work-mode-note').textContent, /正在暂停|已暂停/);
+  saved.objective.status = 'running'; saved.objective.pause_requested = false; saved.objective.resume_requested = false; await ui.poll();
+  assert.equal(ui.get('pause-objective').hidden, false); assert.match(ui.get('pause-objective').textContent, /暂停推进/);
+  assert.equal(ui.posts().length, 0);
+});
+
 test('the room list distinguishes pausing from paused using actual call or owned-process state', async () => {
   const saved = objectiveSnapshot({ status: 'paused' }); saved.objective.pause_requested = true;
   saved.jobs = [{ id: jobId, provider: 'codex', status: 'working' }];

@@ -530,6 +530,8 @@ function nowSummary(snapshot) {
       question: question.length > 220 ? `${(question.split('\n').find((line) => line.trim()) || question).slice(0, 200)}…` : question,
       text: [canAnswer ? t("在下面回复后，伙伴会沿原目标接着做。") : t("先看看问题；在你回复前豆窝不会重新开始。"), autoNote].filter(Boolean).join(' ') };
   }
+  if (pauseCancelled(objective)) return { tone: 'go', label: label(t("进行中")), title: t("暂停已撤销"),
+    text: t("当前这一步做完后接着推进，不用再点继续。"), resumePending: true };
   if (status === 'paused') return objective.pause_requested === true
     ? { tone: 'stop', label: label(t("正在暂停")), title: t("等当前这一步做完就停"), text: t("不会再派发新的工作。") }
     : { tone: 'stop', label: label(t("已暂停")), title: t("推进已暂停"), text: [t("继续后沿原目标接着做，已有成果都在。"), autoNote].filter(Boolean).join(' ') };
@@ -624,7 +626,7 @@ function renderNowCard() {
   // Primary first, then secondary, the destructive stop last.
   const primary = nowPrimaryIds.find((id) => liveControl(id));
   const pause = liveControl('pause-objective'); const stop = liveControl('cancel-room');
-  if (primary) {
+  if (primary && !summary.resumePending) {
     const labels = { 'accept-run': t("验收这一轮") };
     const original = document.getElementById(primary);
     // An automatic continue needs no click; the button only lets the user go now.
@@ -777,6 +779,7 @@ function roomGroup(room) {
   if (roomStopKind(room)) return 'go';
   if (['needs_user', 'awaiting_continue'].includes(objective)) return 'ask';
   if (['running', 'checkpoint'].includes(objective)) return 'go';
+  if (objective === 'paused' && room.objective_resume_requested === true) return 'go';
   if (['paused', 'stopped', 'interrupted'].includes(objective)) return 'stop';
   if (objective === 'complete') return 'done';
   if (['needs_user', 'ready_for_user'].includes(room.outcome_state) || room.status === 'needs_user') return 'ask';
@@ -4458,7 +4461,7 @@ function renderRooms() {
     card.title = typeof room.objective_goal === 'string' && room.objective_goal.trim() ? room.objective_goal : typeof room.goal === 'string' ? room.goal : t("目标");
     const objectiveStatus = state.executionPolicySupported && Object.hasOwn(objectiveRoomLabels, room.objective_status) ? sidebarObjectiveLabel(room) : null;
     const activity = roomWorkActivity(room);
-    const status = !activeEntry(room) ? lifecycleLabels[lifecycleState(room)] : activity?.draining && activity.state === 'working' ? t("正在暂停")
+    const status = !activeEntry(room) ? lifecycleLabels[lifecycleState(room)] : activity?.draining && activity.state === 'working' && room.objective_resume_requested !== true ? t("正在暂停")
       : activity?.state === 'queued' ? t("等待开始") : objectiveStatus || (Object.hasOwn(outcomeLabels, room.outcome_state) ? outcomeLabels[room.outcome_state] : statusLabels[statusClass(room.status)]);
     const statusText = card.lastChild.firstChild.lastChild;
     if (statusText.textContent !== status) statusText.textContent = status;
@@ -4489,6 +4492,10 @@ const objectiveRoomLabels = localizedLabels({
   running: '目标推进中', checkpoint: '核对下一步', awaiting_continue: '阶段已交付', needs_user: '等你回复',
   complete: '目标已交付', paused: '已暂停推进', stopped: '目标已停止', interrupted: '推进中断，待核对',
 });
+// A resume sent before the pause took effect: the call finishes and work goes on, so it reads as running.
+function pauseCancelled(objective) {
+  return objective?.status === 'paused' && objective.pause_requested === true && objective.resume_requested === true;
+}
 function sidebarObjectiveLabel(room) {
   const open = state.snapshot?.room.id === room.id ? state.snapshot : null;
   if (open && idleReadOnlyDiscussion(open)) return readOnlyLabel(open);
@@ -4497,6 +4504,7 @@ function sidebarObjectiveLabel(room) {
   const stop = roomStopKind(room);
   if (stop) return stop === 'quota_wait' ? t("等额度恢复") : t("马上自动继续");
   if (room.objective_status !== 'paused') return objectiveRoomLabels[room.objective_status];
+  if ((open?.objective ? open.objective.resume_requested : room.objective_resume_requested) === true) return objectiveRoomLabels.running;
   const activity = roomWorkActivity(room);
   if (activity) return activity.state === 'working' ? t("正在暂停") : t("已暂停");
   const snapshot = state.snapshot?.room.id === room.id ? state.snapshot : null;
@@ -4563,7 +4571,7 @@ function objectiveLabel(objective) {
   const resume = state.snapshot && Object.hasOwn(state.snapshot, 'stop_kind') ? state.snapshot.stop_kind : null;
   if (['stopped', 'interrupted', 'needs_user'].includes(objective.status) && resume === 'quota_wait') return t("等额度恢复");
   if (['stopped', 'interrupted', 'needs_user'].includes(objective.status) && resume === 'auto') return t("马上自动继续");
-  if (hostResultInterruption(objective)) return t("处理遇到技术问题"); if (idleReadOnlyDiscussion()) return readOnlyLabel(); if (objective.status === 'complete' && isReadOnlyDiscussion()) return readOnlyLabel(state.snapshot, true); return objective.status === 'paused' && objective.pause_requested === true ? t("正在暂停，等待当前处理结束") : objectiveLabels[objective.status]; }
+  if (hostResultInterruption(objective)) return t("处理遇到技术问题"); if (idleReadOnlyDiscussion()) return readOnlyLabel(); if (objective.status === 'complete' && isReadOnlyDiscussion()) return readOnlyLabel(state.snapshot, true); return pauseCancelled(objective) ? objectiveLabels.running : objective.status === 'paused' && objective.pause_requested === true ? t("正在暂停，等待当前处理结束") : objectiveLabels[objective.status]; }
 function currentObjective(snapshot = state.snapshot) {
   const objective = snapshot?.objective;
   return state.executionPolicySupported && objective && uuidPattern.test(objective.id)
@@ -5542,7 +5550,7 @@ function memberActivity(snapshot, member) {
       : job.status === 'queued' ? t("等待开始") : t("正在处理");
     task = job.partner_handoff_inspection === true ? t("正在只读核对保留的改动和记录，不修改文件。")
       : teamMemberTask({ ...snapshot, jobs }, member) || t("当前处理尚未结束，配置变化不代表已经停止。");
-    if (objective?.status === 'paused' && objective.pause_requested) task += t(" 当前处理结束后暂停。");
+    if (objective?.status === 'paused' && objective.pause_requested && !pauseCancelled(objective)) task += t(" 当前处理结束后暂停。");
   }
   else if (!job && objective && ['stopped', 'interrupted', 'needs_user'].includes(objective.status)) {
     status = objective.status === 'needs_user' ? 'needs_user' : objective.status;
@@ -5559,7 +5567,7 @@ function memberActivity(snapshot, member) {
     task = retired.reason === 'native_preflight_failed' ? t("模型服务连接失败，本目标不再安排它。{p0}", { p0: handedOn }) : t("此前额度受限。{p0}当前额度见下方。", { p0: handedOn });
   }
   else if (!job && objective?.status === 'awaiting_continue') { label = t("阶段已交付"); task = t("下一步已列在交付卡；无需逐阶段接受。"); }
-  else if (objective?.status === 'paused' && !job) { label = objectiveLabel(objective); task = objective.pause_requested ? t("等当前处理结束后，不再派发下一项。") : t("当前进度保留，继续后接着处理原目标。"); }
+  else if (objective?.status === 'paused' && !job) { label = objectiveLabel(objective); task = pauseCancelled(objective) ? t("暂停已撤销，当前处理结束后接着推进。") : objective.pause_requested ? t("等当前处理结束后，不再派发下一项。") : t("当前进度保留，继续后接着处理原目标。"); }
   else if (!job && idleReadOnlyDiscussion(snapshot)) { label = readOnlyLabel(snapshot); task = readOnlyBuild(snapshot)
     ? t("现在是只读权限，伙伴只能看不能改。要改文件，在“设置”里把权限换成 {p0}。", { p0: writablePermissionName(snapshot) })
     : t("现在没在做事。可以接着讨论，或切到“动手”开工。"); }
@@ -5594,7 +5602,7 @@ function memberActivity(snapshot, member) {
       label = job.status === 'queued' ? t("等待讨论") : t("只读讨论");
       task = t("查阅保留的改动并回复，不修改或发布文件。");
     }
-    if (objective?.status === 'paused' && objective.pause_requested) task += t(" 当前处理结束后暂停。");
+    if (objective?.status === 'paused' && objective.pause_requested && !pauseCancelled(objective)) task += t(" 当前处理结束后暂停。");
   } else {
     const waiting = own.find((entry) => entry.status === 'waiting_peer');
     const review = own.find((entry) => entry.status === 'review');
@@ -5910,7 +5918,7 @@ function renderMembers(snapshot) {
       && ['agent_quota_exhausted', 'subscription_limit_reached', 'native_preflight_failed'].includes(retirement.reason)
       && !snapshot.jobs.some((job) => job.provider === provider && ['queued', 'working'].includes(job.status))
       ? memberActivity(snapshot, member) : null;
-    const paused = objective?.status === 'paused' && activeEntry(snapshot?.room) && !member?.identity_uncertain
+    const paused = objective?.status === 'paused' && !pauseCancelled(objective) && activeEntry(snapshot?.room) && !member?.identity_uncertain
       && !['failed', 'unknown', 'interrupted', 'cancelled'].includes(member?.status)
       ? sidebarObjectiveLabel({ ...snapshot.room, objective_status: 'paused', objective_pause_requested: objective.pause_requested }) : null;
     const activity = member && snapshot?.team && activeEntry(snapshot.room)
@@ -6532,7 +6540,7 @@ function renderWorkIndicator(snapshot) {
     const name = displayName(job.provider);
     const phase = job.phase || job.team?.job_phase;
     // Whole sentences: "Kimi Code Working" read as a label in English.
-    return objective?.status === 'paused' || objective?.pause_requested ? t("{p0} 正在结束当前处理", { p0: name })
+    return (objective?.status === 'paused' || objective?.pause_requested) && !pauseCancelled(objective) ? t("{p0} 正在结束当前处理", { p0: name })
       : job.native_partial_inspection || job.partner_handoff_inspection ? t("{p0} 正在核对上次进度", { p0: name })
         : ['checkpoint', 'checkpoint_review'].includes(phase) ? t("{p0} 正在核对下一步", { p0: name })
           : job.native_readonly_discussion ? t("{p0} 正在讨论", { p0: name }) : t("{p0} 正在处理", { p0: name });
@@ -6654,7 +6662,7 @@ function renderControls() {
     : state.workMode === 'plan' ? `${t("先讨论和查资料，不修改文件。")}${interfaceWordSpace()}${planNextStepText()}`
       : t("直接分工并制作成果，遇到需要你决定的事再问你。");
   if (room && canContinue) $('work-mode-note').textContent += t(" 选择只影响下一轮。");
-  if (objective?.status === 'paused') $('work-mode-note').textContent = sidebarObjectiveLabel({ ...room, objective_status: 'paused', objective_pause_requested: objective.pause_requested }) === t("正在暂停")
+  if (objective?.status === 'paused') $('work-mode-note').textContent = pauseCancelled(objective) ? t("暂停已撤销，当前处理结束后接着推进。") : sidebarObjectiveLabel({ ...room, objective_status: 'paused', objective_pause_requested: objective.pause_requested }) === t("正在暂停")
     ? t("正在暂停，等当前处理结束。") : t("已暂停，继续后接着做。");
   else if (objective?.status === 'complete') $('work-mode-note').textContent = t("本目标已交付，无需确认；有新要求可直接发送消息。");
   else if (objective?.status === 'awaiting_continue') $('work-mode-note').textContent = t("点“继续”接着完成原目标，无需先确认交付。");
@@ -6672,7 +6680,7 @@ function renderControls() {
   // A stop the host resumes by itself (a quota wait, an automatic continue) can be held too.
   const resumesItself = ['auto', 'quota_wait'].includes(state.snapshot ? stopKind(state.snapshot, objective?.stop_reason) : null);
   $('pause-objective').hidden = !objective || inactive || !(['running', 'checkpoint', 'paused'].includes(objective.status) || resumesItself)
-    || !!natural && objective.status === 'paused' && objective.pause_requested !== true;
+    || !!natural && objective.status === 'paused' && objective.pause_requested !== true || pauseCancelled(objective);
   $('pause-objective').textContent = objective?.status === 'paused' ? objective.pause_requested === true ? t("正在暂停…") : t("继续推进") : t("暂停推进");
   $('pause-objective').title = objective?.status === 'paused' ? t("沿原目标恢复，权限保持") : t("当前处理结束后暂停，不再派发下一项");
   $('pause-objective').disabled = blocked || !state.connected || objective?.pause_requested === true;
@@ -6884,7 +6892,7 @@ function applySnapshot(snapshot) {
   // Derive only this room's display state from its own recorded projection.
   const listedRoom = { ...snapshot.room };
   const objective = currentObjective(snapshot);
-  if (objective) { listedRoom.objective_status = objective.status; listedRoom.objective_goal = objective.original_goal; listedRoom.objective_pause_requested = objective.pause_requested; }
+  if (objective) { listedRoom.objective_status = objective.status; listedRoom.objective_goal = objective.original_goal; listedRoom.objective_pause_requested = objective.pause_requested; listedRoom.objective_resume_requested = objective.resume_requested; }
   const outcomeState = terminalTeamState(snapshot) || (snapshot.collaboration?.mode === 'team' ? snapshot.collaboration.outcome?.state : null);
   if (Object.hasOwn(outcomeLabels, outcomeState)) listedRoom.outcome_state = outcomeState;
   const index = state.rooms.findIndex((room) => room.id === snapshot.room.id);

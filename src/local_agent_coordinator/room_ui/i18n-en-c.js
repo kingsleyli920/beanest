@@ -1331,5 +1331,10 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "已回答：{p0}": "Answered: {p0}",
   "正在发送：{p0}": "Sending: {p0}",
   "不回答也会按原计划继续": "Work continues as planned if you don't answer",
+  "暂停已撤销": "Pause withdrawn",
+  "当前这一步做完后接着推进，不用再点继续。": "Work carries on once the current step finishes. No need to press continue.",
+  "暂停已撤销，当前处理结束后接着推进。": "Pause withdrawn. Work carries on once the current call finishes.",
+  "暂停已撤销，当前调用结束后接着推进。": "Pause withdrawn. Work carries on once the current call finishes.",
+  "不用再点继续。": "No need to press continue.",
 
 });
