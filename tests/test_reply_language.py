@@ -45,9 +45,40 @@ class ReplyLanguageTests(unittest.TestCase):
         self.assertEqual(len(inspections), 2)
         self.assertTrue(work, "the room went back to work after the inspection")
         for call in inspections + work:
-            self.assertIn("Write every message to the room, short progress notes included, in the language the user writes "
-                          "their goal and messages in, even though Beanest's own instructions to you are in English.", call["prompt"])
+            self.assertIn(RULE, call["prompt"])
             self.assertNotIn("Reply in the user's language.", call["prompt"])
+
+    def test_claude_gets_the_rule_as_a_system_prompt_on_every_call(self):
+        # Catches: a long resumed Claude session compacted the prompt that held the rule into a
+        # summary without it, and progress notes went back to English ("Now the lease test case:").
+        import local_agent_coordinator.native_adapters as adapters
+        for permission in ("read_only", "workspace_write", "plan", "full_access"):
+            for session in (None, "resumed-session"):
+                command = adapters.native_command("claude", session and str(uuid4()), permission=permission)
+                self.assertEqual(command.count("--append-system-prompt"), 1, (permission, session))
+                self.assertEqual(command[command.index("--append-system-prompt") + 1], RULE, (permission, session))
+
+
+class EveryCallLanguageTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = native.NativeRoomServiceTests.asyncSetUp
+    asyncTearDown = native.NativeRoomServiceTests.asyncTearDown
+    settle = native.NativeRoomServiceTests.settle
+    handler = native.NativeRoomServiceTests.handler
+
+    async def test_plans_reviews_and_checkpoints_carry_the_rule_too(self):
+        # Catches: in a native room only work and help calls carried the language rule; plans,
+        # reviews and checkpoints post to the room too and had none at all.
+        import test_checkpoint_revisions as revisions
+        await revisions.CheckpointRevisionTests.create(self)
+        await self.settle()
+        phases = {call["context"]["job"]["job_phase"] for call in self.fake.calls}
+        self.assertTrue({"plan", "coordinate", "review", "checkpoint", "checkpoint_review"} <= phases, phases)
+        for call in self.fake.calls:
+            self.assertEqual(call["prompt"].count(RULE), 1, call["context"]["job"]["job_phase"])
+
+
+RULE = ("Write every message to the room, short progress notes included, in the language the user writes "
+        "their goal and messages in, even though Beanest's own instructions to you are in English.")
 
 
 if __name__ == "__main__":
