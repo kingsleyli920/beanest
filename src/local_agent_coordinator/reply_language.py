@@ -53,4 +53,14 @@ def language_rule(language=None):
         raise ValueError("unknown user language")
     return (f"The user writes in {language}. Write every message to the room, short progress notes included, "
             f"in {language}, even though Beanest's own instructions to you, and the code and tools you work with, "
-            "are in English.")
+            f"are in English. The notes you write between tool calls are shown to the user as they are: write "
+            f"\"{_EXAMPLES[language]}\", not \"Now the clone() function: record the hashes.\"")
+
+
+# Named in #151, the language still slipped in runs of code edits: a fresh session wrote
+# "Now the clone() function: patch the validator and record hashes." between Chinese notes.
+_EXAMPLES = {
+    "Chinese": "现在改 clone() 函数，记下哈希。",
+    "Japanese": "次に clone() 関数を直して、ハッシュを記録します。",
+    "Korean": "이제 clone() 함수를 고치고 해시를 기록합니다.",
+}
