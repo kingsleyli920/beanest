@@ -51,10 +51,12 @@ class ReplyLanguageTests(unittest.TestCase):
     def test_claude_gets_the_rule_as_a_system_prompt_on_every_call(self):
         # Catches: a long resumed Claude session compacted the prompt that held the rule into a
         # summary without it, and progress notes went back to English ("Now the lease test case:").
+        from unittest.mock import patch
         import local_agent_coordinator.native_adapters as adapters
         for permission in ("read_only", "workspace_write", "plan", "full_access"):
             for session in (None, "resumed-session"):
-                command = adapters.native_command("claude", session and str(uuid4()), permission=permission)
+                with patch.object(adapters.adapters, "find_claude", return_value="/claude"):
+                    command = adapters.native_command("claude", session and str(uuid4()), permission=permission)
                 self.assertEqual(command.count("--append-system-prompt"), 1, (permission, session))
                 self.assertEqual(command[command.index("--append-system-prompt") + 1], RULE, (permission, session))
 

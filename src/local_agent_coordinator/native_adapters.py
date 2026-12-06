@@ -24,6 +24,7 @@ import time
 import uuid
 
 from . import adapters, job_progress
+from .reply_language import USER_LANGUAGE
 
 _PERMISSIONS = {'plan', 'read_only', 'workspace_write', 'full_access'}
 _CODEX_TOOLS = {'command_execution', 'file_change', 'mcp_tool_call', 'web_search',
@@ -774,7 +775,6 @@ def native_command(agent, session_id=None, *, permission='read_only',
             command += ['-c', 'model_reasoning_effort=' + json.dumps(choice['effort'])]
         return command + ['-']
     if agent == 'claude':
-        from .room_prompts import USER_LANGUAGE
         # The prompt's own copy of this rule is summarized away when a long resumed
         # session compacts; the system prompt is sent with every call.
         command = [adapters.find_claude(), '--settings', _claude_settings(),
