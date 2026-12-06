@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ from .native_outcome import (CONNECTION_LOST, FORMAT_ERRORS, NATIVE_PREFLIGHT_FA
                              prompt_never_sent, reply_call_died, resumable_after_outage)
 from . import network_state
 from .runtime_settings import PERMISSIONS, RuntimeSettingsError, normalized_settings, configuration_update, validate_choices, read_only, native_permission, model_choice
+from .reply_language import language_of
 from .room_prompts import (RoomPromptMixin, EXTERNAL_SOURCE_INSTRUCTION, NATIVE_PROGRESS_INSTRUCTION, ROUND_HANDOFF_INSTRUCTION,
                            TASK_HANDOFF_INSTRUCTION, _BLOCK_PROTOCOL, _DIRECTED_CONTEXT_INSTRUCTION, _direct_updates, _excerpt,
                            _prompt_context, _work_mode_instruction)  # names re-exported for callers of this module
@@ -236,6 +238,15 @@ def _command_shape_diagnostic(commands):
     return {"command_shapes": [{"index": index, "operation": command["type"],
         "field_types": {key: field_type(command[key]) for key in sorted(command) if key != "type"}}
         for index, command in enumerate(commands)]}
+
+
+def _accepts_keyword(function, name):
+    """Whether a transport takes this keyword; older test transports do not."""
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(item.name == name or item.kind is item.VAR_KEYWORD for item in parameters)
 
 
 def _native_command(candidate, index, allowed_kinds, transport_fields, nonempty_fields=frozenset()):
@@ -461,6 +472,7 @@ class RoomService(RoomPromptMixin):
         # registries always own their adapters, so two invocation sources cannot mix.
         self.invoke = invoke
         self.native_invoke = native_invoke or native_adapters.invoke_native
+        self._native_names_language = _accepts_keyword(self.native_invoke, "user_language")
         self.route_available = network_state.route_available  # replaced in tests
         self.store = RoomStore(state_path, clock=clock,
                                agents={item["id"]: item["name"] for item in self.registry.describe()},
@@ -6559,6 +6571,11 @@ class RoomService(RoomPromptMixin):
                 # Display only: a failed read or write waits for the next tick.
                 continue
 
+    def _user_language(self, room_id, job):
+        """The language of the user's own goal, named so a compacted session keeps it."""
+        objective = self.store.snapshot(room_id).get("objective") or {}
+        return language_of(objective.get("original_goal") or job.get("goal"))
+
     def _record_native_event(self, job, event):
         if event.get("type") == "native_progress":
             if not isinstance(event.get("text"), str):
@@ -6673,13 +6690,15 @@ class RoomService(RoomPromptMixin):
                             team_phase=job["team"]["job_phase"], can_propose=partner_of(provider) == job["team"]["plan_author"])
                         receipt_dir = self.workspace.parent / "native-receipts" / room_id
                         permission = self._native_permission(job)
+                        language = self._user_language(room_id, job) if self._native_names_language else None
+                        language_kwargs = {"user_language": language} if language else {}
                         operation = self._with_progress_channel(job, lambda progress_kwargs: self.native_invoke(
                             spec.adapter, prompt, cwd, session_id=job["session_id"], timeout=timeout,
                             permission=permission, response_schema=schema,
                             on_activity=lambda event, bound_job=job: self._record_native_event(bound_job, event),
                             on_process=lambda pid, bound_job=job: self.store.record_native_process(bound_job["id"], pid),
                             receipt_dir=receipt_dir,
-                            **progress_kwargs, **runtime_kwargs))
+                            **progress_kwargs, **runtime_kwargs, **language_kwargs))
                     elif self.invoke is not None:
                         operation = self.invoke(provider, prompt, cwd, session_id=job["session_id"], timeout=timeout, **runtime_kwargs)
                     elif spec.invoke_structured is not None:
