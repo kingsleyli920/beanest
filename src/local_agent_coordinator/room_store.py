@@ -6346,6 +6346,11 @@ class RoomStore:
                        (status, int(confirmed), room["id"]))
             self._event(db, room["id"], "room_status", sender="system", status=status,
                         cancellation_confirmed=confirmed)
+            # A cleanup receipt recorded before this transaction still saw the call
+            # working, so a pause waiting on that call is settled here, from the same
+            # receipt. Left alone it waits on a call that is gone, and nothing in the
+            # room can release it: two 九烛 rooms quit mid-call sat paused that way.
+            self._team.objectives.settle_pause(db, room["id"])
 
     def recover(self):
         with self._connection(write=True) as db:
