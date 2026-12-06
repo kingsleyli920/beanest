@@ -156,9 +156,10 @@ TASK_HANDOFF_INSTRUCTION = (
 
 
 # Beanest talks to partners in English; without saying whose language counts, a partner
-# answering a host-written call (a recovery inspection) replied in English to a Chinese room.
-USER_LANGUAGE = ("Reply in the language the user writes their goal and messages in, even though Beanest's own "
-                 "instructions to you are in English.")
+# answering a host-written call (a recovery inspection) replied in English to a Chinese room, and
+# progress notes, which read as narration rather than replies, still slipped into English.
+USER_LANGUAGE = ("Write every message to the room, short progress notes included, in the language the user writes "
+                 "their goal and messages in, even though Beanest's own instructions to you are in English.")
 
 
 NATIVE_PROGRESS_INSTRUCTION = (

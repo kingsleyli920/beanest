@@ -17,6 +17,7 @@ class ReplyLanguageTests(unittest.TestCase):
     def test_recovery_inspection_names_whose_language_to_reply_in(self):
         # Catches: the recovery inspection call is written by Beanest in English and only said
         # "Reply in the user's language", so both 九烛 partners answered a Chinese room in English.
+        # Catches too: progress notes during work ("Now edit the recording script.") slipping into English.
         import test_native_multi_partial_recovery as recovery
         seed = recovery.NativeMultiPartialRecoveryTests()
         seed.service, seed.fake = self.service, self.native
@@ -37,11 +38,15 @@ class ReplyLanguageTests(unittest.TestCase):
             "binding": before["continuation"]["binding"]})
         self.assertEqual(code, 200, value)
         self.settled(before["room"]["id"])
-        inspections = [call for call in self.native.calls[start:] if call["context"].get("native_partial_inspection")]
+        calls = self.native.calls[start:]
+        inspections = [call for call in calls if call["context"].get("native_partial_inspection")]
+        work = [call for call in calls if call["context"]["job"]["job_phase"] == "work"
+                and not call["context"].get("native_partial_inspection")]
         self.assertEqual(len(inspections), 2)
-        for call in inspections:
-            self.assertIn("Reply in the language the user writes their goal and messages in, even though Beanest's own "
-                          "instructions to you are in English.", call["prompt"])
+        self.assertTrue(work, "the room went back to work after the inspection")
+        for call in inspections + work:
+            self.assertIn("Write every message to the room, short progress notes included, in the language the user writes "
+                          "their goal and messages in, even though Beanest's own instructions to you are in English.", call["prompt"])
             self.assertNotIn("Reply in the user's language.", call["prompt"])
 
 
