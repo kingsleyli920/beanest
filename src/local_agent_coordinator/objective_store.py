@@ -408,7 +408,11 @@ class ObjectiveStore:
                 "original_goal": row["original_goal"], "scope_reference": objective_scope_reference(row),
                 "created_at": row["created_at"], "deadline": public_deadline(row["deadline"]),
                 "status": row["status"], "stop_reason": row["stop_reason"], "budget": budget, "stage": stage,
-                "pause_requested": bool(row["pause_requested"]), "next_step": step,
+                "pause_requested": bool(row["pause_requested"]),
+                # A resume sent before the pause took effect: the call ends and work goes on.
+                "resume_requested": bool(row["status"] == "paused" and row["pause_requested"]
+                                         and checkpoint and checkpoint.get("resume_requested") is True),
+                "next_step": step,
                 "baseline": json.loads(row["baseline_json"]) if row["baseline_json"] else None,
                 "user_decision": json.loads(row["user_decision_json"]) if row["user_decision_json"] else None,
                 "continuation": json.loads(row["continuation_json"]) if row["continuation_json"] else None,

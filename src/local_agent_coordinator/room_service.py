@@ -4133,8 +4133,10 @@ class RoomService(RoomPromptMixin):
                 state = "working"
             elif has_queue and not pausing:
                 state = "queued"
+        # A pause the user already took back finishes its call and carries on; it is not draining.
+        cancelled = objective.get("resume_requested") is True
         return {"state": state, "working_jobs": working, "queued_jobs": queued,
-                "draining": state == "working" and pausing}
+                "draining": state == "working" and pausing and not cancelled}
 
     async def list_rooms(self, *, compact=False):
         self._available()
@@ -4156,6 +4158,9 @@ class RoomService(RoomPromptMixin):
                 room["stop_kind"] = self._listed_stop_kind(snapshot)
                 if snapshot.get("objective"):
                     room["objective_status"] = snapshot["objective"]["status"]
+                    # Without these the list took a pause still finishing its call for a stopped room.
+                    room["objective_pause_requested"] = snapshot["objective"]["pause_requested"]
+                    room["objective_resume_requested"] = snapshot["objective"]["resume_requested"]
                     room["objective_id"] = snapshot["objective"]["id"]
                     room["objective_goal"] = snapshot["objective"]["original_goal"]
             room["work_activity"] = (snapshot["room"]["work_activity"] if snapshot else

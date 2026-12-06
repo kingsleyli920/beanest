@@ -272,6 +272,8 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
     if objective and objective["status"] == "paused":
         state, reason = "paused", _system("当前调用结束后暂停。") if objective["pause_requested"] else _system("目标已暂停，现有成果和分工保留。")
         next_action = _system("准备好后继续；总目标的截止时间不会重置。")
+        if objective["pause_requested"] and objective.get("resume_requested"):
+            reason, next_action = _system("暂停已撤销，当前调用结束后接着推进。"), _system("不用再点继续。")
     elif objective and objective["status"] == "needs_user":
         state, reason = "needs_user", (objective.get("next_step") or {}).get("question") or _system("下一步需要你确认。")
         next_action = _system("查看下一步建议或补充决定后，再明确开始。")
