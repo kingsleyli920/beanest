@@ -24,7 +24,7 @@ import time
 import uuid
 
 from . import adapters, job_progress
-from .reply_language import USER_LANGUAGE
+from .reply_language import language_rule
 
 _PERMISSIONS = {'plan', 'read_only', 'workspace_write', 'full_access'}
 _CODEX_TOOLS = {'command_execution', 'file_change', 'mcp_tool_call', 'web_search',
@@ -737,7 +737,7 @@ def claude_quota_recovery_proof(cwd, session_id, *, claimed_at, finished_at, val
 
 
 def native_command(agent, session_id=None, *, permission='read_only',
-                   schema_json=None, schema_path=None, runtime_settings=None):
+                   schema_json=None, schema_path=None, runtime_settings=None, user_language=None):
     """Build argv from this installation's documented CLI flags; never a shell."""
     if permission not in _PERMISSIONS:
         raise ValueError('invalid native permission')
@@ -776,10 +776,11 @@ def native_command(agent, session_id=None, *, permission='read_only',
         return command + ['-']
     if agent == 'claude':
         # The prompt's own copy of this rule is summarized away when a long resumed
-        # session compacts; the system prompt is sent with every call.
+        # session compacts; the system prompt is sent with every call. It names the
+        # language, because the summary may no longer hold the goal it was written in.
         command = [adapters.find_claude(), '--settings', _claude_settings(),
                    '-p', '--output-format', 'stream-json', '--verbose',
-                   '--permission-prompts', 'none', '--append-system-prompt', USER_LANGUAGE]
+                   '--permission-prompts', 'none', '--append-system-prompt', language_rule(user_language)]
         if permission in {'plan', 'full_access'}:
             command += ['--permission-mode', 'plan' if permission == 'plan' else 'bypassPermissions',
                         '--disallowedTools=' + _CLAUDE_WAKEUP_TOOLS]
@@ -1528,7 +1529,8 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                         timeout: float | None = None, *, permission='read_only',
                         response_schema: dict | None = None, runtime_settings: dict | None = None,
                         on_activity=None, receipt_dir: Path | None = None,
-                        progress_file: Path | None = None, on_process=None) -> dict:
+                        progress_file: Path | None = None, on_process=None,
+                        user_language: str | None = None) -> dict:
     """Run one cancellable native turn; no implicit time or turn-count budget.
 
     Cancellation raises CancelledError *after* owned cleanup. Other failures
@@ -1580,7 +1582,8 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                                         or len(schema_json.encode()) > 64 * 1024):
             raise ValueError('response schema must be a bounded object schema')
         # Validation has not launched either authentication or inference.
-        native_command(agent, session_id, permission=permission, runtime_settings=runtime_settings)
+        native_command(agent, session_id, permission=permission, runtime_settings=runtime_settings,
+                       user_language=user_language)
     except BaseException as error:
         not_started(error, True)
         raise
@@ -1619,7 +1622,8 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                 file.write(schema_json)
             schema_path = str(path)
         command = native_command(agent, session_id, permission=permission, schema_json=schema_json,
-                                 schema_path=schema_path, runtime_settings=runtime_settings)
+                                 schema_path=schema_path, runtime_settings=runtime_settings,
+                                 user_language=user_language)
         if receipt_dir is not None:
             directory = Path(receipt_dir)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
