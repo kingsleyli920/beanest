@@ -774,9 +774,12 @@ def native_command(agent, session_id=None, *, permission='read_only',
             command += ['-c', 'model_reasoning_effort=' + json.dumps(choice['effort'])]
         return command + ['-']
     if agent == 'claude':
+        from .room_prompts import USER_LANGUAGE
+        # The prompt's own copy of this rule is summarized away when a long resumed
+        # session compacts; the system prompt is sent with every call.
         command = [adapters.find_claude(), '--settings', _claude_settings(),
                    '-p', '--output-format', 'stream-json', '--verbose',
-                   '--permission-prompts', 'none']
+                   '--permission-prompts', 'none', '--append-system-prompt', USER_LANGUAGE]
         if permission in {'plan', 'full_access'}:
             command += ['--permission-mode', 'plan' if permission == 'plan' else 'bypassPermissions',
                         '--disallowedTools=' + _CLAUDE_WAKEUP_TOOLS]

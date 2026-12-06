@@ -897,6 +897,10 @@ class RoomPromptMixin:
             protocol += NATIVE_PROGRESS_INSTRUCTION
             if job["team"]["job_phase"] == "work":
                 protocol += NATIVE_INBOX_INSTRUCTION
+        elif job["mode"] == "native_project":
+            # The native protocol replaces the team one that carries this rule; reviews,
+            # checkpoints and plans post to the room too.
+            protocol += " " + USER_LANGUAGE + " "
         if job.get("round_handoff"):
             context["round_handoff"] = job["round_handoff"]
             protocol += ROUND_HANDOFF_INSTRUCTION
