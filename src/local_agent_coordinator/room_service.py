@@ -1828,8 +1828,20 @@ class RoomService(RoomPromptMixin):
         team = snapshot.get("team") or {}
         if (scheduled and snapshot.get("current_run") and scheduled["key"] == (snapshot["current_run"]["id"], team.get("stop_reason"))
                 and (scheduled["task"] is None or not scheduled["task"].done())):
+            if continues_after_recovery_audit(team.get("stop_reason")) and self._recovery_waits_for_quota(
+                    snapshot, self.store.native_recovery_reason(snapshot["room"]["id"])):
+                return "quota_wait"
             return "auto"
         return None
+
+    @staticmethod
+    def _recovery_waits_for_quota(snapshot, recovery_reason):
+        """A kept scene resumes only through native recovery. While no partner has
+        quota to take it, the host's continue is refused each time, so the room
+        waits for quota rather than continuing "right away"."""
+        policy = (snapshot.get("objective") or {}).get("execution_policy") or {}
+        return bool(continues_after_recovery_audit((snapshot.get("team") or {}).get("stop_reason"))
+                    and recovery_reason == "agent_quota_exhausted" and policy.get("quota_failover"))
 
     @staticmethod
     def _stop_kind_candidate(snapshot):
@@ -1875,6 +1887,8 @@ class RoomService(RoomPromptMixin):
         kind = self._stop_kind_candidate(snapshot)
         if kind != "auto":
             return kind
+        if self._recovery_waits_for_quota(snapshot, (snapshot.get("current_run") or {}).get("native_recovery_reason")):
+            return "quota_wait"
         if (snapshot["objective"]["status"] != "needs_user"
                 and (continuation is None or not continuation["can_send"]
                      or continuation["action"] not in self._auto_continue_actions(snapshot["team"].get("stop_reason")))):

@@ -13,8 +13,12 @@ def snapshot(*, status="stopped", phase="stopped", reason="service_shutdown", mo
 
 
 class Store:
-    def __init__(self, repeated=False):
+    def __init__(self, repeated=False, recovery_reason=None):
         self.repeated = repeated
+        self.recovery_reason = recovery_reason
+
+    def native_recovery_reason(self, room_id):
+        return self.recovery_reason
 
     def auto_continue_state(self, room_id):
         return "fingerprint", self.repeated
@@ -92,6 +96,31 @@ class StopKindTest(unittest.TestCase):
         value._stop_kinds["room"] = (value._stop_kind_key(listed), "auto")
         self.assertIsNone(value._listed_stop_kind(moved), "a judgement of another stop is not reused")
         self.assertEqual(value._listed_stop_kind(snapshot(reason="all_partners_quota_exhausted")), "quota_wait")
+
+
+class QuotaBlockedRecoveryTests(unittest.TestCase):
+    # Catches: two 九烛 rooms stopped when Claude hit its 5-hour limit mid-tool (a kept scene).
+    # No partner had quota for the recovery, so every automatic continue was refused, yet both
+    # rooms read "马上自动继续" for the hour and a half until the reset.
+    RECOVER = {"action": "recover-native", "can_send": True}
+
+    def kept(self, recovery_reason):
+        value = snapshot(phase="unknown", reason="native_side_effects_unconfirmed")
+        value["current_run"] = {"id": "run", "native_recovery_reason": recovery_reason}
+        return value
+
+    def test_the_room_reads_a_quota_wait_while_no_partner_can_take_the_recovery(self):
+        self.assertEqual(service()._stop_kind(self.kept("agent_quota_exhausted"), self.RECOVER), "quota_wait")
+        self.assertEqual(service()._stop_kind(self.kept(None), self.RECOVER), "auto")
+        ordinary = snapshot(reason="service_shutdown"); ordinary["current_run"] = {"id": "run", "native_recovery_reason": "agent_quota_exhausted"}
+        self.assertEqual(service()._stop_kind(ordinary, RESTART), "auto", "only a kept scene waits on the recovery")
+
+    def test_the_list_reads_the_same_quota_wait_for_a_scheduled_continue(self):
+        for recovery_reason, expected in (("agent_quota_exhausted", "quota_wait"), (None, "auto")):
+            value = service(); value.store.recovery_reason = recovery_reason
+            listed = self.kept(None)
+            value._auto_continues = {"room": {"key": ("run", "native_side_effects_unconfirmed"), "task": None}}
+            self.assertEqual(value._listed_stop_kind(listed), expected, recovery_reason)
 
 
 if __name__ == "__main__":
