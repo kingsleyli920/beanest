@@ -1951,6 +1951,8 @@ class TeamStore:
         partner's unfinished task holds still needs coordination, so the reply
         is refused. A path held by another unfinished task of the same owner
         simply moves: that partner is here now, so it cannot be working there.
+        So does a path held by a task nobody has taken: nobody has touched it,
+        and it can take the file back with extend once this task is finished.
         """
         own = {path.casefold() for path in json.loads(tasks[task_id]["write_paths_json"])}
         owner = tasks[task_id]["owner"]
@@ -1963,19 +1965,27 @@ class TeamStore:
                     continue
                 holders = [key for key, row in tasks.items() if key != task_id
                            and path.casefold() in {value.casefold() for value in json.loads(row["write_paths_json"])}]
-                if any(not task_settled(tasks[key]) and (owner is None or tasks[key]["owner"] != owner) for key in holders):
+                if any(not task_settled(tasks[key]) and not TeamStore._untaken(tasks[key])
+                       and (owner is None or tasks[key]["owner"] != owner) for key in holders):
                     raise RoomError("team_extend_path_held")
                 own.add(path.casefold())
                 added[path] = [key for key in holders if task_settled(tasks[key])]
         return added
 
     @staticmethod
+    def _untaken(row):
+        """A task nobody has taken yet: no owner, nothing delivered. It holds its files only on paper."""
+        return row["owner"] is None and row["status"] == "open" and row["result_version"] == 0
+
+    @staticmethod
     def _own_moves(tasks, task_id, paths):
-        """The same owner's other unfinished tasks that hold these paths, with what each gives up."""
+        """The unfinished tasks that give up these paths to this one, with what each gives up:
+        the same owner's other unfinished tasks, and tasks nobody has taken."""
         owner, wanted = tasks[task_id]["owner"], {path.casefold() for path in paths}
         moves = {}
         for key, row in tasks.items():
-            if key == task_id or owner is None or row["owner"] != owner or task_settled(row):
+            if key == task_id or task_settled(row) or not (
+                    TeamStore._untaken(row) or (owner is not None and row["owner"] == owner)):
                 continue
             given = [value for value in json.loads(row["write_paths_json"]) if value.casefold() in wanted]
             if given:
@@ -2653,8 +2663,12 @@ class TeamStore:
                           run_id=context["run_id"], task_id=task_id, title=task["title"], paths=list(added),
                           taken_from=[{"path": path, "task_ids": holders} for path, holders in added.items() if holders],
                           dependencies_added=ordering,
-                          **({"moved_from_own_tasks": [{"task_id": key, "paths": given} for key, given in moves.items()]}
-                             if moves else {}))
+                          **({"moved_from_own_tasks": own} if (own := [{"task_id": key, "paths": given}
+                                                                       for key, given in moves.items()
+                                                                       if not self._untaken(tasks[key])]) else {}),
+                          **({"moved_from_untaken_tasks": untaken} if (untaken := [{"task_id": key, "paths": given}
+                                                                               for key, given in moves.items()
+                                                                               if self._untaken(tasks[key])]) else {}))
 
     def _record_round_handoff(self, db, job, context, value, usage):
         """Keep a Claude checkpoint's handoff. A bad one is noted, never corrected:

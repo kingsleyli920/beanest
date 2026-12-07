@@ -115,6 +115,29 @@ class ScopeExtensionStore(unittest.TestCase):
         self.assertEqual((event["paths"], event["moved_from_own_tasks"], event["dependencies_added"]),
                          (["b.py"], [{"task_id": "T2", "paths": ["b.py"]}], []))
 
+    def test_a_file_held_by_a_task_nobody_has_taken_moves_to_this_one(self):
+        # Catches a partner having to throw away a fix, or stop the round for a replan, because the
+        # file sits in a task nobody has started: nothing there can be lost (2026-12-07, a nameplate
+        # fix that also had to correct an editor config listed by a batch five tasks later).
+        with self.store._connection(write=True) as db:  # Fixture: T2 is still in the pool, untaken.
+            db.execute("UPDATE shared_tasks SET owner=NULL,status='open',write_paths_json=? WHERE room_id=? AND id='T2'",
+                       ('["b.py", "keep.py"]', self.room_id))
+        self.finish(self.t1_work, [extend("T1", ["b.py"]), complete("T1")])
+        self.assertEqual(self.tasks()["T1"]["write_paths"], ["a.py", "b.py"])
+        self.assertEqual(self.tasks()["T2"]["write_paths"], ["keep.py"])
+        [event] = self.events("task_scope_extended")
+        self.assertEqual((event["paths"], event.get("moved_from_own_tasks"), event["moved_from_untaken_tasks"]),
+                         (["b.py"], None, [{"task_id": "T2", "paths": ["b.py"]}]))
+
+    def test_an_ownerless_task_that_already_delivered_still_holds_its_file(self):
+        # Catches "nobody owns it now" being read as "nobody touched it": a task handed back to the
+        # pool after delivering has work in that file, so taking it still needs coordination.
+        with self.store._connection(write=True) as db:  # Fixture: T2 delivered once, then went back to the pool.
+            db.execute("UPDATE shared_tasks SET owner=NULL,status='open',result_version=1 WHERE room_id=? AND id='T2'",
+                       (self.room_id,))
+        self.refused(self.t1_work, [extend("T1", ["b.py"]), complete("T1")], "team_extend_path_held")
+        self.assertEqual(self.tasks()["T2"]["write_paths"], ["b.py"])
+
     def test_a_file_an_unfinished_task_holds_is_refused_whole(self):
         # Catches two tasks that are both still open writing the same file, ignoring case too.
         self.refused(self.t1_work, [extend("T1", ["b.py"]), complete("T1")], "team_extend_path_held")
