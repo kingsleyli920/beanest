@@ -66,9 +66,10 @@ REPEATED_RESULTS_INSTRUCTION = (
 
 
 MID_RUN_ADJUSTMENT_INSTRUCTION = (
-    "While team.phase is working, any partner answering a user message (job_phase user), not only team.plan_author, may change the part of the "
-    "board nobody has started, when the user asks for it or when it lets work that does not need another task's result "
-    "run now: propose new tasks (same rules as planning) and adjust{type,task_id,dependencies,write_paths} a task that has "
+    "While team.phase is working, any partner answering a user message (job_phase user) or working on a task (job_phase "
+    "work, next to its own complete, request_help or block), not only team.plan_author, may change the part of the "
+    "board nobody has started, when the user asks for it, when it lets work that does not need another task's result "
+    "run now, or when it removes what makes the round slower than it needs to be: propose new tasks (same rules as planning) and adjust{type,task_id,dependencies,write_paths} a task that has "
     "not started (status open or assigned, result_version 0, no call made for it yet), giving its complete new dependency "
     "list and its write_paths with any moved paths removed. To split a task, propose the independent part with the moved "
     "paths and adjust the original in the same response; add the new task to the dependencies of any unstarted task that "
@@ -95,7 +96,8 @@ EXTEND_INSTRUCTION = (
     "unfinished task on the board lists (a finished task's file is fine, whoever wrote it: the host hands it over to your task). "
     "A task holds exactly the paths it lists: a folder in another task's write_paths does not hold the files or "
     "subfolders under it, so a new file or subfolder there that no task lists by its own path is yours to add. "
-    "A file held by another unfinished task of your own moves to this task when you extend with it. "
+    "A file held by another unfinished task of your own, or by a task nobody has taken yet, moves to this task when you "
+    "extend with it; that task can take it back with extend once yours is finished. "
     "A file another partner's unfinished task holds still needs block "
     "coordination_required. If extend breaks a rule, the whole response is rejected and nothing is imported. ")
 
@@ -122,6 +124,45 @@ ALLOCATE_INSTRUCTION = (
     "to it and recorded, and a member already past its ceiling takes new work only when nobody else can. Re-allocate whenever the facts call for it, for example when one member holds nothing while "
     "another has tasks queued up, or when the work turned out heavier on one side than estimated. Leave it out when the "
     "current split still fits. ")
+
+
+# Rooms chained independent batches only because each also added to one shared ledger, and two
+# tasks may not write the same file without an order between them. Their partner's other
+# sessions sat idle while the batches ran one after another.
+SHARED_FILE_RULE = (
+    "Tasks that each add to the same shared file (an index, ledger, manifest or registry) are not a chain for that: "
+    "each leaves its part in files of its own or in its result, and one task that depends on them all writes the "
+    "parts into the shared file. Queuing for a shared machine, lock or measurement window is not a dependency either. ")
+
+# Rooms ran a project's whole test suite, hours long, for small fixes. Told otherwise in the room
+# they narrowed one task's checks, then went back to the whole suite a task later.
+CHECK_SCOPE_RULE = (
+    "Check in proportion to the change: run the tests the change can affect, choosing them the way the project does "
+    "when it has a way. Run a whole suite only when the change reaches code much of the project depends on, before a "
+    "release, or when the user or the project's own rules ask for one. This holds for every task, not only one a "
+    "message was about. A reviewer runs what the change can affect and what the result's evidence leaves out, not "
+    "the implementer's runs again. Do not run a check again on bytes it already passed on. ")
+
+# Without the host's clock a partner sees only its own call, so nobody noticed a batch spending
+# half its time waiting on a lock and rerunning a commit hook until the user asked why it was slow.
+PACE_INSTRUCTION = (
+    "context.pace is the host's clock for this round: for each task, the calls made for it by phase and the minutes "
+    "they ran; for the round, its minutes so far, the minutes when any call ran and when two or more ran at once. "
+    "How fast the work goes is the partners' job as much as whether it passes. When a task ran far longer than its "
+    "work needed, or calls ran one at a time while other work could have gone on, find out why from your own logs "
+    "and output (a lock someone else held, a failed check run again, a broad test run, a chain of tasks that need "
+    "not wait for each other) and fix the cause yourselves, without asking the user: adjust unstarted tasks, split "
+    "or merge them, batch steps that each pay a fixed cost such as a commit hook, or narrow the checks. A checkpoint "
+    "says in one sentence what slowed the round most and what the next round does about it. ")
+
+# A room cut a 9-second save by a quarter and planned to close with "still slow" written down as
+# a limitation, though the goal asked for the save to be made faster and next steps were known.
+GOAL_COVERAGE_RULE = (
+    "A part of the original goal is done when what it asks for holds, not when it has been looked into. If it asks "
+    "for something to be made faster, smaller or fixed, and the problem the user described is still there while a "
+    "next step within the goal's constraints is known, that part is unfinished work: plan that step instead of "
+    "recording a limitation, unless it needs a user decision or would break a constraint the goal sets, and then "
+    "say which. Do not plan a task that only reports whether a part was met in place of work that meets it. ")
 
 
 # A message that arrives when the board is not in its working phase (every task delivered and the team at
@@ -276,6 +317,61 @@ def _workload_facts(snapshot, tasks, run_id):
         facts["latest_allocation"] = {"by": latest["sender"], "shares": latest.get("shares"), "reason": latest.get("reason"),
                                       "limited_by_user": latest.get("limited", [])}
     return facts
+
+
+_PACE_TASK_PHASES = ("work", "review", "help")
+
+
+def _pace_facts(events, roles, jobs, run, task_ids, now):
+    """How long this round's calls ran, per task and for the round, from the host's own clock.
+
+    A call runs from its claim to the first finish or cleanup after it. A claim
+    with neither counts up to now only while the call is still working.
+    """
+    calls = {job_id: role for job_id, role in roles.items() if role["run_id"] == run["id"]}
+    working = {job["id"] for job in jobs if job["status"] == "working"}
+    spans, open_claims = [], {}
+    for event in events:
+        job_id = event.get("job_id")
+        if job_id not in calls:
+            continue
+        if event["kind"] == "job_claimed":
+            open_claims.setdefault(job_id, event["created_at"])
+        elif event["kind"] in {"job_finished", "job_cleanup"} and job_id in open_claims:
+            spans.append((job_id, open_claims.pop(job_id), event["created_at"], False))
+    spans += [(job_id, start, now, True) for job_id, start in open_claims.items() if job_id in working]
+    if not spans:
+        return None
+    tasks, other = {}, {}
+    for job_id, start, end, running in spans:
+        role = calls[job_id]
+        if role["task_id"] is not None and role["phase"] in _PACE_TASK_PHASES:
+            row = tasks.setdefault(role["task_id"], {"calls": {}, "seconds": {}, "running": False})
+        else:
+            row = other.setdefault(role["phase"], {"calls": {}, "seconds": {}, "running": False})
+        row["calls"][role["phase"]] = row["calls"].get(role["phase"], 0) + 1
+        row["seconds"][role["phase"]] = row["seconds"].get(role["phase"], 0) + max(0, end - start)
+        row["running"] = row["running"] or running
+    edges = sorted([(start, 1) for _, start, _, _ in spans] + [(end, -1) for _, _, end, _ in spans])
+    running_now, last, any_call, two_or_more = 0, None, 0.0, 0.0
+    for moment, step in edges:
+        if last is not None:
+            any_call += (moment - last) if running_now >= 1 else 0
+            two_or_more += (moment - last) if running_now >= 2 else 0
+        running_now, last = running_now + step, moment
+
+    def minutes(seconds):
+        return round(seconds / 60)
+
+    def described(row):
+        return {"calls": row["calls"], "minutes": {phase: minutes(value) for phase, value in row["seconds"].items()},
+                **({"running": True} if row["running"] else {})}
+
+    ordered = [task_id for task_id in task_ids if task_id in tasks] + sorted(set(tasks) - set(task_ids))
+    return {"round_minutes": minutes((run.get("finished_at") or now) - run["created_at"]),
+            "minutes_any_call_running": minutes(any_call), "minutes_two_or_more_at_once": minutes(two_or_more),
+            "tasks": [{"id": task_id, **described(tasks[task_id])} for task_id in ordered],
+            **({"calls_outside_tasks": {phase: described(row) for phase, row in other.items()}} if other else {})}
 
 
 def _withdrawn_by_user(tasks, events):
@@ -549,6 +645,12 @@ class RoomPromptMixin:
         split = _workload_facts(snapshot, team["tasks"], job["team"]["run_id"])
         if split:
             context["workload"] = split
+        run = next((item for item in snapshot["runs"] if item["id"] == job["team"]["run_id"]), None)
+        if job["mode"] == "native_project" and run is not None:
+            pace = _pace_facts(snapshot["events"], self.store.job_roles(job["room_id"]), snapshot["jobs"], run,
+                               [item["id"] for item in team["tasks"]], self.clock())
+            if pace:
+                context["pace"] = pace
         if job["team"].get("job_phase") == "user":
             # Everyone answering now, in board order, so they can agree who drafts plan changes.
             # A partner in the middle of other work answers later, so it is not listed.
@@ -714,6 +816,7 @@ class RoomPromptMixin:
             "A dependency means this task cannot start without that task's result. Work that is merely related or similar has no dependency, so partners can do it at the same time. "
             "When only part of a task needs another task's result, split off the part that does not into its own task so a partner can start it now. "
             "The order or numbering in which the user lists things is not a dependency, nor is wording like \"first\" or \"if it works\" unless the later part really needs the earlier result; only an explicit user instruction that one must come after another, or a real need for another task's output, makes one. Before plan_ready, check every dependency against that. "
+            + SHARED_FILE_RULE +
             "Independent peer review is automatically scheduled for EVERY delivered task; do not add duplicate review-only "
             "tasks just to trigger that built-in review. " + IMPLEMENTER_RULE + "Nobody claims tasks while planning: the confirmed tasks form a shared pool, "
             "and whenever a member is free the host hands it the next task whose dependencies are done, by whoever did them. "
@@ -1031,11 +1134,13 @@ class RoomPromptMixin:
             "A dependency means a task cannot start without that task's result. Work that is merely related or similar has no dependency, so partners can do it at the same time. "
             "When only part of a task needs another task's result, split off the part that does not into its own task so a partner can start it now. "
             "The order or numbering in which the user lists things is not a dependency, nor is wording like \"first\" or \"if it works\" unless the later part really needs the earlier result; only an explicit user instruction that one must come after another, or a real need for another task's output, makes one. Before plan_ready, check every dependency against that. "
+            + SHARED_FILE_RULE +
             "Nobody reserves tasks ahead: a free peer takes the next ready one. "
             "Only the temporary plan author proposes the initial list; it is not a permanent supervisor. "
             + MID_RUN_ADJUSTMENT_INSTRUCTION + ALLOCATE_INSTRUCTION +
             "Each deliverable gets host-scheduled review; do not invent duplicate review-only tasks. "
             "In work, implement your owned task.write_paths, run appropriate real checks and return one complete, request_help or block. "
+            + CHECK_SCOPE_RULE +
             "This call ends when you reply, and processes you started are stopped then; wait for checks to finish within "
             "the call instead of replying with a progress update. "
             + EXTEND_INSTRUCTION + _BLOCK_PROTOCOL +
@@ -1059,6 +1164,7 @@ class RoomPromptMixin:
             "Use specific help while working; consume help_result when resumed. Active autonomous revisions are not count-limited "
             "while actual file hashes progress. Respect scope, owner and exact version bindings in CONTEXT DATA. "
             "For checkpoint/checkpoint_review, only assess the original goal and return the matching checkpoint command. "
+            + GOAL_COVERAGE_RULE + PACE_INSTRUCTION +
             "Assess completion and next steps against current_user_updates as well as original_goal. Do not carry forward "
             "a wait-for-user/external-runner condition that a later direct update has withdrawn; use the permitted native tools "
             "and available environment instead. Report a specific remaining dependency, permission or execution blocker honestly. "

@@ -87,7 +87,8 @@ class CommandValidationTests(unittest.TestCase):
         schema = response_schema(project=True, native=True, collaboration=True, team_phase="work",
                                  member_ids=("claude", "codex"), provider="claude")
         description = schema["properties"]["commands"]["items"]["properties"]["capability"]["description"]
-        self.assertIn("Used only by request_help", description)
+        # A work call may also propose a task (capability) next to its result.
+        self.assertIn("Used only by propose, request_help;", description)
         self.assertIn("every other command type this field must be null", description)
 
     def test_receipt_schema_annotation_changes_do_not_mask_description_property_constraints(self):
