@@ -110,10 +110,32 @@ class MidRunStore(unittest.TestCase):
         self.assertEqual((work["kind"], work["team"]["task_id"]), ("team_work", "L2a"))
         self.assertEqual(self.tasks()["L1"]["status"], "working")
 
-    def test_any_partner_answering_the_user_may_split_but_not_from_a_work_call(self):
+    def test_a_partner_working_a_task_fixes_the_plan_next_to_its_own_result(self):
+        # Catches a partner that sees the plan slowing the round having to stop its own task and wait for a
+        # replan, or for the user to say something, before the unstarted part of the board can change
+        # (2026-12-07: six independent batches stayed one chain while the partner working them saw it).
+        self.finish(self.l1_work, self.split() + [{"type": "complete", "task_id": "L1", "result": "Loader done."}])
+        tasks = self.tasks()
+        self.assertEqual((tasks["L2a"]["status"], tasks["L2"]["write_paths"], tasks["D1"]["dependencies"]),
+                         ("assigned", ["core.py"], []))
+        self.assertEqual(tasks["L1"]["status"], "review")
+        snapshot = self.snapshot()
+        self.assertEqual(snapshot["team"]["revision"], self.revision, "nobody re-confirms the plan")
+        self.assertTrue(all(member["plan_ready"] for member in snapshot["team"]["members"]))
+        event = next(event for event in snapshot["events"] if event["kind"] == "plan_adjusted")
+        self.assertEqual((event["sender"], [item["task_id"] for item in event["added"]]), ("kimi", ["L2a"]))
+
+    def test_a_work_call_cannot_change_its_own_task_or_skip_its_result(self):
+        # Catches a work call rewriting the task it is running, or sending only a plan change and no result:
+        # its task would sit working with nothing delivered.
+        self.refused(self.l1_work, [adjust("L1", [], ["load.py"]), {"type": "complete", "task_id": "L1", "result": "Done."}],
+                     "team_plan_locked")
+        with self.assertRaises(RoomError):
+            self.store.prevalidate_team_result(self.l1_work["id"], [proposal("L2a", paths=["side.py"])])
+
+    def test_any_partner_answering_the_user_may_split(self):
         # Catches the change being locked to the plan author: the author is often busy with the longest task,
-        # so the user's request would wait for it while idle partners sit. Outside a user reply it stays locked.
-        self.refused(self.l1_work, [proposal("L2a", paths=["side.py"])], "team_plan_locked")
+        # so the user's request would wait for it while idle partners sit.
         job = self.user_reply_job("codex")
         self.finish(job, self.split())
         tasks = self.tasks()

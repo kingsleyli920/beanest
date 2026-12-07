@@ -71,8 +71,9 @@ class TeamPhaseSchemaTests(unittest.TestCase):
         allowed = {
             "plan": {"propose", "claim", "plan_ready"},
             "coordinate": {"propose", "claim", "plan_ready"},
-            # A work call may take files no unfinished task holds into its own task instead of stopping to replan.
-            "work": {"complete", "request_help", "block", "extend"},
+            # A work call may take files no unfinished task holds into its own task instead of stopping to replan,
+            # and change the unstarted part of the board when its work shows the plan is slowing the round.
+            "work": {"complete", "request_help", "block", "extend", "propose"},
             "review": {"review", "block"},
             "help": set(),
             # The plan author's reply to the user may change unstarted work mid-run; the store checks the rest.
@@ -96,6 +97,13 @@ class TeamPhaseSchemaTests(unittest.TestCase):
         self.assertTrue(user.is_valid(native_response([proposal()])))
         self.assertTrue(user.is_valid(native_response([{"type": "adjust", "task_id": "main", "dependencies": [], "write_paths": []}])))
         self.assertTrue(user.is_valid(native_response([{"type": "claim", "task_id": "main"}])))
+        # Catches a non-author working a task (Codex and Kimi get a schema per phase) being unable to send
+        # the plan change its work showed, while a review still cannot.
+        work = self.validator("work", can_propose=False)
+        self.assertTrue(work.is_valid(native_response([proposal(), {"type": "complete", "task_id": "main", "result": "Done."}])))
+        self.assertTrue(work.is_valid(native_response([{"type": "adjust", "task_id": "other", "dependencies": [], "write_paths": []},
+                                                       {"type": "complete", "task_id": "main", "result": "Done."}])))
+        self.assertFalse(self.validator("review", can_propose=False).is_valid(native_response([proposal()])))
         self.assertTrue(self.validator("user").is_valid(native_response(
             [{"type": "adjust", "task_id": "main", "dependencies": [], "write_paths": []}])))
         # Omitting phase still admits every existing team command type.

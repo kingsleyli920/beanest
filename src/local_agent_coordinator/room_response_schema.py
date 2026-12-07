@@ -18,7 +18,9 @@ _PHASE_COMMANDS = {
     # the split can be judged: planning, answering the user, working, a checkpoint.
     "plan": {"propose", "claim", "plan_ready", "allocate"},
     "coordinate": {"propose", "claim", "plan_ready", "allocate"},
-    "work": {"complete", "request_help", "block", "extend", "allocate"},
+    # A partner working a task may also change the unstarted part of the board when its work shows the plan
+    # makes the round slower than it needs to be, next to its own complete, request_help or block.
+    "work": {"complete", "request_help", "block", "extend", "allocate", "propose", "adjust"},
     "review": {"review", "block"},
     "help": set(),
     # Any partner answering the user may change the unstarted part of a working
@@ -31,6 +33,9 @@ PLAN_AUTHOR_COMMANDS = frozenset({"propose", "adjust"})
 # Command kinds added after release; a call made by an older release sent a
 # schema without them, and its receipt must still prove itself after upgrade.
 ADDED_COMMAND_KINDS = ("adjust", "extend", "allocate")
+# Kinds a phase gained after release, though the kind itself existed elsewhere; a call made by an
+# older release sent that phase's schema without them.
+ADDED_PHASE_KINDS = {"work": ("propose", "adjust")}
 # Per-phase schemas require these as non-empty strings. A stable schema leaves
 # them nullable, so the service enforces the same rule from the job's phase.
 PHASE_NONEMPTY_TEXT = {
@@ -68,7 +73,7 @@ def command_shape(*, team_phase=None, can_propose=True, has_peers=True, native=F
         raise ValueError("invalid_response_schema_context")
     allowed = set(_COMMAND_FIELDS) if team_phase is None else _PHASE_COMMANDS[team_phase]
     kinds = [kind for kind in _COMMAND_FIELDS if kind in allowed
-             and (kind not in PLAN_AUTHOR_COMMANDS or can_propose or team_phase == "user")
+             and (kind not in PLAN_AUTHOR_COMMANDS or can_propose or team_phase in {"user", "work"})
              and (has_peers or kind not in {"review", "request_help"} or team_phase == "review" and kind == "review")]
     fields = set().union(*(_COMMAND_FIELDS[kind] for kind in kinds)) if native else set().union(*_COMMAND_FIELDS.values())
     return kinds, fields

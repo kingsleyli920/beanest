@@ -66,9 +66,10 @@ REPEATED_RESULTS_INSTRUCTION = (
 
 
 MID_RUN_ADJUSTMENT_INSTRUCTION = (
-    "While team.phase is working, any partner answering a user message (job_phase user), not only team.plan_author, may change the part of the "
-    "board nobody has started, when the user asks for it or when it lets work that does not need another task's result "
-    "run now: propose new tasks (same rules as planning) and adjust{type,task_id,dependencies,write_paths} a task that has "
+    "While team.phase is working, any partner answering a user message (job_phase user) or working on a task (job_phase "
+    "work, next to its own complete, request_help or block), not only team.plan_author, may change the part of the "
+    "board nobody has started, when the user asks for it, when it lets work that does not need another task's result "
+    "run now, or when it removes what makes the round slower than it needs to be: propose new tasks (same rules as planning) and adjust{type,task_id,dependencies,write_paths} a task that has "
     "not started (status open or assigned, result_version 0, no call made for it yet), giving its complete new dependency "
     "list and its write_paths with any moved paths removed. To split a task, propose the independent part with the moved "
     "paths and adjust the original in the same response; add the new task to the dependencies of any unstarted task that "

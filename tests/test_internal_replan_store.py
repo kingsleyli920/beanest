@@ -124,9 +124,9 @@ class InternalReplanStoreTests(unittest.TestCase):
         work = self.store.claim(room, 'claude')
         self.assertEqual((work['kind'], work['team']['task_id']), ('team_work', 'main'))
 
-    def test_ready_without_a_proposal_cannot_resume_parent_or_loop(self):
-        room = self.planning()
+    def confirm_all(self, room):
         for _ in range(8):
+            if self.store.snapshot(room)['team']['phase'] != 'planning': break
             changed = False
             for member in ('claude','codex'):
                 job = self.store.claim(room, member)
@@ -134,6 +134,23 @@ class InternalReplanStoreTests(unittest.TestCase):
                     self.assertEqual(job['kind'], 'team_coordinate')
                     self.finish(job, [{'type':'plan_ready'}]); changed = True
             if not changed: break
+
+    def test_ready_without_a_proposal_hands_the_task_back_once_then_cannot_loop(self):
+        # Catches the 2026-12-07 art room: its owner blocked B4 to have later batches run in parallel,
+        # the plan author confirmed "B4 needs nothing first, start it", and the plan stalled, then
+        # replanned B4 on every continue. The owner now gets the task back once; the same blocker
+        # coming back still stops.
+        room = self.planning()
+        self.confirm_all(room)
+        self.assertEqual((self.task(room, 'main')['status'], self.task(room, 'main')['owner']), ('assigned', 'claude'))
+        released = [event for event in self.store.snapshot(room)['events'] if event['kind'] == 'internal_replan_released']
+        self.assertEqual([(event['task_id'], event['accepted_since'], event['confirmed_without_prerequisite'])
+                          for event in released], [('main', [], True)])
+        work = self.store.claim(room, 'claude')
+        self.assertEqual((work['kind'], work['team']['task_id']), ('team_work', 'main'))
+        self.finish(work, [{'type':'block', 'task_id':'main', 'cause':'coordination_required',
+                            'reason':'Put differently: nothing in the plan covers what main needs first.'}])
+        self.confirm_all(room)
         self.assertEqual(self.task(room, 'main')['status'], 'blocked')
         self.assertEqual(self.store.snapshot(room)['team']['stop_reason'], 'team_plan_stalled')
         count = len(self.store.snapshot(room)['jobs'])

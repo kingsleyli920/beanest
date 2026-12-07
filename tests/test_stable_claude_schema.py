@@ -117,9 +117,8 @@ class ServerSideRejections(unittest.TestCase):
 
     def test_command_type_not_allowed_in_the_jobs_phase(self):
         # Catches the parser inheriting the schema's wider enum instead of the job's phase.
-        self.assert_rejected("work", flat(type="propose", id="T1", title="t", description="d", acceptance="a",
-                                          dependencies=[], write_paths=[], capability="text"),
-                             "allowed_operations", ["allocate", "block", "complete", "extend", "request_help"])
+        self.assert_rejected("work", flat(type="claim", task_id="T1"),
+                             "allowed_operations", ["adjust", "allocate", "block", "complete", "extend", "propose", "request_help"])
         self.assert_rejected("review", flat(type="complete", task_id="T1", result="done"),
                              "allowed_operations", ["block", "review"])
         self.assert_rejected("checkpoint", flat(type="checkpoint_review", verdict="accept", reason="ok", proposal_digest="a" * 64),
@@ -144,7 +143,7 @@ class ServerSideRejections(unittest.TestCase):
         # Catches the roster rule being lost alongside the phase rules.
         self.assert_rejected("work", {"type": "request_help", "task_id": "T1", "to": None, "text": "help",
                                       "capability": "text", "repair_paths": None},
-                             "allowed_operations", ["allocate", "block", "complete", "extend"], members=("claude",))
+                             "allowed_operations", ["adjust", "allocate", "block", "complete", "extend", "propose"], members=("claude",))
 
     def test_unused_field_must_be_null(self):
         # Catches widened transport fields letting another phase's values through.
@@ -224,8 +223,10 @@ class ReceiptCompatibility(unittest.TestCase):
         # Catches the real 九烛 stop after an upgrade: Kimi's quota failure was made by the release before
         # extend existed, its work schema lacked extend and write_paths, and the handoff refused the proof.
         import copy
+        # The release before work calls could change the unstarted part of the board: no propose or adjust in work.
         current = response_schema(project=True, native=True, collaboration=True, member_ids=MEMBERS, provider="claude",
-                                  team_phase="work", can_propose=False)
+                                  team_phase="work", can_propose=False, omit_kinds=frozenset({"propose", "adjust"}))
+        self.assertIs(self.matches(current), True)
         older = copy.deepcopy(current)
         items = older["properties"]["commands"]["items"]
         # The release after that had extend but not yet allocate: no allocate kind and no shares field.
@@ -361,7 +362,8 @@ class ServiceDispatch(unittest.IsolatedAsyncioTestCase):
 
     def test_prompt_names_the_phase_commands_only_for_claude(self):
         # Catches Claude losing the phase contract that used to live in the schema enum.
-        self.assertIn("The only command types allowed now are complete, block, request_help, extend, allocate.", self.schema_sentence("claude", "work"))
+        self.assertIn("The only command types allowed now are propose, complete, block, request_help, adjust, extend, allocate.",
+                      self.schema_sentence("claude", "work"))
         self.assertIn("This job_phase is work.", self.schema_sentence("claude", "work"))
         self.assertIn("are propose, claim, plan_ready, allocate.", self.schema_sentence("claude", "plan"))
         self.assertIn("are claim, plan_ready, allocate.", self.schema_sentence("claude", "plan", author="codex"))
