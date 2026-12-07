@@ -105,7 +105,7 @@ Web用户入口均返回当前snapshot，使用稳定request_id记录参数指�
 
 `snapshot.objective`提供`id,original_goal,mode,execution_policy,status,deadline,budget,stage,next_step,can_answer,retired_partners,baseline,delivery`。下一步包含确切源绑定、范围、问题及can_start；can_start_objective和can_start_suggested_goal由服务结合清理、版本和生命周期计算，界面不能仅凭旧can_continue推断。
 
-额度接手只接受已知额度原因，且仅在原已选的兼容成员之间进行；同一登录的多个别名共用额度，换别名不能绕过限额。原调用必须确认清理，接手增加assignment_epoch，内部grant冻结确切写路径、原owner和SHA；模型及HTTP/MCP不能提交或扩大grant。旧epoch晚回、错SHA、额外路径整批拒绝。原历史owner保留，新写入才更新当前owner。已完成任务不重做，待修改任务不派回已退役成员；剩下一位时任务为self_checked，不能称为独立审核通过。自主目标开启额度接手时，全员额度用完会保留进度，每个房间最多每 5 分钟复查一次；拿到额度恢复的证据（伙伴状态明确为 available，或用量窗口还有剩余）才沿同一任务板自动继续，完全没有用量数据时最多每小时试一次；身份或清理状态未知时停下并保留现场。
+额度接手只接受已知额度原因，且仅在原已选的兼容成员之间进行；同一登录的多个别名共用额度，换别名不能绕过限额。原调用必须确认清理，接手增加assignment_epoch，内部grant冻结确切写路径、原owner和SHA；模型及HTTP/MCP不能提交或扩大grant。旧epoch晚回、错SHA、额外路径整批拒绝。原历史owner保留，新写入才更新当前owner。已完成任务不重做，待修改任务不派回已退役成员；剩下一位时任务为self_checked，不能称为独立审核通过。自主目标开启额度接手时，全员额度用完会保留进度，每个房间最多每 5 分钟复查一次；拿到额度恢复的证据（伙伴状态明确为 available，或用量窗口还有剩余）才沿同一任务板自动继续，完全没有用量数据时最多每小时试一次；继续时额度已恢复的退役伙伴算作能接活的成员，所以全员都退出过时，额度先回来的那位就能重启房间（来源：九烛美术房间 2026-12-07，Claude 14:10 恢复后每次继续都因只看未退役成员被拒为 `all_partners_quota_exhausted`）；身份或清理状态未知时停下并保留现场。
 
 `objective.delivery`只汇总同目标各阶段已通过独立审核或自检的result_files，按路径保留最新确切SHA，并核对当前私有版本，提供缺失/变化清单。来源run、revision和digest保留；旧库存不当作新交付。明确接续旧目标的成果单列在baseline，不能算作本目标新写入。
 
