@@ -129,10 +129,15 @@ ALLOCATE_INSTRUCTION = (
 # Rooms chained independent batches only because each also added to one shared ledger, and two
 # tasks may not write the same file without an order between them. Their partner's other
 # sessions sat idle while the batches ran one after another.
+# A room asked to run at most three batches at once made each later batch wait for one named batch;
+# the lane that finished first then sat idle until that one batch was done.
 SHARED_FILE_RULE = (
     "Tasks that each add to the same shared file (an index, ledger, manifest or registry) are not a chain for that: "
     "each leaves its part in files of its own or in its result, and one task that depends on them all writes the "
-    "parts into the shared file. Queuing for a shared machine, lock or measurement window is not a dependency either. ")
+    "parts into the shared file. Queuing for a shared machine, lock or measurement window is not a dependency either. "
+    "Nor is a cap on how many tasks run at once, unless it is lower than the number of members: the host gives each "
+    "free member one ready task, so the members already set that cap, and chaining tasks to keep it leaves a member "
+    "idle whenever another task finishes first. ")
 
 # Rooms ran a project's whole test suite, hours long, for small fixes. Told otherwise in the room
 # they narrowed one task's checks, then went back to the whole suite a task later.
