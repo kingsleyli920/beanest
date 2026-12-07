@@ -2434,18 +2434,7 @@ class RoomService(RoomPromptMixin):
             quota_returned = []
             if quota_failure and self._quota_source_back(snapshot, quota_failure["provider"], quota_failure["source_job_id"]):
                 quota_returned, quota_failure = [quota_failure["provider"]], None
-            # An exact exhausted source is being retired, not checked as a
-            # possible recipient. Its login cache cannot veto healthy receivers.
-            # Partners already retired from this objective receive no work; an
-            # unreadable login for one of them cannot veto the remaining peers.
             retired = (snapshot.get("objective") or {}).get("retired_partners") or {}
-            availability_members = ([_message_target] if directed_followup else
-                [member["id"] for member in snapshot["members"]
-                 if (not quota_failure or member["id"] != quota_failure["provider"]) and member["id"] not in retired])
-            quota_blocked = await self._guard_objective_availability(
-                availability_members, snapshot["objective"]["execution_policy"])
-            if quota_failure:
-                quota_blocked = sorted(set(quota_blocked) | {quota_failure["provider"]})
             # The run this recovery starts keeps an out-of-quota partner out, unless its quota
             # is known to be back: the partner directory says so, or, with no directory, the
             # availability check now lets it through.
@@ -2467,6 +2456,20 @@ class RoomService(RoomPromptMixin):
                     except RoomError:
                         continue
                     quota_back.append(provider)
+            # An exact exhausted source is being retired, not checked as a
+            # possible recipient. Its login cache cannot veto healthy receivers.
+            # Partners still retired from this objective receive no work; an
+            # unreadable login for one of them cannot veto the remaining peers.
+            # One whose quota is back counts: when every partner had run out,
+            # it is the only one who can take the work.
+            availability_members = ([_message_target] if directed_followup else
+                [member["id"] for member in snapshot["members"]
+                 if (not quota_failure or member["id"] != quota_failure["provider"])
+                 and (member["id"] not in retired or member["id"] in quota_back)])
+            quota_blocked = await self._guard_objective_availability(
+                availability_members, snapshot["objective"]["execution_policy"])
+            if quota_failure:
+                quota_blocked = sorted(set(quota_blocked) | {quota_failure["provider"]})
             runtime_change = None
             if _runtime_update:
                 snapshot = self._snapshot(room_id)
