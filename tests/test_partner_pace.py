@@ -108,6 +108,16 @@ class PaceInPartnerCalls(unittest.IsolatedAsyncioTestCase):
         self.assertIn("plan", pace["calls_outside_tasks"])
         self.assertTrue(all(row.get("running") is None for row in pace["tasks"]))
 
+    async def test_the_planner_is_told_a_lane_cap_is_not_a_dependency(self):
+        # Catches a planner chaining batches to keep "at most three at once": the host already runs one task per
+        # free member, and the chain left the lane that finished first idle until one named batch was done.
+        self.plan = [plan("B1")]
+        await self.create(["claude", "codex"])
+        await self.finished()
+        planning = next(call for call in self.fake.calls if call["context"]["job"]["job_phase"] == "plan")
+        self.assertIn("Nor is a cap on how many tasks run at once, unless it is lower than the number of members",
+                      planning["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()
