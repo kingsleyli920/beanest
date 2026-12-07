@@ -146,6 +146,48 @@ class LanguageNameTests(unittest.TestCase):
             self.assertEqual(language_of(example), language, example)
 
 
+class CompactionLanguageTests(unittest.TestCase):
+    def test_the_rule_is_repeated_on_both_sides_of_a_compaction(self):
+        # Catches: right after an auto-compaction the art room's partner wrote 16 English notes in a
+        # row ("Two references, both original with no third-party input. Generating the two images
+        # now.") although the system prompt named Chinese. The summary was English and nothing after
+        # it repeated the rule; nothing before it asked the summary to keep the rule either.
+        import json
+        import shlex
+        import subprocess
+        from unittest.mock import patch
+        import local_agent_coordinator.native_adapters as adapters
+        with patch.object(adapters.adapters, "find_claude", return_value="/claude"):
+            command = adapters.native_command("claude", permission="full_access", user_language="Chinese")
+        settings = json.loads(command[command.index("--settings") + 1])
+        rule = command[command.index("--append-system-prompt") + 1]
+        output = {}
+        for event, matcher in (("PreCompact", "*"), ("SessionStart", "compact")):
+            (group,) = settings["hooks"][event]
+            (hook,) = group["hooks"]
+            self.assertEqual((group["matcher"], hook["type"], hook["timeout"]), (matcher, "command", 5), event)
+            run = subprocess.run(shlex.split(hook["command"]), capture_output=True, text=True, timeout=30, env={})
+            self.assertEqual((run.returncode, run.stderr), (0, ""), event)
+            output[event] = run.stdout
+        self.assertEqual(output["PreCompact"],
+                         "Write this summary in the language the rule below names, keeping code, paths, commands and "
+                         "quoted output as they are, and carry the rule into the summary word for word: " + rule)
+        self.assertEqual(json.loads(output["SessionStart"]), {"hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": "The conversation was just compacted. Keep to this rule for every note from here on: " + rule}})
+        self.assertIn("现在改 clone() 函数，记下哈希。", rule)
+
+    def test_the_hook_says_nothing_when_it_is_not_given_a_rule(self):
+        # Catches the hook printing a heading with no rule, or failing loudly and showing an error,
+        # when Claude Code starts it with arguments it does not expect.
+        import subprocess
+        import sys
+        from local_agent_coordinator import compact_hook
+        for args in ([], ["PreCompact"], ["PreCompact", "  "], ["PostCompact", "rule"], ["SessionStart", "rule", "extra"]):
+            run = subprocess.run([sys.executable, "-I", compact_hook.__file__, *args],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual((run.returncode, run.stdout, run.stderr), (0, "", ""), args)
+
 RULE = ("Write every message to the room, short progress notes included, in the language the user writes "
         "their goal and messages in, even though Beanest's own instructions to you are in English.")
 

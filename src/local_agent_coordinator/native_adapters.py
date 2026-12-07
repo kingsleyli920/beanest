@@ -143,17 +143,22 @@ _CLAUDE_BASH_ENV = {
 _CLAUDE_WAKEUP_TOOLS = 'Monitor,CronCreate,CronDelete,CronList,ScheduleWakeup'
 
 
-def _claude_settings():
+def _claude_settings(rule=None):
     """Settings for a Beanest-owned Claude Code turn.
 
     The hook runs after every tool call and hands over what reached the call's
     inbox since it last looked (see inbox_hook). It prints nothing when there is
     nothing new, and a failure or its five-second limit never stops the tool call.
+    Two more hooks keep the language rule across a compaction (see compact_hook).
     """
     hook = shlex.join([sys.executable, '-I', str(Path(__file__).with_name('inbox_hook.py'))])
-    return json.dumps({'apiKeyHelper': '', 'env': _CLAUDE_BASH_ENV,
-                       'hooks': {'PostToolUse': [{'matcher': '*', 'hooks': [
-                           {'type': 'command', 'command': hook, 'timeout': 5}]}]}}, separators=(',', ':'))
+    hooks = {'PostToolUse': [{'matcher': '*', 'hooks': [{'type': 'command', 'command': hook, 'timeout': 5}]}]}
+    if rule:
+        script = str(Path(__file__).with_name('compact_hook.py'))
+        for event, matcher in (('PreCompact', '*'), ('SessionStart', 'compact')):
+            again = shlex.join([sys.executable, '-I', script, event, rule])
+            hooks[event] = [{'matcher': matcher, 'hooks': [{'type': 'command', 'command': again, 'timeout': 5}]}]
+    return json.dumps({'apiKeyHelper': '', 'env': _CLAUDE_BASH_ENV, 'hooks': hooks}, separators=(',', ':'))
 
 
 def _nonnegative_number(value):
@@ -778,9 +783,11 @@ def native_command(agent, session_id=None, *, permission='read_only',
         # The prompt's own copy of this rule is summarized away when a long resumed
         # session compacts; the system prompt is sent with every call. It names the
         # language, because the summary may no longer hold the goal it was written in.
-        command = [adapters.find_claude(), '--settings', _claude_settings(),
+        # The English summary still outweighed it, so hooks carry the rule across it too.
+        rule = language_rule(user_language)
+        command = [adapters.find_claude(), '--settings', _claude_settings(rule),
                    '-p', '--output-format', 'stream-json', '--verbose',
-                   '--permission-prompts', 'none', '--append-system-prompt', language_rule(user_language)]
+                   '--permission-prompts', 'none', '--append-system-prompt', rule]
         if permission in {'plan', 'full_access'}:
             command += ['--permission-mode', 'plan' if permission == 'plan' else 'bypassPermissions',
                         '--disallowedTools=' + _CLAUDE_WAKEUP_TOOLS]
