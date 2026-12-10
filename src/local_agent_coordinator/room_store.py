@@ -75,9 +75,11 @@ def checked_id(value: object) -> str:
         raise RoomError("room_not_found") from None
 
 
-# Outbox kinds whose "preparing" phase only builds private folders that are
-# thrown away unless the receipt commits with them.
-_DISCARDABLE_PREPARATION = frozenset({"message", "native_recovery"})
+# Outbox kinds whose "preparing" phase leaves nothing a second send would
+# repeat: private folders thrown away unless the receipt commits with them,
+# or (a new attempt) the stop of the old one, which sending again only asks
+# for again.
+_DISCARDABLE_PREPARATION = frozenset({"message", "native_recovery", "run"})
 
 
 class RoomStore:
@@ -984,7 +986,7 @@ class RoomStore:
             elif active:
                 state, reason = "in_flight", None
             elif row["phase"] == "received":
-                state, reason = "unconfirmed", "outbox_receipt_unconfirmed"
+                state, reason, can_retire = "unconfirmed", "outbox_receipt_unconfirmed", True
             elif row["phase"] == "preparing" and (row["kind"] not in _DISCARDABLE_PREPARATION
                                                   or instance_id is None or row["last_instance_id"] == instance_id):
                 # A continue that only prepared private folders is held here
@@ -994,9 +996,9 @@ class RoomStore:
                 # request is staged again (below) and can be sent or
                 # withdrawn. It used to stay "unconfirmed" for good, with no
                 # way to do either.
-                state, reason = "unconfirmed", "outbox_preparation_unconfirmed"
+                state, reason, can_retire = "unconfirmed", "outbox_preparation_unconfirmed", True
             elif row["legacy_unknown"] or row["room_id"] is not None and row["source_seq"] is None:
-                state, reason = "unconfirmed", "outbox_legacy_unconfirmed"
+                state, reason, can_retire = "unconfirmed", "outbox_legacy_unconfirmed", True
             elif reason:
                 state, can_retire = "conflict", True
             else:
@@ -1011,7 +1013,7 @@ class RoomStore:
                             "AND json_extract(value_json,'$.kind')='job_cleanup' AND json_extract(value_json,'$.job_id')=? "
                             "ORDER BY seq DESC LIMIT 1", (row["room_id"], job[0])).fetchone()
                         if cleanup is None or cleanup[0] != 1:
-                            state, reason, can_send, can_retire = "unconfirmed", "outbox_cleanup_unconfirmed", False, False
+                            state, reason, can_send = "unconfirmed", "outbox_cleanup_unconfirmed", False
                             break
         value = {key: row[key] for key in ("seq", "scope", "request_id", "kind", "room_id", "fingerprint", "status",
                                           "created_at", "updated_at", "source_instance_id", "source_seq", "attempt_count")}
@@ -1135,7 +1137,12 @@ class RoomStore:
             if row["status"] in {"retired", "deleted"}:
                 return {"outbox": view}
             if not view["delivery"]["can_retire"] or (disposition == "received" and state not in {"received", "deleted"}
-                    or disposition == "abandoned" and state not in {"staged", "conflict"}):
+                    # Withdrawing is always the user's to do once no service
+                    # is working on the request: it sends nothing, and a
+                    # request already received reads as received, not here.
+                    # An unconfirmed one used to be neither sendable nor
+                    # withdrawable, with the window locked behind it.
+                    or disposition == "abandoned" and state not in {"staged", "conflict", "unconfirmed"}):
                 raise RoomError("outbox_retire_unavailable")
             db.execute("PRAGMA secure_delete=ON")
             db.execute("UPDATE user_outbox SET status=?,body_json=NULL,updated_at=? WHERE seq=?",

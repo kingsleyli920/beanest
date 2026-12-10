@@ -233,6 +233,31 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             now[0] += 5
         self.assertEqual(len(self.audits), 1)
 
+    async def test_one_action_walks_the_private_trees_once(self):
+        # Catches: every read inside one 继续 statting each file every
+        # partner holds again (seconds each time in a 100,000-file project,
+        # all on the loop the other rooms share), though nothing had changed.
+        room_id = await self.stopped_room()
+        key = self.service._recovery_display_key
+        walks = []
+        def counted(*args, trees=True, **kwargs):
+            if trees:
+                walks.append(1)
+            return key(*args, trees=trees, **kwargs)
+        self.service._recovery_display_key = counted
+        with self.service._one_action(room_id):
+            for _ in range(4):
+                self.assertIs(self.service._snapshot(room_id)["current_run"]["can_recover_native"], True)
+        self.assertEqual((len(walks), len(self.audits)), (1, 1))
+        # The next action walks again: an edit made between two actions is seen at once.
+        target = self.bystander_file(room_id, "lib/extra.py")
+        target.write_text("EXTRA = 22\n")
+        with self.service._one_action(room_id):
+            self.service._snapshot(room_id)
+            self.service._snapshot(room_id)
+        self.assertEqual(len(self.audits), 2)
+        self.assertEqual((self.service._actions, self.service._action_audits), (set(), {}))
+
     async def test_an_action_after_an_in_place_edit_audits_again(self):
         # Catches: the reuse between an action's reads hiding an edit made
         # in between; the stat signature of every tree is part of the key.

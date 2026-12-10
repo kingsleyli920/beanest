@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -567,6 +568,9 @@ class RoomService(RoomPromptMixin):
         self._stop_kinds = {}
         self._recovery_displays = {}
         self._recovery_refreshing = set()   # rooms whose slow display audit is running on a thread
+        self._actions = set()       # rooms one user action is now reading
+        self._action_audits = {}    # room -> the records that action's tree walk was made for
+        self._action_projects = {}  # room -> (key, snapshot) of the project as that action last read it
         self._display_reads = {}
         self._user_named = {}       # partner -> until when the user's own word outranks a quota block
         self._user_lifted = {}      # room -> partners whose quota hold the user's continue lifted
@@ -1085,9 +1089,13 @@ class RoomService(RoomPromptMixin):
         if self.invoke is None:
             await self.partner_manager.refresh_availability(members)
         for identifier in members:
-            if self._user_named.get(identifier, 0) > time.monotonic():
-                continue  # The user addressed this partner: its own call answers, not this host.
             availability = self.partner_manager.get(identifier)["availability"]
+            # The user addressed this partner: its own call answers, not this
+            # host. A spending cap is the user's own earlier word about their
+            # money, so naming the partner does not spend past it.
+            if (self._user_named.get(identifier, 0) > time.monotonic()
+                    and availability["reason"] not in {"spend_cap_reached", "api_spend_state_corrupt"}):
+                continue
             if availability["state"] == "blocked":
                 raise RoomError("agent_quota_unconfirmed" if availability["reason"] == "account_identity_unknown"
                                 else "agent_quota_exhausted")
@@ -1630,6 +1638,14 @@ class RoomService(RoomPromptMixin):
                 workspace = self._project(snapshot["room"]["id"])
                 if (metadata_only or list_view) and isinstance(workspace, FolderWorkspace):
                     project, digest = workspace.display_snapshot()
+                elif snapshot["room"]["id"] in self._actions and isinstance(workspace, FolderWorkspace):
+                    # One action reads the room many times. Every changed file
+                    # (thousands, in a large project) is read and hashed once
+                    # for it, and again only when the index or a blob changes.
+                    held = workspace.snapshot_again(self._action_projects.get(snapshot["room"]["id"]))
+                    self._action_projects[snapshot["room"]["id"]] = held
+                    project = {**held[1], "files": [dict(entry) for entry in held[1]["files"]]}
+                    digest = _project_digest(project)
                 else:
                     project = workspace.snapshot()
                     digest = _project_digest(project)
@@ -2307,7 +2323,7 @@ class RoomService(RoomPromptMixin):
 
     def _advance_objective(self, room_id):
         """Advance once at a known cleanup boundary, after sandbox scheduling."""
-        if not self.store.snapshot(room_id).get("objective"):
+        if not self.store.snapshot(room_id, events=False).get("objective"):
             return
         if self.store.pending_withdrawal_restores(room_id):
             return  # withdrawn bytes are still in the shared project; never assess or deliver them
@@ -2470,15 +2486,16 @@ class RoomService(RoomPromptMixin):
             raise RoomError("user_native_permission_required")
         options = dict(run_id=run_id, revision=revision, digest=digest, user_message=user_message, source=source,
                        _request_identity=_request_identity, _runtime_update=_runtime_update, _message_target=_message_target)
-        try:
-            return await self._recover_native(room_id, request_id, **options)
-        except RoomError as error:
-            # A specific recovery that turned out not to hold (its evidence
-            # moved, its audit refused) never leaves the room stopped: the
-            # ended calls are abandoned instead and nothing from them is used.
-            if not (error.code.startswith("native_recovery_") or error.code in _GENERIC_RESTART_AFTER):
-                raise
-            return await self._recover_native(room_id, request_id, **options, _generic=True)
+        with self._one_action(room_id):
+            try:
+                return await self._recover_native(room_id, request_id, **options)
+            except RoomError as error:
+                # A specific recovery that turned out not to hold (its evidence
+                # moved, its audit refused) never leaves the room stopped: the
+                # ended calls are abandoned instead and nothing from them is used.
+                if not (error.code.startswith("native_recovery_") or error.code in _GENERIC_RESTART_AFTER):
+                    raise
+                return await self._recover_native(room_id, request_id, **options, _generic=True)
 
     async def _recover_native(self, room_id, request_id, *, run_id, revision, digest, user_message=None, source="user",
                               _request_identity=None, _runtime_update=None, _message_target="all", _generic=False):
@@ -2896,6 +2913,28 @@ class RoomService(RoomPromptMixin):
             import shutil
             shutil.rmtree(Path(prepared["project"]).parent)
 
+    @contextlib.contextmanager
+    def _one_action(self, room_id):
+        """One user action (a send, a continue) reads its room several times
+        before it acts. Inside it, the stat walk over every file each partner
+        holds is made once, not once per read: in a large project that walk
+        alone took seconds each time, all on the loop every room shares. What
+        releases work is still the fresh audit recover-native runs off the
+        loop, and the store's own check of the run binding."""
+        try:
+            room_id = self.store.snapshot(room_id, events=False)["room"]["id"]
+        except RoomError:
+            pass
+        outer = room_id in self._actions
+        self._actions.add(room_id)
+        try:
+            yield
+        finally:
+            if not outer:
+                self._actions.discard(room_id)
+                self._action_audits.pop(room_id, None)
+                self._action_projects.pop(room_id, None)
+
     def _recovery_display(self, snapshot, requirements, kind, audit, *, reuse):
         """Run a recovery audit for display, or reuse the last one's outcome.
         Returns (audit result, None) or (None, refusal code).
@@ -2919,9 +2958,15 @@ class RoomService(RoomPromptMixin):
         now = self.clock()
         cached = self._recovery_displays.get(room_id)
         if not reuse:
+            acting = room_id in self._actions
+            if (acting and cached is not None and room_id in self._action_audits
+                    and self._action_audits[room_id] == self._recovery_display_key(snapshot, requirements, kind, trees=False)):
+                return cached[2]   # This same action already walked the trees for these same records.
             started = time.perf_counter()
             key = self._recovery_display_key(snapshot, requirements, kind)
             walk = time.perf_counter() - started
+            if acting:
+                self._action_audits[room_id] = self._recovery_display_key(snapshot, requirements, kind, trees=False)
             if cached is not None and cached[0] == key and 0 <= now - cached[1] <= _ACTION_AUDIT_SECONDS:
                 return cached[2]
             outcome = self._recovery_outcome(audit, snapshot)
@@ -4079,7 +4124,7 @@ class RoomService(RoomPromptMixin):
                         finally:
                             self._captures.pop(room_id, None)
                     elif mode == "project_files":
-                        seed_owner = self.store.snapshot(room_id)["team"]["plan_author"] if collaboration or execution_policy is not None else target
+                        seed_owner = self.store.snapshot(room_id, events=False)["team"]["plan_author"] if collaboration or execution_policy is not None else target
                         project.seed(self.catalog.capture(project_id), seed_owner)
                     elif artifact_seed is not None:
                         project.seed_python(artifact_seed,
@@ -4103,7 +4148,7 @@ class RoomService(RoomPromptMixin):
                     self.store.request_stop(room_id, "project_initialization_unconfirmed")
                     self.store.finish_stop(room_id, confirmed=True, final_status="unknown")
                     raise RoomError("project_initialization_unconfirmed") from None
-            if mode == "python_sandbox" and not read_only(work_mode, self.store.snapshot(room_id)["room"].get("runtime_settings")) and not (await self._execution_ready())["available"]:
+            if mode == "python_sandbox" and not read_only(work_mode, self.store.snapshot(room_id, events=False)["room"].get("runtime_settings")) and not (await self._execution_ready())["available"]:
                 self.store.request_stop(room_id, "execution_unavailable")
                 self.store.finish_stop(room_id, confirmed=True, final_status="failed")
                 raise RoomError("execution_initialization_unconfirmed")
@@ -4482,7 +4527,7 @@ class RoomService(RoomPromptMixin):
         return self.store.lifecycle_reason(room_id)
 
     def _require_active_room(self, room_id):
-        room = self.store.snapshot(room_id)["room"]
+        room = self.store.snapshot(room_id, events=False)["room"]
         self.store._require_active(room)
         return room["id"]
 
@@ -4493,7 +4538,7 @@ class RoomService(RoomPromptMixin):
             operation = self.store.request_room_lifecycle(room_id, action, request_id)
             self._resume_lifecycle_operations()
             return self._lifecycle_response(operation)
-        canonical = self.store.snapshot(room_id)["room"]["id"]
+        canonical = self.store.snapshot(room_id, events=False)["room"]["id"]
         if self.store.lifecycle_operations(room_id=canonical, pending_only=True):
             raise RoomError("room_lifecycle_busy")
         async with self._run_controls.setdefault(canonical, asyncio.Lock()):
@@ -4947,8 +4992,9 @@ class RoomService(RoomPromptMixin):
         if identity is not None and self.store.natural_message_seen(room_id, request_id, identity):
             return self._snapshot(room_id)
         try:
-            return self._after_message(room_id,
-                await self._send_message(room_id, text, target, request_id, source, intent, binding, update, identity))
+            with self._one_action(room_id):
+                return self._after_message(room_id,
+                    await self._send_message(room_id, text, target, request_id, source, intent, binding, update, identity))
         except RoomError:
             # The user wrote against the state they saw. When the host's own
             # automatic continue moved the room on in the meantime, the message
@@ -4994,7 +5040,7 @@ class RoomService(RoomPromptMixin):
                 return self._snapshot(room_id)
             if action != "message":
                 return await self._send_natural_action(snapshot, action, text, request_id, binding, identity, update, target=target)
-        canonical = self.store.snapshot(room_id)["room"]["id"]
+        canonical = self.store.snapshot(room_id, events=False)["room"]["id"]
         async with self._run_controls.setdefault(canonical, asyncio.Lock()):
             self._require_active_room(canonical)
             if identity is not None and self.store.natural_message_seen(canonical, request_id, identity):
@@ -5029,7 +5075,7 @@ class RoomService(RoomPromptMixin):
                     partners = (set(self.store.partner_ids(canonical)) if target in {"all", "both"} else {target})
                     self._hand_to_running_calls(canonical, partners, "Message from the user, sent while this call was running",
                                                 text, kind="user_message", author="user")
-                if fresh and (self.store.snapshot(canonical).get("objective") or {}).get("status") != "complete":
+                if fresh and (self.store.snapshot(canonical, events=False).get("objective") or {}).get("status") != "complete":
                     self._wake(canonical)
                 return self._snapshot(canonical)
         return await self._send_natural_action(snapshot, action, text, request_id, binding, identity, update, target=target)
@@ -5080,7 +5126,7 @@ class RoomService(RoomPromptMixin):
                 return followup
         if self.store.run_request_seen(room_id,text,target,request_id,run_id=run_id,revision=revision,digest=digest,retry=retry,source=source,work_mode=work_mode,runtime_settings=runtime_settings,execution_policy=execution_policy):
             return self._snapshot(room_id)
-        canonical = self.store.snapshot(room_id)["room"]["id"]
+        canonical = self.store.snapshot(room_id, events=False)["room"]["id"]
         async with self._run_controls.setdefault(canonical,asyncio.Lock()):
             self._require_active_room(canonical)
             if self.store.run_request_seen(canonical,text,target,request_id,run_id=run_id,revision=revision,digest=digest,retry=retry,source=source,work_mode=work_mode,runtime_settings=runtime_settings,execution_policy=execution_policy):
@@ -5111,7 +5157,7 @@ class RoomService(RoomPromptMixin):
                 raise RoomError("team_retry_required" if snapshot["team"]["phase"] in {"stopped","unknown","interrupted","cancelled"} else "team_run_not_ready")
             if any(not task.done() for (room,_),task in self._workers.items() if room == canonical):
                 raise RoomError("team_run_not_ready")
-            members = self.store.snapshot(canonical)["members"]
+            members = self.store.snapshot(canonical, events=False)["members"]
             if any(self.registry.get(member["id"]) is None for member in members if member["id"] in self.store.dispatchable_member_ids(canonical)):
                 raise RoomError("agent_unavailable")
             self.store.start_run(canonical,text,target,request_id,run_id=run_id,revision=revision,digest=digest,retry=retry,source=source,work_mode=work_mode,runtime_settings=runtime_settings,execution_policy=execution_policy)
@@ -5310,7 +5356,7 @@ class RoomService(RoomPromptMixin):
 
     async def export_room(self, room_id, revision):
         self._available()
-        if self.store.snapshot(room_id)["room"]["mode"] not in PROJECT_MODES:
+        if self.store.snapshot(room_id, events=False)["room"]["mode"] not in PROJECT_MODES:
             raise RoomError("project_unavailable")
         if self.store.pending_withdrawal_restores(room_id) and not self._finish_withdrawals(room_id):
             raise RoomError("task_withdrawal_pending")
@@ -5683,7 +5729,7 @@ class RoomService(RoomPromptMixin):
         self._available()
         if type(revision) is not int or revision < 0 or not isinstance(path,str) or not path.endswith(".svg"):
             raise RoomError("svg_preview_unavailable")
-        if self.store.snapshot(room_id)["room"]["mode"] not in PROJECT_MODES:
+        if self.store.snapshot(room_id, events=False)["room"]["mode"] not in PROJECT_MODES:
             raise RoomError("project_unavailable")
         from .svg_preview import svg_preview, SVGPreviewError
         try:
@@ -6078,6 +6124,11 @@ class RoomService(RoomPromptMixin):
             status.update(state="blocked", reason="native_recovery_diagnostic_unconfirmed")
 
     def _wake(self, room_id):
+        # Handing out work reads the room once per partner it settles.
+        with self._one_action(room_id):
+            self._wake_room(room_id)
+
+    def _wake_room(self, room_id):
         if self._closed or room_id in self._captures:
             return
         self._resume_partner_operations()
@@ -6838,7 +6889,7 @@ class RoomService(RoomPromptMixin):
 
     def _user_language(self, room_id, job):
         """The language of the user's own goal, named so a compacted session keeps it."""
-        objective = self.store.snapshot(room_id).get("objective") or {}
+        objective = self.store.snapshot(room_id, events=False).get("objective") or {}
         return language_of(objective.get("original_goal") or job.get("goal"))
 
     def _record_native_event(self, job, event):
@@ -6931,7 +6982,7 @@ class RoomService(RoomPromptMixin):
                     job["native_leftover"] = self._task_leftovers[key] if job["team"]["job_phase"] == "work" else leftover
                     cwd = Path(workspace["project"])
                     prompt = self._prompt(job)
-                    task = next((item for item in self.store.snapshot(room_id)["team"]["tasks"] if item["id"] == job["team"]["task_id"]), None)
+                    task = next((item for item in self.store.snapshot(room_id, events=False)["team"]["tasks"] if item["id"] == job["team"]["task_id"]), None)
                     selected = set(task["write_paths"]) if task else set()
                     job["native_binding"] = {"revision": job["artifact_inspected_revision"],
                         "digest": _project_digest(self._project(room_id).snapshot(revision=job["artifact_inspected_revision"])),
@@ -7162,7 +7213,7 @@ class RoomService(RoomPromptMixin):
             if retire_reason:
                 self._retire_quota(room_id, provider, retire_reason)
             await self._refresh_active_quota_members(room_id)
-            if job.get("team") and self.store.snapshot(room_id)["team"]["phase"] in {
+            if job.get("team") and self.store.snapshot(room_id, events=False)["team"]["phase"] in {
                     "stopped", "unknown", "cancelled", "interrupted"}:
                 await self._halt_team_peers(room_id)
                 self._schedule_quota_handoff(room_id)
@@ -7706,7 +7757,7 @@ class RoomService(RoomPromptMixin):
     async def cancel_room(self, room_id):
         self._available()
         # Resolve/validate the canonical ID before comparing it with tracked worker keys.
-        room_id = self.store.snapshot(room_id)["room"]["id"]
+        room_id = self.store.snapshot(room_id, events=False)["room"]["id"]
         self.store.note_outbox_stop(room_id)
         return await self._stop(room_id)
 

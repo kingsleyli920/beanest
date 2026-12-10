@@ -364,6 +364,31 @@ class FolderWorkspace(ProjectWorkspace):
             finally:
                 os.close(blobs)
 
+    def snapshot_again(self, held=None):
+        """The full verified snapshot as (key, snapshot), for a caller that
+        reads it several times while doing one thing.
+
+        `held` is what this returned last time. It is returned again only
+        while the index is the same commit and every changed text blob is
+        still the same file (device, inode, size, times), which is what
+        display_snapshot trusts too. Anything else is read and verified
+        afresh. The caller must not modify what it is handed."""
+        with self._locked() as (room, revisions, _):
+            manifest = self._manifest(room)
+            index = self._index(revisions, manifest)
+            blobs = _open_directory("blobs", parent=room)
+            try:
+                signature = self._display_blob_signature(index, blobs)
+                key = (manifest["commits"][index["revision"]]["sha256"], index["revision"], signature)
+                if held is not None and held[0] == key:
+                    return held
+                summary = self._summary(index, blobs)
+                if self._display_blob_signature(index, blobs) != signature:
+                    raise ProjectWorkspaceError("project_storage_corrupt")
+                return key, summary
+            finally:
+                os.close(blobs)
+
     def metadata_snapshot(self, revision=None):
         """Fresh immutable-index metadata for readers that need no content or digest."""
         with self._locked() as (room, revisions, _):

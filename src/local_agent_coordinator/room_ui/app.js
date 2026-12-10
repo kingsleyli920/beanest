@@ -144,14 +144,14 @@ const errorLabels = localizedLabels({
   native_recovery_workspace_unavailable: '开发副本暂时无法安全核对，没有重新派发。',
   native_recovery_unpublished_changes: '上一步留下的现场暂时核对不上，这一步还没接着做；豆窝会自己再试。',
   native_recovery_required: '上一步的结果还没核对完，要先接着原来的工作恢复。',
-  no_available_partner: '现在没有能接活的伙伴，可能都在等额度或已停用。',
+  no_available_partner: '现在没有能接活的伙伴：都停用了，或者正在调整。到“伙伴与额度”里启用一位，或邀请新的伙伴。',
   room_not_active: '这个任务现在不在进行中，还不能直接发消息。',
   native_recovery_binding_changed: '当前文件版本已变化，请重新核对现场后再试。',
   native_recovery_diagnostic_unconfirmed: '现场记录暂时对不上，已保留文件和记录；核对后再继续。',
   objective_calls_exhausted: '本目标的调用上限已到，成果和记录保留。',
   objective_deadline_exceeded: '本目标的时限已到，没有重新计时。',
   objective_stage_limit: '本目标的阶段上限已到，已有成果和记录保留。',
-  all_partners_quota_exhausted: '伙伴的额度都用完了，正在等额度恢复，进度已保留。',
+  all_partners_quota_exhausted: '伙伴的额度都用完了，正在等额度恢复，进度已保留。想让某位伙伴现在就试，把消息单独发给它。',
   invalid_execution_policy: '任务设置与当前服务不兼容，请更新本地服务后继续。',
   invalid_runtime_settings: '运行设置不符合要求，请重新选择权限、模型和思考强度。',
   invalid_role: '有伙伴的角色设置无效，请在它的模型按钮里重新选择角色。',
@@ -161,7 +161,7 @@ const errorLabels = localizedLabels({
   runtime_model_unsupported: '这个模型不在工具返回的可选列表中，请刷新模型选项后重选。',
   runtime_effort_unsupported: '当前接入未提供所选思考强度，请重新读取选项后选择。',
   user_runtime_settings_required: '运行设置需要你在豆窝界面操作，伙伴不能替你修改。',
-  agent_quota_exhausted: '有伙伴的额度已用完，请先调整参与伙伴或等待额度状态更新。',
+  agent_quota_exhausted: '有伙伴的额度已用完。想让它现在就试，把消息单独发给它；也可以调整参与伙伴，或等额度恢复。',
   agent_quota_unconfirmed: '当前登录待确认，之前的额度限制仍保留。请先刷新账号状态。',
   availability_recheck_unavailable: '当前不能重新允许使用，请刷新账号与额度状态后再确认。',
   user_account_required: '这项账号操作需要你在豆窝界面明确确认。',
@@ -6865,6 +6865,8 @@ function renderControls() {
     }
     $('retry-request').hidden = state.busy || automaticReceipt || !!hostEntry && hostEntry.delivery.can_send !== true;
     $('verify-request').hidden = automaticReceipt;
+    $('withdraw-request').hidden = !pendingWithdrawable(pending);
+    $('withdraw-request').disabled = state.busy;
     $('retry-request').disabled = state.busy || !state.connected || state.scopeChanged || state.pending?.receiptBlocked === true;
     $('verify-request').disabled = state.busy || state.refreshing;
   }
@@ -7322,6 +7324,23 @@ async function refreshHostOutbox() {
 }
 
 function outboxRequestKey(request) { return request?.body?.request_id || request?.receipt_id; }
+// A request whose result the service cannot confirm and will not send again is the user's to drop:
+// without this the panel only offered "check status", which changes nothing, and the box stayed locked.
+function pendingWithdrawable(pending) {
+  const entry = pending?.hostOutbox && state.hostOutboxRows.get(pending.body?.request_id);
+  return !!entry && !state.busy && entry.delivery.state === 'unconfirmed' && entry.delivery.can_retire === true;
+}
+function withdrawPending() {
+  const pending = state.pending;
+  if (!pendingWithdrawable(pending)) return;
+  if (pending.kind === 'message') rejectUndeliveredMessage(pending, { message: t("已放弃这条，原文放回了输入框。它有没有发出去，以聊天记录为准。") });
+  else {
+    retireOutboxRequest(pending, 'abandoned'); state.pending = null; rememberPending();
+    showNotice(t("已放弃这次操作。它有没有生效，以任务记录为准。"));
+  }
+  if (state.hostOutboxSupported) void flushHostRetirements();
+  renderRooms(); renderControls();
+}
 function retireOutboxRequest(request, disposition = 'received') {
   const key = outboxRequestKey(request); if (key) outboxRetired.add(key);
   queueHostRetirement(request, disposition);
@@ -7631,9 +7650,20 @@ async function submitPending() {
       }
       if (pending.intervened === true) { settleIntervenedRequest(pending, error.uncertain ? 'unknown' : 'blocked'); return; }
       if (pending.detached === true) {
-        if (!error.uncertain) { pending.receiptBlocked = true; pending.receiptError = error.code; }
-        settleIntervenedRequest(pending, error.uncertain ? 'unknown' : 'blocked');
-        if (error.uncertain) await checkMessageReceipt(pending);
+        // A plain refusal is final wherever the user is looking: the request is withdrawn and a message's
+        // text goes back to its room's draft. Parking it as "blocked" left the room showing "sending…"
+        // with the retry greyed out, and the stored request was sent again at the next start.
+        if (!error.uncertain && pending.kind === 'message' && !pending.composerIndependent) { rejectUndeliveredMessage(pending, error); return; }
+        if (!error.uncertain) {
+          // An option the user clicked never was their draft: the buttons come back instead.
+          pending.receiptBlocked = true; pending.receiptError = error.code;
+          retireOutboxRequest(pending, 'abandoned');
+          if (state.pending === pending) { state.pending = null; rememberPending(); }
+          showActionError(error.message || t("请求未完成，请核对状态。"), pending.roomId || 'new', pending.kind, error.code);
+          return;
+        }
+        settleIntervenedRequest(pending, 'unknown');
+        await checkMessageReceipt(pending);
         return;
       }
       if (error.uncertain) {

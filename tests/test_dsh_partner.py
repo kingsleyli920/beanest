@@ -399,6 +399,28 @@ class Manager(unittest.TestCase):
     def spend(self, input_tokens, model="deepseek-v4-pro"):
         return self.manager.record_api_spend("ds", {model: {"input_tokens": input_tokens, "output_tokens": 0}})
 
+    def test_naming_the_partner_does_not_spend_past_the_users_own_cap(self):
+        # Catches: "ds, go on" waving the partner through the host's quota
+        # check (right for a usage meter) and so past the spending cap the
+        # user set, which is money. The naming is set directly here; how a
+        # message sets it is covered in test_quota_gate.
+        import asyncio, time
+        from local_agent_coordinator.room_service import RoomService
+        from local_agent_coordinator.room_store import RoomError
+        self.spend(2_000_000)
+        self.assertEqual(self.manager.get("ds")["availability"]["reason"], "spend_cap_reached")
+        async def run():
+            service = RoomService(self.root / "rooms.sqlite3", self.root / "workspaces", partners=self.manager,
+                                  registry=self.manager.registry(), clock=lambda: self.now)
+            try:
+                service._user_named["ds"] = time.monotonic() + 100
+                with self.assertRaises(RoomError) as caught:
+                    await service._guard_availability(["ds"])
+                return caught.exception.code
+            finally:
+                await service.shutdown()
+        self.assertEqual(asyncio.run(run()), "agent_quota_exhausted")
+
     def test_the_card_shows_spend_against_the_cap_and_the_cap_closes_dispatch(self):
         # Catches a cap that is shown but never blocks, or blocks with a reason the room does not treat as a quota wait.
         profile = self.manager.get("ds")

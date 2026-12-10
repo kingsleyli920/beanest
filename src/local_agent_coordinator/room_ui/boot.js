@@ -272,6 +272,7 @@ document.addEventListener('keydown', (event) => {
 $('workspace-manager').addEventListener('pointerdown', (event) => { if (event.target === $('workspace-manager')) closeManager(); });
 $('verify-request').addEventListener('click', () => void refresh());
 $('retry-request').addEventListener('click', () => void submitPending());
+$('withdraw-request').addEventListener('click', () => withdrawPending());
 $('new-events').addEventListener('click', scrollToLatest);
 $('toggle-members').addEventListener('click', () => {
   const expanded = document.querySelector('.app-shell').classList.toggle('members-visible');
