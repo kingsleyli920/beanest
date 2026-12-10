@@ -1217,6 +1217,23 @@ class RoomStore:
         with self._connection() as db:
             return self._auto_continue_state(db, room_id)
 
+    def stop_refused_by(self, room_id):
+        """The partner whose own account refused the call that ended the current
+        run (its login, key or subscription was rejected), or None. Unlike a
+        quota this does not come back by waiting: the same call gets the same
+        answer until the user fixes that account."""
+        with self._connection() as db:
+            team = self._team.team(db, room_id)
+            if team is None or not team["stop_reason"] or not team["current_run_id"]:
+                return None
+            for row in db.execute("SELECT j.provider,n.metadata_json FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
+                                  "JOIN native_executions n ON n.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
+                                  "AND j.status IN ('failed','unknown') AND j.error=?",
+                                  (room_id, team["current_run_id"], team["stop_reason"])).fetchall():
+                if (json.loads(row["metadata_json"]).get("failure_diagnostic") or {}).get("reason") == "provider_auth_error":
+                    return row["provider"]
+            return None
+
     def _auto_continue_state(self, db, room_id):
         team = self._team.team(db, room_id)
         objective = self._team.objectives.current(db, room_id)

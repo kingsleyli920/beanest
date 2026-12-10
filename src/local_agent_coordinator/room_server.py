@@ -514,6 +514,8 @@ class _RoomHandler(_Handler):
                     or type(body.get("revision")) is not int or body["revision"] < 1
                     or not isinstance(body.get("digest"), str) or re.fullmatch(r"[0-9a-f]{64}", body["digest"]) is None):
                 raise _HTTPError(400, "invalid_arguments")
+            if not mcp:
+                service.user_continues(match[1])
             return await service.recover_native(match[1], **body)
         if self.command == "POST" and match and match[2] == "native-handoff":
             if mcp:

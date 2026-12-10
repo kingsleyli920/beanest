@@ -903,6 +903,9 @@ class PartnerManager:
     def account_identity(self, partner_id):
         return self.quota_gate.identity(self.get(partner_id)["account"])
 
+    def lift_quota_hold(self, partner_id):
+        return self.quota_gate.lift(self.account_scope(partner_id))
+
     def request_availability_recheck(self, partner_id):
         profile = self.get(partner_id)
         try:

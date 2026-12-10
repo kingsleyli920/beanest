@@ -24,7 +24,7 @@ from .agent_registry import AgentRegistry, bean_styles, bounded_session_id, defa
 from .execution_policy import seconds_available, deadline_reached, task_settled
 from .stop_policy import continues_after_recovery_audit, continues_automatically, host_block_recoverable
 from .room_store import PROJECT_MODES, WORK_MODES, MAX_INSPECTION_CONTEXT_BYTES, NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, RoomError, RoomStore, checked_id, checked_text, checked_message, checked_target, checked_lifecycle_action
-from .project_workspace import ProjectWorkspace, ProjectWorkspaceError, project_digest as _project_digest
+from .project_workspace import ProjectWorkspace, ProjectWorkspaceError, project_digest
 from .project_catalog import ProjectCatalog, ProjectCatalogError
 from .project_edits import ProjectEditError, expand_edits
 from .folder_workspace import FolderWorkspace
@@ -119,6 +119,37 @@ _GENERIC_RESTART_AFTER = frozenset({"team_cleanup_unconfirmed", "team_scope_conf
                                     "objective_restart_unavailable", "session_identity_unknown", "native_changes_not_imported"})
 
 
+# Stops a partner's own account refusal (login, key, subscription) ends in.
+_ACCOUNT_REFUSAL_STOPS = frozenset({"native_provider_error", "native_auth_unconfirmed", "api_key_rejected"})
+
+
+_PROJECT_DIGESTS = {}
+
+
+def _project_digest(snapshot):
+    """project_digest, without encoding a large folder's whole text again on
+    every read of its room.
+
+    A folder snapshot's file content was verified against that file's SHA-256
+    as it was read (FolderWorkspace._raw), so the digest of the whole snapshot
+    is a function of the snapshot without the content. That smaller value is
+    the key; the first read of each state still digests everything."""
+    files = snapshot.get("files") if isinstance(snapshot, dict) else None
+    if (snapshot.get("kind") if isinstance(snapshot, dict) else None) != "folder" or not isinstance(files, list) or len(files) < 64:
+        return project_digest(snapshot)
+    if any(not isinstance(item, dict) or not isinstance(item.get("sha256"), str) for item in files):
+        return project_digest(snapshot)
+    key = project_digest({**snapshot, "files": [{name: value for name, value in item.items() if name != "content"}
+                                                 for item in files]})
+    digest = _PROJECT_DIGESTS.get(key)
+    if digest is None:
+        digest = project_digest(snapshot)
+        if len(_PROJECT_DIGESTS) >= 16:
+            _PROJECT_DIGESTS.clear()
+        _PROJECT_DIGESTS[key] = digest
+    return digest
+
+
 def _auto_continue_delay(repeats):
     if repeats <= 0:
         return _AUTO_CONTINUE_DELAY_SECONDS
@@ -128,6 +159,11 @@ def _auto_continue_delay(repeats):
 # long. recover-native, automatic or not, always audits afresh before acting.
 _RECOVERY_DISPLAY_SECONDS = 30
 _RECOVERY_DISPLAY_MAX_SECONDS = 300
+# One action reads a room several times before it acts; an audit this recent
+# is reused between those reads while every tree's stat signature still matches.
+_ACTION_AUDIT_SECONDS = 60
+# How long a partner the user addressed is handed work whatever its usage reads.
+_USER_NAMED_SECONDS = 120
 # A display read is reused only when computing it took at least this long, so a
 # short room always reads afresh; then for ten times what it took, within these
 # bounds, so that reading one room costs the shared loop about a tenth of its time.
@@ -526,7 +562,10 @@ class RoomService(RoomPromptMixin):
         self._handed = set()        # what a running call was already handed, so it is handed once
         self._stop_kinds = {}
         self._recovery_displays = {}
+        self._recovery_refreshing = set()   # rooms whose slow display audit is running on a thread
         self._display_reads = {}
+        self._user_named = {}       # partner -> until when the user's own word outranks a quota block
+        self._user_lifted = {}      # room -> partners whose quota hold the user's continue lifted
         self._signature_paths = {}
         self._late_cleanup_checks = {}
         self._task_leftovers = {}
@@ -1042,6 +1081,8 @@ class RoomService(RoomPromptMixin):
         if self.invoke is None:
             await self.partner_manager.refresh_availability(members)
         for identifier in members:
+            if self._user_named.get(identifier, 0) > time.monotonic():
+                continue  # The user addressed this partner: its own call answers, not this host.
             availability = self.partner_manager.get(identifier)["availability"]
             if availability["state"] == "blocked":
                 raise RoomError("agent_quota_unconfirmed" if availability["reason"] == "account_identity_unknown"
@@ -1730,12 +1771,12 @@ class RoomService(RoomPromptMixin):
             if recovery_reason is None and help_repair:
                 _, recovery_reason = self._recovery_display(
                     snapshot, recovery_requirements, "help_repair",
-                    lambda: self._audit_native_help_repair(snapshot, help_repair), reuse=poll)
+                    lambda view: self._audit_native_help_repair(view, help_repair), reuse=poll)
             recovery_partial_works, recovery_attestation = None, None
             if recovery_reason is None and recovery_requirements.get("eligible") and not help_repair:
                 audited, recovery_reason = self._recovery_display(
                     snapshot, recovery_requirements, "recovery",
-                    lambda: self._audit_native_recovery(snapshot), reuse=poll)
+                    lambda view: self._audit_native_recovery(view), reuse=poll)
                 if audited is not None:
                     _, recovery_attestation, _, recovery_partial_works = audited
             partial = (self.store.native_partial_recovery_candidate(room_id)
@@ -1887,6 +1928,14 @@ class RoomService(RoomPromptMixin):
             return "auto"
         return None
 
+    def _account_refused(self, snapshot):
+        """The partner whose own account refused the call this stop came from.
+        Pressing 继续 gets the same refusal until the user fixes that account,
+        so the host does not keep pressing it for them; the user still can."""
+        if (snapshot.get("team") or {}).get("stop_reason") not in _ACCOUNT_REFUSAL_STOPS:
+            return None
+        return self.store.stop_refused_by(snapshot["room"]["id"])
+
     def _quota_handoff_waiting(self, snapshot):
         """A call that ran out of quota left retained work, and no partner,
         its own source included, has quota to take it yet."""
@@ -1907,6 +1956,8 @@ class RoomService(RoomPromptMixin):
         kind = self._stop_kind_candidate(snapshot)
         if kind != "auto":
             return kind
+        if self._account_refused(snapshot):
+            return None
         if self._recovery_waits_for_quota(snapshot, (snapshot.get("current_run") or {}).get("native_recovery_reason")):
             return "quota_wait"
         if (snapshot["objective"]["status"] != "needs_user"
@@ -2456,6 +2507,12 @@ class RoomService(RoomPromptMixin):
                     # the first call ends and the tasks are already handed out.
                     await self.partner_manager.refresh_availability(out_of_quota)
                 quota_back = sorted(set(self._recovered_quota_members(snapshot)) | set(quota_returned or ()))
+                # Partners the user's own continue just released come back too,
+                # unless their usage, read a moment ago, still says spent.
+                lifted = self._user_lifted.pop(room_id, set())
+                quota_back = sorted(set(quota_back) | {provider for provider in out_of_quota if provider in lifted
+                    and (self._user_named.get(provider, 0) > time.monotonic()
+                         or self.partner_manager.get(provider)["availability"]["state"] != "blocked")})
             else:
                 quota_back = []
                 for provider in out_of_quota:
@@ -2474,8 +2531,8 @@ class RoomService(RoomPromptMixin):
                 [member["id"] for member in snapshot["members"]
                  if (not quota_failure or member["id"] != quota_failure["provider"])
                  and (member["id"] not in retired or member["id"] in quota_back)])
-            quota_blocked = await self._guard_objective_availability(
-                availability_members, snapshot["objective"]["execution_policy"])
+            quota_blocked = await self._guard_continue_availability(
+                availability_members, snapshot["objective"]["execution_policy"], source == "user")
             if quota_failure:
                 quota_blocked = sorted(set(quota_blocked) | {quota_failure["provider"]})
             runtime_change = None
@@ -2825,44 +2882,99 @@ class RoomService(RoomPromptMixin):
             shutil.rmtree(Path(prepared["project"]).parent)
 
     def _recovery_display(self, snapshot, requirements, kind, audit, *, reuse):
-        """Run a recovery audit for display, or on a poll reuse the last poll's
-        outcome. Returns (audit result, None) or (None, refusal code).
+        """Run a recovery audit for display, or reuse the last one's outcome.
+        Returns (audit result, None) or (None, refusal code).
 
-        Only polls read or write the cache, and a poll reuses an outcome only
-        while the key and the expiry both hold. Changes the key cannot see (a
-        new file inside an unlisted folder, evidence stored where the key does
-        not look) show within the expiry. Under Full Access another process may edit a private tree at
-        any time, so this only decides what the button shows: recover-native
-        and every other action call _snapshot without poll and audit afresh."""
+        This only decides what the button shows. recover-native itself audits
+        afresh, off the loop, before it acts, so nothing here releases work.
+
+        A poll (reuse=True) reuses an outcome while the key and the expiry
+        both hold. Changes the key cannot see (a new file inside an unlisted
+        folder, evidence stored where the key does not look) show within the
+        expiry. Where the last audit took seconds (a large project), a poll
+        never runs the next one itself: it answers with the last outcome and
+        the audit runs on a thread, so reading one room cannot hold every
+        other request for those seconds.
+
+        An action (reuse=False) reads the room several times on its way to
+        acting. It reuses an outcome made moments ago only while the whole key
+        still matches, stat signature of every private tree included; an edit
+        in between audits again at once."""
         room_id = snapshot["room"]["id"]
         now = self.clock()
         cached = self._recovery_displays.get(room_id)
-        fresh = reuse and cached is not None and cached[1] <= now < cached[1] + cached[5]
+        if not reuse:
+            started = time.perf_counter()
+            key = self._recovery_display_key(snapshot, requirements, kind)
+            walk = time.perf_counter() - started
+            if cached is not None and cached[0] == key and 0 <= now - cached[1] <= _ACTION_AUDIT_SECONDS:
+                return cached[2]
+            outcome = self._recovery_outcome(audit, snapshot)
+            # Dated from when the audit ended: a large room's audit alone can
+            # outlast the window, and the action's next read comes right after.
+            self._recovery_displays[room_id] = (
+                key, self.clock(), outcome, self._recovery_display_key(snapshot, requirements, kind, trees=False), walk,
+                self._recovery_display_expiry(time.perf_counter() - started))
+            return outcome
+        fresh = cached is not None and cached[1] <= now < cached[1] + cached[5]
         # The room's own records are compared on every poll. The key also walks
         # every file each partner holds; where that walk was itself slow (a
         # large project), it is repeated only with the audit, and a change
         # inside a tree shows at the expiry, as the rest the key cannot see.
-        records = self._recovery_display_key(snapshot, requirements, kind, trees=False) if reuse else None
+        records = self._recovery_display_key(snapshot, requirements, kind, trees=False)
         if fresh and cached[3] == records and cached[4] >= _DISPLAY_REUSE_MIN_COST:
             return cached[2]
-        started = time.perf_counter()
-        key = self._recovery_display_key(snapshot, requirements, kind) if reuse else None
-        walk = time.perf_counter() - started
-        if fresh and cached[0] == key:
-            self._recovery_displays[room_id] = (key, cached[1], cached[2], records, walk, cached[5])
+        slow = cached is not None and cached[5] > _RECOVERY_DISPLAY_SECONDS and not self._closed
+        if not (slow and not (fresh and cached[3] == records)):
+            started = time.perf_counter()
+            key = self._recovery_display_key(snapshot, requirements, kind)
+            walk = time.perf_counter() - started
+            if fresh and cached[0] == key:
+                self._recovery_displays[room_id] = (key, cached[1], cached[2], records, walk, cached[5])
+                return cached[2]
+        if slow:
+            if room_id not in self._recovery_refreshing:
+                self._recovery_refreshing.add(room_id)
+                view = {**snapshot, "current_run": dict(snapshot["current_run"])}
+                threading.Thread(target=self._refresh_recovery_display, daemon=True,
+                                 args=(view, requirements, kind, audit, records, cached, now)).start()
             return cached[2]
-        try:
-            outcome = (audit(), None)
-        except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError) as error:
-            outcome = (None, error.code)
-        if reuse:
-            # An audit that took seconds (it reads every private tree) is kept
-            # for ten times as long as it took, so showing one button never
-            # costs the shared loop more than about a tenth of its time.
-            spent = time.perf_counter() - started
-            self._recovery_displays[room_id] = (key, now, outcome, records, walk, min(
-                _RECOVERY_DISPLAY_MAX_SECONDS, max(_RECOVERY_DISPLAY_SECONDS, 10 * spent)))
+        outcome = self._recovery_outcome(audit, snapshot)
+        self._recovery_displays[room_id] = (key, now, outcome, records, walk,
+                                            self._recovery_display_expiry(time.perf_counter() - started))
         return outcome
+
+    @staticmethod
+    def _recovery_outcome(audit, snapshot):
+        try:
+            return (audit(snapshot), None)
+        except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError) as error:
+            return (None, error.code)
+
+    @staticmethod
+    def _recovery_display_expiry(spent):
+        # An audit that took seconds (it reads every private tree) is kept for
+        # ten times as long as it took.
+        return min(_RECOVERY_DISPLAY_MAX_SECONDS, max(_RECOVERY_DISPLAY_SECONDS, 10 * spent))
+
+    def _refresh_recovery_display(self, view, requirements, kind, audit, records, replaced, now):
+        """The slow audit behind one room's button, on its own thread."""
+        room_id = view["room"]["id"]
+        try:
+            started = time.perf_counter()
+            key = self._recovery_display_key(view, requirements, kind)
+            walk = time.perf_counter() - started
+            outcome = self._recovery_outcome(audit, view)
+            if self._recovery_displays.get(room_id) is replaced:  # An action's own audit since then is newer.
+                self._recovery_displays[room_id] = (key, now, outcome, records, walk,
+                                                    self._recovery_display_expiry(time.perf_counter() - started))
+        except Exception:
+            # The room moved under the audit (or it failed some other way):
+            # drop what is shown so the next read audits in place.
+            if self._recovery_displays.get(room_id) is replaced:
+                self._recovery_displays.pop(room_id, None)
+        finally:
+            self._recovery_refreshing.discard(room_id)
 
     def _recovery_display_key(self, snapshot, requirements, kind, *, trees=True):
         """What a recovery audit reads, taken before it runs: the room's
@@ -4777,10 +4889,38 @@ class RoomService(RoomPromptMixin):
                     worker.add_done_callback(self._worker_done)
         return self._snapshot(room_id)
 
+    def user_continues(self, room_id, target="all"):
+        """The user told the room to go on. This host only holds the partners
+        in one room; whether a partner can work is the partner's to answer.
+
+        What the host remembers about anyone's quota is dropped, so a limit
+        that has since lifted (or that the provider no longer reports at all)
+        cannot keep the user's message from arriving. A partner the user named
+        is handed the work even if its usage still reads as spent: its own
+        reply then says so in the room, as it would in its own terminal."""
+        if self.partner_manager is None:
+            return
+        try:
+            members = {partner_of(member["id"]) for member in self.store.snapshot(room_id, events=False)["members"]}
+        except RoomError:
+            return
+        named = partner_of(target) if isinstance(target, str) and target not in {"all", "both"} else None
+        chosen = sorted(member for member in members if named in {None, member})
+        for partner in chosen:
+            try:
+                self.partner_manager.lift_quota_hold(partner)
+            except PartnerError:
+                continue
+            if named:
+                self._user_named[partner] = time.monotonic() + _USER_NAMED_SECONDS
+        self._user_lifted[room_id] = set(chosen)
+
     async def send_message(self, room_id, text, target, request_id, *, source="user", intent=None, binding=None,
                            work_mode=None, runtime_settings=None):
         self._available()
         text = _visible(checked_message(text))
+        if source == "user" and intent is not None:
+            self.user_continues(room_id, target)
         update = {key: value for key, value in {"work_mode": work_mode, "runtime_settings": runtime_settings}.items() if value is not None}
         identity = (self._message_request_identity(room_id, text, target, source=source, intent=intent, binding=binding, **update)
                     if intent is not None or update else None)
@@ -4846,8 +4986,8 @@ class RoomService(RoomPromptMixin):
                 retired = (snapshot.get("objective") or {}).get("retired_partners") or {}
                 availability_members = (recipients if self._natural_continuation(snapshot, target=target)["action"] in {"message", "directed-objective"}
                                         else [member["id"] for member in snapshot["members"] if member["id"] not in retired])
-                quota_blocked = await self._guard_objective_availability(availability_members,
-                    (snapshot.get("objective") or {}).get("execution_policy"))
+                quota_blocked = await self._guard_continue_availability(availability_members,
+                    (snapshot.get("objective") or {}).get("execution_policy"), source == "user")
                 snapshot = self._snapshot(canonical)
                 self._expected_run(snapshot, **binding)
                 continuation = self._natural_continuation(snapshot, target=target)
@@ -5167,6 +5307,25 @@ class RoomService(RoomPromptMixin):
             return export_project(current, expected_revision=revision, binaries=payloads)
         except (ArtifactExportError,ProjectWorkspaceError) as error:
             raise RoomError(error.code) from None
+
+    async def _guard_continue_availability(self, members, policy, user):
+        """_guard_objective_availability for a continue. On the user's own
+        continue, a partner whose login cannot be read right now is set aside
+        like one that is out of quota. It used to end the whole continue, so
+        one unreadable login kept every other partner from being tried and
+        the user's message never arrived. What the host starts by itself
+        still waits for the login to be read."""
+        try:
+            return await self._guard_objective_availability(members, policy)
+        except RoomError as error:
+            if not user or error.code != "agent_quota_unconfirmed" or self.partner_manager is None:
+                raise
+            unreadable = [member for member in members
+                          if self.partner_manager.get(member)["availability"].get("reason") == "account_identity_unknown"]
+            rest = [member for member in members if member not in unreadable]
+            if not unreadable or not rest:
+                raise
+        return sorted(set(await self._guard_objective_availability(rest, policy)) | set(unreadable))
 
     async def _guard_objective_availability(self, members, policy):
         from .execution_policy import normalized_policy, ExecutionPolicyError
@@ -5717,6 +5876,9 @@ class RoomService(RoomPromptMixin):
               and (continues_automatically(team.get("stop_reason")) or continues_after_recovery_audit(team.get("stop_reason")))):
             code = team["stop_reason"]
         else:
+            self._auto_continues.pop(room_id, None)
+            return
+        if code != "task_block" and self._account_refused(snapshot):
             self._auto_continues.pop(room_id, None)
             return
         key = (snapshot["current_run"]["id"], code)

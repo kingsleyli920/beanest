@@ -1811,7 +1811,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         async def fresh(members, policy):
             checked.append(members)
             return []
-        cached = SimpleNamespace(get=lambda provider: {"availability": {"state": "available"}},
+        cached = SimpleNamespace(get=lambda provider: {"availability": {"state": "available"}}, lift_quota_hold=lambda provider: False,
                                  profiles=lambda: [{"id": provider, "enabled": True, "lifecycle_state": "active"}
                                                    for provider in ("claude", "codex")])
         with patch.object(self.service, "partner_manager", cached), patch.object(self.service, "_guard_objective_availability", side_effect=fresh):

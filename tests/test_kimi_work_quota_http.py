@@ -375,7 +375,7 @@ class KimiWorkQuotaHTTPTests(unittest.TestCase):
     def test_boot_unknown_quota_source_does_not_block_exact_audited_handoff(self):
         self.assert_automatic_recovery(legacy=True, startup_unknown_provider='kimi')
 
-    def test_boot_unknown_other_member_identity_is_not_bypassed(self):
+    def test_boot_unknown_other_member_identity_waits_for_the_user_and_is_handed_nothing(self):
         fixture = self.fixture(startup_unknown_provider='claude')
         fixture.create()
         stopped = fixture.wait(lambda value: (value['current_run'].get('native_quota_handoff') or {}).get('state') == 'blocked')
@@ -383,10 +383,16 @@ class KimiWorkQuotaHTTPTests(unittest.TestCase):
         calls = len(fixture.calls)
         code, value = fixture.request('POST', f'/api/rooms/{fixture.room_id}/recover-native',
                                       {'request_id': str(uuid4()), **stopped['continuation']['binding']})
-        self.assertEqual(code, 409, value.get('error'))
-        self.assertEqual(len(fixture.calls), calls)
-        self.assertFalse(fixture.inspections)
-        self.assertEqual(fixture.read()['current_run']['id'], stopped['current_run']['id'])
+        # Changed 2026-12-09. This used to assert 409: the user's own 继续 was
+        # refused because another member's login could not be read, and the
+        # room stayed stopped with nothing the user could do (the "kimi继续"
+        # that sat on "sending"). The host still does not start this by
+        # itself (the wait above), but the user's continue goes through, and
+        # the member whose login is unreadable is handed nothing.
+        self.assertEqual(code, 200, value.get('error'))
+        after = fixture.wait(lambda value: not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
+        self.assertNotEqual(after['current_run']['id'], stopped['current_run']['id'])
+        self.assertFalse(any(call['agent'] == 'claude' for call in fixture.calls[calls:]), fixture.calls[calls:])
 
     def test_boot_receiver_identity_refresh_retries_automatically_without_user_continue(self):
         fixture = self.fixture(startup_receiver_cache=True, hold_inspection=True)

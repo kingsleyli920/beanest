@@ -203,3 +203,72 @@ class AutoContinueHTTPTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AccountRefusalFixture(OutcomeFixture):
+    """Kimi's work call is refused by its own account every time (an expired
+    subscription answers 403), as the wire diagnostic records it."""
+    async def invoke(self, agent, prompt, cwd, session_id=None, **options):
+        result = await super().invoke(agent, prompt, cwd, session_id=session_id, **options)
+        if self.results and self.results[-1]['result'] is result and self.results[-1]['selected']:
+            result['failure_code'] = 'native_provider_error'
+            result['native_execution']['failure_diagnostic'] = {
+                'phase': 'prompt', 'reason': 'provider_auth_error', 'http_status': 403, 'prompt_sent': True}
+        return result
+
+
+class AccountRefusalTests(unittest.TestCase):
+    def setUp(self):
+        delay = patch.object(room_service, '_AUTO_CONTINUE_DELAY_SECONDS', 0)
+        delay.start()
+        self.addCleanup(delay.stop)
+
+    def stopped(self, fixture):
+        self.addCleanup(fixture.close)
+        fixture.release_peer.set()
+        fixture.create()
+        return fixture.wait(lambda value: value['objective']['status'] == 'stopped'
+                            and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
+
+    def test_a_call_the_partners_own_account_refused_is_not_pressed_again_for_the_user(self):
+        # Catches: Kimi answering "your subscription does not have access" and
+        # the host pressing 继续 every few minutes for hours, showing "about to
+        # continue" over a refusal only the user can clear.
+        fixture = AccountRefusalFixture({'native_case': 'nonzero'}, bad_phase='work', repeated=True)
+        value = self.stopped(fixture)
+        self.assertEqual(value['team']['stop_reason'], 'native_provider_error')
+        self.assertIsNone(value['stop_kind'])
+        calls = len(fixture.calls)
+        # The watchdog's own step, as it runs every few seconds: it must not
+        # even note this stop as one to continue.
+        room_id = value['room']['id']
+        for _ in range(3):
+            fixture.service._schedule_auto_continue(room_id, fixture.service.store.snapshot(room_id, events=False))
+            self.assertNotIn(room_id, fixture.service._auto_continues)
+        code, later = fixture.request('GET', '/api/rooms/' + value['room']['id'])
+        self.assertEqual(code, 200)
+        self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in later['events']), 0)
+        self.assertEqual(len(fixture.calls), calls)
+        listed = next(room for room in fixture.request('GET', '/api/rooms')[1]['rooms'] if room['id'] == value['room']['id'])
+        self.assertIsNone(listed['stop_kind'])
+
+    def test_the_same_stop_without_an_account_refusal_is_still_continued(self):
+        # Catches: the rule above swallowing ordinary provider errors, which a
+        # second try usually passes.
+        fixture = AccountRefusalFixture({'native_case': 'nonzero'}, bad_phase='work')
+        self.addCleanup(fixture.close)
+        fixture.release_peer.set()
+        original = AccountRefusalFixture.invoke
+
+        async def plain(agent, prompt, cwd, session_id=None, **options):
+            result = await original(fixture, agent, prompt, cwd, session_id=session_id, **options)
+            if (result.get('native_execution') or {}).get('failure_diagnostic'):
+                result['native_execution']['failure_diagnostic']['reason'] = 'provider_error'
+            return result
+        fixture.service.native_invoke = plain
+        fixture.create()
+        final = fixture.wait(lambda value: sum(event['kind'] == 'objective_auto_continued' for event in value['events']) >= 1
+                             and value['objective']['status'] != 'running'
+                             and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
+        self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in final['events']), 1)
+        self.assertEqual(final['objective']['status'], 'complete', final['team'])
