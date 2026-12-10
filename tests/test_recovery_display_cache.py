@@ -258,6 +258,25 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.audits), 2)
         self.assertEqual((self.service._actions, self.service._action_audits), (set(), {}))
 
+    async def test_retiring_a_partner_reads_the_project_not_the_whole_room(self):
+        # Catches: each retired partner costing a full read of the room on
+        # every wake (0.7 s each in the 130,000-event room), and the lighter
+        # read drifting from the files and revision the room itself reports.
+        room_id = await self.stopped_room()
+        self.bystander_file(room_id, "lib/extra.py").write_text("EXTRA = 22\n")
+        full = self.service._snapshot(room_id)["project"]
+        light = self.service._dispatch_project(room_id)
+        self.assertTrue(full["files"])
+        self.assertEqual((light["revision"], light["files"]), (full["revision"], full["files"]))
+        with self.service._one_action(room_id):
+            inside = self.service._dispatch_project(room_id)
+        self.assertEqual((inside["revision"], inside["files"]), (full["revision"], full["files"]))
+        reads = []
+        original = self.service._snapshot
+        self.service._snapshot = lambda *args, **kwargs: reads.append(args) or original(*args, **kwargs)
+        self.service._retire_quota(room_id, "codex", "agent_quota_exhausted")
+        self.assertEqual(reads, [])
+
     async def test_an_action_after_an_in_place_edit_audits_again(self):
         # Catches: the reuse between an action's reads hiding an edit made
         # in between; the stat signature of every tree is part of the key.

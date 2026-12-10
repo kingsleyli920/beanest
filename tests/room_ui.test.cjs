@@ -3983,7 +3983,10 @@ test('the partner card on the right only reports model, effort and role and open
   assert.match(ui.get('member-workload-claude').textContent, /^角色：开发/);
   const openers = descendants(card).filter((node) => node.getAttribute('aria-controls') === 'runtime-settings-popover' || node.dataset.appearance);
   assert.deepEqual(openers.map((node) => node.id || node.className), []);
-  assert.deepEqual(descendants(card).filter((node) => ['BUTTON', 'SELECT'].includes(node.tagName) && !nodeContainsAccount(node)).map((node) => node.id || node.className), [],
+  // Changed 2026-12-10: the card may also carry 改上限, shown only while the partner is stopped at the
+  // user's own spending cap. It is not a settings opener for model or appearance, and stays hidden here.
+  assert.deepEqual(descendants(card).filter((node) => ['BUTTON', 'SELECT'].includes(node.tagName) && !nodeContainsAccount(node)
+    && !(node.id === 'cap-edit-claude' && node.hidden)).map((node) => node.id || node.className), [],
     'every control left on the card belongs to the account footer');
   ui.get('member-model-claude').fire('click'); await settle();
   assert.equal(ui.get('runtime-settings-popover').hidden, true); assert.equal(ui.get('appearance-dialog').hidden, true);
@@ -7577,15 +7580,22 @@ test('attempted in-flight and legacy-unknown host intents only reconcile reads a
 test('a request the service can neither send nor confirm can be dropped, and its text returns to the box', async () => {
   // Catches: the panel offering only "核对状态" for an unconfirmed request, so the box stayed locked for good.
   const peer = hostOutboxPeer(); const key = 'abababab-abab-4bab-8bab-abababababab';
-  await peer.route({ path: '/api/outbox', method: 'POST', body: { scope: peer.scope, request_id: key, kind: 'message', room_id: roomId, source_seq: 0, body: { text: '结果待确认的原话', target: 'all', request_id: key } } });
+  await peer.route({ path: '/api/outbox', method: 'POST', body: { scope: peer.scope, request_id: key, kind: 'message', room_id: roomId, source_seq: 0, body: { text: '结果待确认的原话', target: 'all', request_id: key, work_mode: 'plan' } } });
   const row = peer.rows.get(key); row.delivery = { ...row.delivery, state: 'unconfirmed', reason: 'outbox_preparation_unconfirmed', can_send: false, can_retire: true }; row.attempt_count = 1;
-  const ui = await hostRoomBrowser(peer, { storage: new Map(), token: 'reopened-token' });
+  const options = runtimeOptionsFixture();
+  const ui = await hostRoomBrowser(peer, { storage: new Map(), token: 'reopened-token', naturalRuntimeSupport: true, executionPolicySupport: true,
+    source: withRuntimeConfiguration(withNaturalContinuation(objectiveSnapshot({ status: 'running' }))),
+    route(request) { if (request.path === '/api/runtime-options') return options; } });
   await ui.poll(); await ui.poll();
   assert.equal(ui.get('pending-request').hidden, false); assert.match(ui.get('pending-title').textContent, /正在核对发送结果/);
   assert.equal(ui.get('withdraw-request').hidden, false); assert.equal(ui.get('retry-request').hidden, true);
   await ui.click('withdraw-request'); await settle(); await ui.poll();
   assert.equal(ui.get('pending-request').hidden, true);
   assert.equal(ui.get('message').value, '结果待确认的原话'); assert.equal(ui.get('message').disabled, false);
+  // Catches: the words coming back without the way of working chosen for them, so sending again ran them differently.
+  // And the user is told where the words went and that the room's record decides whether they were sent.
+  assert.match(ui.get('action-error').textContent, /已放弃这条，原文放回了输入框/);
+  assert.equal(ui.get('work-mode-plan').getAttribute('aria-pressed'), 'true');
   assert.equal(row.status, 'retired'); assert.equal(peer.dispatchCalls, 0);
   // Still unsendable and not droppable while the service says so: no button.
   const held = hostOutboxPeer(); const other = 'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd';
@@ -12197,6 +12207,39 @@ test('a capped API partner waits like a used-up quota instead of asking the user
   assert.equal(ui.get('member-ds').classList.contains('quota-blocked'), false);
 });
 
+test('a reached spending cap offers the way to change it right on the card', async () => {
+  // Catches: a partner stopped at the cap the user set, with the only way to
+  // change that number buried under 伙伴与额度, so the room could only wait.
+  const capped = apiPartnerFixture({ availability: { state: 'blocked', selectable: false, reason: 'spend_cap_reached', source: 'api_spend_ledger', observed_at: 1000, stale: false, scope: 'api_endpoint' },
+    spend: { ...apiPartnerFixture().spend, day_spent: 1.32, capped: ['daily'], left_percent: 0, state: 'capped' } });
+  const partners = [{ ...catalog[0], adapter: 'claude', enabled: true }, capped];
+  const saved = snapshot({ agents: apiCatalog });
+  const ui = await browser({ agents: apiCatalog, rooms: [saved.room], saved, partners, route(request) {
+    if (request.path === '/api/partners' && request.method === 'GET') return { partners, api_model_presets: apiPresetsFixture,
+      supported_adapters: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }, dshAdapter('ready')] };
+  } });
+  await settle();
+  assert.equal(ui.get('cap-edit-ds').hidden, false);
+  assert.equal(ui.get('cap-edit-ds').textContent, '改上限');
+  assert.equal(ui.get('cap-edit-claude').hidden, true, 'only the capped partner');
+  await ui.click('cap-edit-ds');
+  await settle();
+  assert.equal(ui.get('workspace-manager').hidden, false);
+  assert.equal(ui.get('partners-view').hidden, false);
+  assert.equal(ui.get('partner-add-details').open, true);
+  assert.equal(ui.get('partner-id').value, 'ds');
+  assert.equal(ui.get('api-cap-daily').value, '1');
+});
+
+test('a partner under its cap shows no cap button', async () => {
+  // Catches the button above appearing for every API partner.
+  const partners = [{ ...catalog[0], adapter: 'claude', enabled: true }, apiPartnerFixture()];
+  const saved = snapshot({ agents: apiCatalog });
+  const ui = await browser({ agents: apiCatalog, rooms: [saved.room], saved, partners });
+  await settle();
+  assert.equal(ui.get('cap-edit-ds').hidden, true);
+});
+
 test('an empty balance or a refused key says what to do, not that the quota ran out', async () => {
   // Catches a 402 or 401 from DeepSeek shown as a used-up subscription the user can only wait out.
   for (const [reason, line, caption] of [['api_balance_exhausted', /余额不足 · 充值后点“检查连接”/, /余额不足/],
@@ -12209,6 +12252,7 @@ test('an empty balance or a refused key says what to do, not that the quota ran 
     await settle();
     assert.match(ui.get('availability-ds').textContent, line, reason);
     assert.doesNotMatch(ui.get('availability-ds').textContent, /额度用完/, reason);
+    assert.equal(ui.get('cap-edit-ds').hidden, true, 'changing the cap does not help here: ' + reason);
     await ui.click('open-partners');
     const card = ui.get('partners-list').children.find((node) => node.dataset.partner === 'ds');
     assert.match(card.textContent, caption, reason);

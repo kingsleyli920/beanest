@@ -468,6 +468,39 @@ class KimiWorkQuotaHTTPTests(unittest.TestCase):
         self.assertEqual((Path(fixture.failed_work['cwd']) / 'second.md').read_bytes(), fixture.retained)
         self.assertEqual(sum(event['kind'] == 'native_recovery_started' for event in final['events']), 1)
 
+    def test_the_users_continue_does_not_wait_behind_a_handoff_nobody_has_quota_for(self):
+        # Catches: a quota handoff standing still because every partner read
+        # as out of quota, and the user's own 继续 only filed behind it: no
+        # partner was asked, and nothing the user could do moved the room.
+        fixture = self.fixture(legacy=False, peers_exhausted=True)
+        fixture.create()
+        waiting = fixture.wait(lambda value: (value['current_run'].get('native_quota_handoff') or {}).get('state') == 'blocked')
+        self.assertEqual(waiting['current_run']['native_quota_handoff']['reason'], 'agent_quota_exhausted')
+        calls = len(fixture.calls)
+        time.sleep(1)
+        self.assertEqual(len(fixture.calls), calls, 'the host itself keeps waiting for quota')
+        # As on the desktop, usage is read afresh before a dispatch, and it
+        # still says spent after the continue lifts the remembered holds:
+        # only the user's word is left to move the room.
+        refresh = fixture.partners.refresh_availability
+        async def reread(members=None):
+            for provider in ('claude', 'codex'):
+                await fixture.partners.refresh_account(provider, force=True)
+            return await refresh(members)
+        fixture.stack.enter_context(patch.object(fixture.partners, 'refresh_availability', side_effect=reread))
+        code, value = fixture.request('POST', f'/api/rooms/{fixture.room_id}/messages', {
+            'text': '继续', 'target': 'all', 'request_id': str(uuid4()), 'intent': 'continue',
+            'binding': waiting['continuation']['binding']})
+        self.assertEqual((code, value.get('error')), (200, None))
+        deadline = time.monotonic() + 60
+        while len(fixture.calls) == calls and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertGreater(len(fixture.calls), calls, 'the continue reached no partner')
+        final = fixture.settled()
+        self.assertNotEqual(final['current_run']['id'], waiting['current_run']['id'])
+        self.assertTrue(any(event['kind'] == 'message' and event['sender'] == 'user' and event.get('text') == '继续'
+                            for event in final['events']))
+
     def test_chat_during_automatic_inspection_records_message_without_replaying_and_cancel_wins(self):
         fixture = self.fixture(legacy=False, hold_inspection=True)
         fixture.create()

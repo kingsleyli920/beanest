@@ -1730,6 +1730,8 @@ textarea { min-height: 52px; font-size: 14px; line-height: 1.7; }
 .member-availability.blocked, .member-availability.waiting { padding: 5px 8px; border-radius: 8px; }
 .member-availability.blocked { background: var(--ask-bg); color: var(--ask); }
 .member-availability.waiting { background: var(--sunken); color: var(--ink2); }
+.member-cap-edit { align-self: flex-start; }
+.member-cap-edit[hidden] { display: none; }
 .member-quota { display: flex; flex-direction: column; gap: 5px; }
 .member-quota:empty { display: none; }
 .member-workload { margin: 0; color: var(--ink2); font-size: 12px; }

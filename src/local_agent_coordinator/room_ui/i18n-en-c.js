@@ -1159,6 +1159,7 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "已到你设的花费上限；新的一天或新的一月开始后自动恢复": "Your spending cap is reached. It lifts by itself when a new day or month starts",
   "花费记录读不出来，为免超支先不派活": "The spend record cannot be read, so no work is sent to avoid overspending",
   "已到花费上限 · 到期自动恢复": "Spending cap reached · resumes automatically",
+  "改上限": "Change the cap",
   "价格与上限已保存，下一次调用起按新数字计算。": "Prices and caps saved. The next call uses the new numbers.",
   "API 伙伴已保存。没有调用接口；新任务里可以选它。": "API partner saved. The endpoint was not called. You can choose it for new tasks.",
   "今天": "Today",
