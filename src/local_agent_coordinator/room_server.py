@@ -318,9 +318,15 @@ class _RoomHandler(_Handler):
                 submission = self.server.service.begin_outbox_submission(outbox_scope[0], canonical, body, instance_id=self.server.instance_id)
                 if submission.get("ack"):
                     return submission["ack"]
+            acts = self.command != "GET" and hasattr(self.server.service, "display_changed")
+            if acts:
+                # Whatever a request changes, the next read of any room shows it.
+                self.server.service.display_changed()
             try:
                 result = await self._dispatch_room(path, urlencode(fields, doseq=True), body)
             finally:
+                if acts:
+                    self.server.service.display_changed()
                 if submission:
                     self.server.service.finish_outbox_submission(submission)
             # Directory responses use a list; runtime catalogs are keyed by
@@ -508,6 +514,8 @@ class _RoomHandler(_Handler):
                     or type(body.get("revision")) is not int or body["revision"] < 1
                     or not isinstance(body.get("digest"), str) or re.fullmatch(r"[0-9a-f]{64}", body["digest"]) is None):
                 raise _HTTPError(400, "invalid_arguments")
+            if not mcp:
+                service.user_continues(match[1])
             return await service.recover_native(match[1], **body)
         if self.command == "POST" and match and match[2] == "native-handoff":
             if mcp:

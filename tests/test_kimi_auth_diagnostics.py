@@ -63,6 +63,34 @@ class KimiAuthDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         result=await self.invoke()
         self.assertEqual(result['native_execution']['failure_diagnostic']['reason'],'provider_auth_error')
         self.assertEqual(result['native_execution']['failure_diagnostic']['http_status'],401)
+        # Changed 2026-12-09. This used to assert that Kimi's own sentence appeared nowhere in the
+        # result ("never expose provider error"). That rule hid "your subscription does not have
+        # access to Kimi Code" from the user, who saw only "this round needs checking" while the
+        # room retried for hours. What Kimi said is now the failed call's text, as it would be in
+        # Kimi's terminal; the diagnostic and receipt still carry no provider text.
+        self.assertEqual(result['text'],fixture.PRIVATE)
+        self.assertNotIn(fixture.PRIVATE,json.dumps(result['native_execution']))
+
+    async def test_what_kimi_said_when_it_refused_is_the_failed_calls_text(self):
+        # Catches: a refusal such as an expired subscription reaching the room as a bare error
+        # code, so the user cannot tell why their partner does nothing.
+        said='Your current subscription does not have access to Kimi Code right now. Upgrade your plan.'
+        self.scenario()
+        script=self.executable.read_text()
+        old='    if method == "initialize":'
+        records=[{'type':'turn.prompt'},{'type':'llm.request','kind':'loop'},
+                 {'type':'turn.ended','turnId':0,'reason':'failed','error':{'code':'provider.auth_error',
+                  'name':'APIStatusError','message':said+'\n\x07','details':{'statusCode':403,'requestId':fixture.PRIVATE}}}]
+        injected='    if method == "session/prompt":\n'
+        for record in records:
+            injected+='        append_wire('+repr(record)+')\n'
+        injected+=('        send({"id":row["id"],"error":{"code":-32000,"message":'+repr(fixture.PRIVATE)+'}})\n        continue\n'+old)
+        self.executable.write_text(script.replace(old,injected))
+        result=await self.invoke()
+        self.assertEqual(result['status'],'failed')
+        self.assertEqual(result['text'],said)
+        self.assertEqual(result['provider_said'],said)
+        self.assertEqual(result['native_execution']['failure_diagnostic']['reason'],'provider_auth_error')
         self.assertNotIn(fixture.PRIVATE,json.dumps(result))
 
 

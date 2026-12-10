@@ -144,14 +144,14 @@ const errorLabels = localizedLabels({
   native_recovery_workspace_unavailable: '开发副本暂时无法安全核对，没有重新派发。',
   native_recovery_unpublished_changes: '上一步留下的现场暂时核对不上，这一步还没接着做；豆窝会自己再试。',
   native_recovery_required: '上一步的结果还没核对完，要先接着原来的工作恢复。',
-  no_available_partner: '现在没有能接活的伙伴，可能都在等额度或已停用。',
+  no_available_partner: '现在没有能接活的伙伴：都停用了，或者正在调整。到“伙伴与额度”里启用一位，或邀请新的伙伴。',
   room_not_active: '这个任务现在不在进行中，还不能直接发消息。',
   native_recovery_binding_changed: '当前文件版本已变化，请重新核对现场后再试。',
   native_recovery_diagnostic_unconfirmed: '现场记录暂时对不上，已保留文件和记录；核对后再继续。',
   objective_calls_exhausted: '本目标的调用上限已到，成果和记录保留。',
   objective_deadline_exceeded: '本目标的时限已到，没有重新计时。',
   objective_stage_limit: '本目标的阶段上限已到，已有成果和记录保留。',
-  all_partners_quota_exhausted: '伙伴的额度都用完了，正在等额度恢复，进度已保留。',
+  all_partners_quota_exhausted: '伙伴的额度都用完了，正在等额度恢复，进度已保留。想让某位伙伴现在就试，把消息单独发给它。',
   invalid_execution_policy: '任务设置与当前服务不兼容，请更新本地服务后继续。',
   invalid_runtime_settings: '运行设置不符合要求，请重新选择权限、模型和思考强度。',
   invalid_role: '有伙伴的角色设置无效，请在它的模型按钮里重新选择角色。',
@@ -161,7 +161,7 @@ const errorLabels = localizedLabels({
   runtime_model_unsupported: '这个模型不在工具返回的可选列表中，请刷新模型选项后重选。',
   runtime_effort_unsupported: '当前接入未提供所选思考强度，请重新读取选项后选择。',
   user_runtime_settings_required: '运行设置需要你在豆窝界面操作，伙伴不能替你修改。',
-  agent_quota_exhausted: '有伙伴的额度已用完，请先调整参与伙伴或等待额度状态更新。',
+  agent_quota_exhausted: '有伙伴的额度已用完。想让它现在就试，把消息单独发给它；也可以调整参与伙伴，或等额度恢复。',
   agent_quota_unconfirmed: '当前登录待确认，之前的额度限制仍保留。请先刷新账号状态。',
   availability_recheck_unavailable: '当前不能重新允许使用，请刷新账号与额度状态后再确认。',
   user_account_required: '这项账号操作需要你在豆窝界面明确确认。',
@@ -4502,7 +4502,7 @@ function sidebarObjectiveLabel(room) {
   // A finished read-only discussion is "讨论已结束" in the list too, as on its card and partner cards.
   if (room.objective_status === 'complete' && (open ? isReadOnlyDiscussion(open) : room.work_mode === 'plan')) return open ? readOnlyLabel(open, true) : t("讨论已结束");
   const stop = roomStopKind(room);
-  if (stop) return stop === 'quota_wait' ? t("等额度恢复") : t("马上自动继续");
+  if (stop) return stop === 'quota_wait' ? t("等额度恢复") : autoResumeLabel(open);
   if (room.objective_status !== 'paused') return objectiveRoomLabels[room.objective_status];
   if ((open?.objective ? open.objective.resume_requested : room.objective_resume_requested) === true) return objectiveRoomLabels.running;
   const activity = roomWorkActivity(room);
@@ -4566,11 +4566,28 @@ function hostResultInterruptionMessage(snapshot) {
   const action = boundPlatformDisplayText(outcome?.next_action, outcome?.next_action_i18n);
   return reason && action ? [reason, action].join(interfaceWordSpace()) : t(hostResultInterruptionText);
 }
+// "Right away" only the first time: once the same stop has been continued, the next try is minutes away.
+function autoResumeLabel(snapshot = state.snapshot) {
+  return Number(snapshot?.auto_continue?.repeats) > 0 ? t("稍后自动再试") : t("马上自动继续");
+}
+// A room that resumes by itself resumes with the partners that can work. One that is out of quota, or that
+// left this objective, does not "continue right away": its card says what it is waiting for.
+function memberStopLabel(id, objective, retired) {
+  const resume = state.snapshot && Object.hasOwn(state.snapshot, 'stop_kind') ? state.snapshot.stop_kind : null;
+  if (['auto', 'quota_wait'].includes(resume) && ['stopped', 'interrupted', 'needs_user'].includes(objective.status)) {
+    if (waitsOnUser(id)) return t("等你处理");
+    const info = availabilityInfo(id);
+    if (['agent_quota_exhausted', 'subscription_limit_reached'].includes(retired?.reason)
+      || info.blocked && ['subscription_limit_reached', 'quota_exhausted', 'spend_cap_reached'].includes(info.value?.reason)) return t("等额度恢复");
+    if (retired?.cleanup_confirmed === true) return t("本轮暂不参与");
+  }
+  return objectiveLabel(objective);
+}
 function objectiveLabel(objective) {
   // A stop the service resumes by itself is titled like the card at the top, never as a plain stop.
   const resume = state.snapshot && Object.hasOwn(state.snapshot, 'stop_kind') ? state.snapshot.stop_kind : null;
   if (['stopped', 'interrupted', 'needs_user'].includes(objective.status) && resume === 'quota_wait') return t("等额度恢复");
-  if (['stopped', 'interrupted', 'needs_user'].includes(objective.status) && resume === 'auto') return t("马上自动继续");
+  if (['stopped', 'interrupted', 'needs_user'].includes(objective.status) && resume === 'auto') return autoResumeLabel();
   if (hostResultInterruption(objective)) return t("处理遇到技术问题"); if (idleReadOnlyDiscussion()) return readOnlyLabel(); if (objective.status === 'complete' && isReadOnlyDiscussion()) return readOnlyLabel(state.snapshot, true); return pauseCancelled(objective) ? objectiveLabels.running : objective.status === 'paused' && objective.pause_requested === true ? t("正在暂停，等待当前处理结束") : objectiveLabels[objective.status]; }
 function currentObjective(snapshot = state.snapshot) {
   const objective = snapshot?.objective;
@@ -5045,7 +5062,7 @@ function renderCollaboration(snapshot) {
   const resumeKind = Object.hasOwn(snapshot, 'stop_kind') && ['auto', 'quota_wait'].includes(snapshot.stop_kind) ? snapshot.stop_kind : null;
   // The stop line under the title already says why and what happens next; the generic stop text would contradict it.
   const reason = discussionIdle ? readOnlyBuild(snapshot) ? t("现在是只读权限，伙伴只能看不能改。要改文件，在“设置”里把权限换成 {p0}。", { p0: writablePermissionName(snapshot) })
-    : t("现在没在做事。可以接着讨论，或切到“动手”开工。已有成果和改动都在。") : resumeKind ? resumeKind === 'auto' ? t("几秒后自动继续，不用你操作。") : ''
+    : t("现在没在做事。可以接着讨论，或切到“动手”开工。已有成果和改动都在。") : resumeKind ? resumeKind === 'auto' && !(Number(snapshot?.auto_continue?.repeats) > 0) ? t("几秒后自动继续，不用你操作。") : ''
     : singlePartner && Object.hasOwn(singlePartnerReasons, outcomeState) ? singlePartnerReasons[outcomeState] : outcome.reason;
   const accepted = Number.isFinite(snapshot.current_run?.accepted_at);
   const technicalInterruption = hostResultInterruption(objective);
@@ -5554,7 +5571,7 @@ function memberActivity(snapshot, member) {
   }
   else if (!job && objective && ['stopped', 'interrupted', 'needs_user'].includes(objective.status)) {
     status = objective.status === 'needs_user' ? 'needs_user' : objective.status;
-    label = objectiveLabel(objective); task = hostResultInterruption(objective) ? hostResultInterruptionMessage(snapshot) : objective.stop_reason ? stopReasonMessage(objective.stop_reason)
+    label = memberStopLabel(id, objective, retired); task = hostResultInterruption(objective) ? hostResultInterruptionMessage(snapshot) : objective.stop_reason ? stopReasonMessage(objective.stop_reason)
       : objective.next_step?.question || t("当前进度已保留，请查看下一步与任务记录。");
   } else if (!job && objective?.status === 'complete') { label = isReadOnlyDiscussion(snapshot) ? readOnlyLabel(snapshot, true) : Number.isFinite(snapshot.current_run?.accepted_at) ? t("目标已确认完成") : t("目标已交付"); task = readOnlyBuild(snapshot)
     ? t("现在是只读权限，伙伴只能看不能改。要改文件，在“设置”里把权限换成 {p0}。", { p0: writablePermissionName(snapshot) })
@@ -6848,6 +6865,8 @@ function renderControls() {
     }
     $('retry-request').hidden = state.busy || automaticReceipt || !!hostEntry && hostEntry.delivery.can_send !== true;
     $('verify-request').hidden = automaticReceipt;
+    $('withdraw-request').hidden = !pendingWithdrawable(pending);
+    $('withdraw-request').disabled = state.busy;
     $('retry-request').disabled = state.busy || !state.connected || state.scopeChanged || state.pending?.receiptBlocked === true;
     $('verify-request').disabled = state.busy || state.refreshing;
   }
@@ -7305,6 +7324,23 @@ async function refreshHostOutbox() {
 }
 
 function outboxRequestKey(request) { return request?.body?.request_id || request?.receipt_id; }
+// A request whose result the service cannot confirm and will not send again is the user's to drop:
+// without this the panel only offered "check status", which changes nothing, and the box stayed locked.
+function pendingWithdrawable(pending) {
+  const entry = pending?.hostOutbox && state.hostOutboxRows.get(pending.body?.request_id);
+  return !!entry && !state.busy && entry.delivery.state === 'unconfirmed' && entry.delivery.can_retire === true;
+}
+function withdrawPending() {
+  const pending = state.pending;
+  if (!pendingWithdrawable(pending)) return;
+  if (pending.kind === 'message') rejectUndeliveredMessage(pending, { message: t("已放弃这条，原文放回了输入框。它有没有发出去，以聊天记录为准。") });
+  else {
+    retireOutboxRequest(pending, 'abandoned'); state.pending = null; rememberPending();
+    showNotice(t("已放弃这次操作。它有没有生效，以任务记录为准。"));
+  }
+  if (state.hostOutboxSupported) void flushHostRetirements();
+  renderRooms(); renderControls();
+}
 function retireOutboxRequest(request, disposition = 'received') {
   const key = outboxRequestKey(request); if (key) outboxRetired.add(key);
   queueHostRetirement(request, disposition);
@@ -7614,9 +7650,20 @@ async function submitPending() {
       }
       if (pending.intervened === true) { settleIntervenedRequest(pending, error.uncertain ? 'unknown' : 'blocked'); return; }
       if (pending.detached === true) {
-        if (!error.uncertain) { pending.receiptBlocked = true; pending.receiptError = error.code; }
-        settleIntervenedRequest(pending, error.uncertain ? 'unknown' : 'blocked');
-        if (error.uncertain) await checkMessageReceipt(pending);
+        // A plain refusal is final wherever the user is looking: the request is withdrawn and a message's
+        // text goes back to its room's draft. Parking it as "blocked" left the room showing "sending…"
+        // with the retry greyed out, and the stored request was sent again at the next start.
+        if (!error.uncertain && pending.kind === 'message' && !pending.composerIndependent) { rejectUndeliveredMessage(pending, error); return; }
+        if (!error.uncertain) {
+          // An option the user clicked never was their draft: the buttons come back instead.
+          pending.receiptBlocked = true; pending.receiptError = error.code;
+          retireOutboxRequest(pending, 'abandoned');
+          if (state.pending === pending) { state.pending = null; rememberPending(); }
+          showActionError(error.message || t("请求未完成，请核对状态。"), pending.roomId || 'new', pending.kind, error.code);
+          return;
+        }
+        settleIntervenedRequest(pending, 'unknown');
+        await checkMessageReceipt(pending);
         return;
       }
       if (error.uncertain) {

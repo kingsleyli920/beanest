@@ -150,11 +150,140 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         await self.service.read_room(room_id)
         self.assertEqual(len(self.audits), 2)
 
+    async def test_an_audit_that_took_seconds_is_kept_ten_times_as_long(self):
+        # Catches: a six-second audit of a large project's trees repeated every
+        # 30 seconds on the shared loop, a freeze the user feels as a stuck click.
+        room_id = await self.stopped_room()
+        now = [self.service.clock()]
+        self.service.clock = lambda: now[0]
+        ahead = [0.0]
+        counter = time.perf_counter
+        audit = self.service._audit_native_recovery
+        def slow(*args, **kwargs):
+            ahead[0] += 6.0   # the audit "took" six seconds
+            return audit(*args, **kwargs)
+        self.service._audit_native_recovery = slow
+        with patch("local_agent_coordinator.room_service.time.perf_counter", lambda: counter() + ahead[0]):
+            await self.service.read_room(room_id)
+            now[0] += 59
+            await self.service.read_room(room_id)
+            self.assertEqual(len(self.audits), 1)
+            now[0] += 2
+            await self.service.read_room(room_id)
+            await self.refreshed()
+            self.assertEqual(len(self.audits), 2)
+
+    async def refreshed(self):
+        for _ in range(200):
+            if not self.service._recovery_refreshing:
+                return
+            await asyncio.sleep(0.05)
+        self.fail("the background audit never finished")
+
+    async def test_a_slow_audit_is_refreshed_off_the_thread_that_answers(self):
+        # Catches: every expiry of a large room's audit running its six
+        # seconds on the shared loop, so each window request waited behind it.
+        # The read answers with the last outcome; the audit runs elsewhere,
+        # and its result is what the following read shows.
+        room_id = await self.stopped_room()
+        now = [self.service.clock()]
+        self.service.clock = lambda: now[0]
+        ahead, threads = [0.0], []
+        counter = time.perf_counter
+        audit = self.service._audit_native_recovery
+        answers = [None]   # first the real audit, then a refusal
+        def slow(*args, **kwargs):
+            ahead[0] += 6.0
+            threads.append(threading.current_thread())
+            if answers[0]:
+                raise RoomError(answers[0])
+            return audit(*args, **kwargs)
+        self.service._audit_native_recovery = slow
+        with patch("local_agent_coordinator.room_service.time.perf_counter", lambda: counter() + ahead[0]):
+            first = (await self.service.read_room(room_id))["current_run"]
+            self.assertIs(first["can_recover_native"], True)
+            self.assertEqual(threads, [threading.current_thread()])
+            answers[0] = "native_recovery_unpublished_changes"
+            now[0] += 61
+            stale = (await self.service.read_room(room_id))["current_run"]
+            self.assertIs(stale["can_recover_native"], True, "the read answered before the new audit")
+            await self.refreshed()
+            self.assertEqual(len(threads), 2)
+            self.assertIsNot(threads[1], threading.current_thread())
+            shown = (await self.service.read_room(room_id))["current_run"]
+            self.assertIs(shown["can_recover_native"], False)
+            self.assertEqual(shown["native_recovery_reason"], "native_recovery_unpublished_changes")
+            self.assertEqual(len(threads), 2)
+
+    async def test_one_action_audits_once_before_it_acts(self):
+        # Catches: one 继续 reading the room three times on its way to acting
+        # and auditing every private tree each time (three nine-second audits
+        # on the shared loop before the message was even recorded).
+        room_id = await self.stopped_room()
+        now = [self.service.clock()]
+        self.service.clock = lambda: now[0]
+        audit = self.service._audit_native_recovery
+        def long(*args, **kwargs):
+            now[0] += 90   # the audit itself outlasts the reuse window
+            return audit(*args, **kwargs)
+        self.service._audit_native_recovery = long
+        for _ in range(3):
+            run = self.service._snapshot(room_id)["current_run"]
+            self.assertIs(run["can_recover_native"], True)
+            now[0] += 5
+        self.assertEqual(len(self.audits), 1)
+
+    async def test_one_action_walks_the_private_trees_once(self):
+        # Catches: every read inside one 继续 statting each file every
+        # partner holds again (seconds each time in a 100,000-file project,
+        # all on the loop the other rooms share), though nothing had changed.
+        room_id = await self.stopped_room()
+        key = self.service._recovery_display_key
+        walks = []
+        def counted(*args, trees=True, **kwargs):
+            if trees:
+                walks.append(1)
+            return key(*args, trees=trees, **kwargs)
+        self.service._recovery_display_key = counted
+        with self.service._one_action(room_id):
+            for _ in range(4):
+                self.assertIs(self.service._snapshot(room_id)["current_run"]["can_recover_native"], True)
+        self.assertEqual((len(walks), len(self.audits)), (1, 1))
+        # The next action walks again: an edit made between two actions is seen at once.
+        target = self.bystander_file(room_id, "lib/extra.py")
+        target.write_text("EXTRA = 22\n")
+        with self.service._one_action(room_id):
+            self.service._snapshot(room_id)
+            self.service._snapshot(room_id)
+        self.assertEqual(len(self.audits), 2)
+        self.assertEqual((self.service._actions, self.service._action_audits), (set(), {}))
+
+    async def test_an_action_after_an_in_place_edit_audits_again(self):
+        # Catches: the reuse between an action's reads hiding an edit made
+        # in between; the stat signature of every tree is part of the key.
+        room_id = await self.stopped_room()
+        self.service._snapshot(room_id)
+        target = self.bystander_file(room_id, "lib/extra.py")
+        target.write_text("EXTRA = 22\n")
+        self.service._snapshot(room_id)
+        self.assertEqual(len(self.audits), 2)
+
+    async def test_an_action_long_after_the_last_audit_audits_again(self):
+        # Catches: an action trusting an audit from minutes ago; only reads
+        # moments apart (one action) share one.
+        room_id = await self.stopped_room()
+        now = [self.service.clock()]
+        self.service.clock = lambda: now[0]
+        self.service._snapshot(room_id)
+        now[0] += 61
+        self.service._snapshot(room_id)
+        self.assertEqual(len(self.audits), 2)
+
     async def stale_cache(self):
         """A poll cached "recoverable"; then the tree changed in a way the key
         misses (simulated by freezing the key), so polls still say recoverable."""
         room_id = await self.stopped_room()
-        self.service._recovery_display_key = lambda *args: "frozen"
+        self.service._recovery_display_key = lambda *args, **options: "frozen"
         run = (await self.service.read_room(room_id))["current_run"]
         self.assertIs(run["can_recover_native"], True)
         self.bystander_file(room_id).write_text("VALUE = 3\n")
@@ -183,7 +312,7 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         # Catches: recover-native gating on the cached poll verdict, so a
         # refusal that no longer holds keeps refusing until the cache expires.
         room_id = await self.stopped_room()
-        self.service._recovery_display_key = lambda *args: "frozen"
+        self.service._recovery_display_key = lambda *args, **options: "frozen"
         counted, refuse = self.service._audit_native_recovery, [True]
         def audit(*args, **kwargs):
             if refuse[0]:
@@ -236,3 +365,139 @@ class ListSnapshotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SlowDisplayReadTests(unittest.IsolatedAsyncioTestCase):
+    """A long room's state takes seconds to project; the window polls every three."""
+    asyncTearDown = native.NativeRoomServiceTests.asyncTearDown
+    settle = native.NativeRoomServiceTests.settle
+    handler = native.NativeRoomServiceTests.handler
+    create = native.NativeRoomServiceTests.create
+    fail_once = unconfirmed.UnconfirmedRestartTests.fail_once
+    record_work = unconfirmed.UnconfirmedRestartTests.record_work
+    stopped_room = RecoveryDisplayCacheTests.stopped_room
+
+    async def asyncSetUp(self):
+        await native.NativeRoomServiceTests.asyncSetUp(self)
+
+    def count_projections(self):
+        self.projections = 0
+        snapshot = self.service._snapshot
+        def counted(*args, **kwargs):
+            self.projections += 1
+            return snapshot(*args, **kwargs)
+        self.service._snapshot = counted
+
+    def record(self, room_id, kind, **fields):
+        with self.service.store._connection(write=True) as db:
+            self.service.store._event(db, room_id, kind, sender="system", **fields)
+
+    async def test_a_short_room_is_read_afresh_on_every_poll(self):
+        # Catches: reuse applied to every room, which would show a small room's
+        # state up to half a minute late for no gain.
+        room_id = await self.stopped_room()
+        self.count_projections()
+        await self.service.read_room_state(room_id)
+        await self.service.read_room_state(room_id)
+        self.assertEqual(self.projections, 2)
+
+    async def test_a_slow_state_read_is_reused_while_the_room_stands_still(self):
+        # Catches: every poll projecting a long room again on the shared loop,
+        # which kept the desktop service at 97% CPU and left a sent message
+        # waiting behind the polls.
+        room_id = await self.stopped_room()
+        self.count_projections()
+        with patch("local_agent_coordinator.room_service._DISPLAY_REUSE_MIN_COST", 0):
+            first = await self.service.read_room_state(room_id)
+            second = await self.service.read_room_state(room_id)
+            self.assertEqual(self.projections, 1)
+            self.assertEqual(second, first)
+            # A call's progress stream does not make the state stale, but the
+            # window must still be pointed at the new event to show it.
+            self.record(room_id, "native_tool_activity", job_id=str(uuid4()), tool="fictional")
+            third = await self.service.read_room_state(room_id)
+            self.assertEqual(self.projections, 1)
+            self.assertEqual(third["through_seq"], first["through_seq"] + 1)
+            # Anything else recorded in the room is read at once.
+            self.record(room_id, "warning", code="fictional_test_warning")
+            fourth = await self.service.read_room_state(room_id)
+            self.assertEqual(self.projections, 2)
+            self.assertEqual(fourth["through_seq"], first["through_seq"] + 2)
+            # So is the state after any request acted on something.
+            await self.service.read_room_state(room_id)
+            self.assertEqual(self.projections, 2)
+            self.service.display_changed()
+            await self.service.read_room_state(room_id)
+            self.assertEqual(self.projections, 3)
+
+    async def test_a_reused_state_read_expires(self):
+        # Catches: a reused answer that never expires, hiding what no event
+        # records (a partner's quota coming back, a file edited in a tree).
+        room_id = await self.stopped_room()
+        self.count_projections()
+        with patch("local_agent_coordinator.room_service._DISPLAY_REUSE_MIN_COST", 0):
+            await self.service.read_room_state(room_id)
+            key = ("state", room_id)
+            version, expires, value = self.service._display_reads[key]
+            self.assertGreaterEqual(expires - time.monotonic(), 9)
+            self.assertLessEqual(expires - time.monotonic(), 30)
+            self.service._display_reads[key] = (version, time.monotonic() - 1, value)
+            await self.service.read_room_state(room_id)
+            self.assertEqual(self.projections, 2)
+
+    async def test_the_room_list_reuses_a_slow_room_too(self):
+        # Catches: the list, polled with the state, projecting every long room again.
+        room_id = await self.stopped_room()
+        self.count_projections()
+        with patch("local_agent_coordinator.room_service._DISPLAY_REUSE_MIN_COST", 0):
+            first = await self.service.list_rooms()
+            listed = self.projections
+            self.assertGreaterEqual(listed, 1)
+            second = await self.service.list_rooms()
+            self.assertEqual(self.projections, listed)
+            self.assertEqual(second, first)
+            self.record(room_id, "warning", code="fictional_test_warning")
+            await self.service.list_rooms()
+            self.assertEqual(self.projections, listed + 1)
+
+    async def test_a_slow_tree_walk_is_not_repeated_on_every_poll(self):
+        # Catches: the reuse key itself statting every file each partner holds
+        # (88,000 on the room this came from, a second per poll) to decide
+        # that nothing changed.
+        room_id = await self.stopped_room()
+        await self.service.read_room(room_id)
+        walks = []
+        signature = native_workspace.tree_signature
+        def counted(paths):
+            walks.append(1)
+            return signature(paths)
+        with patch.object(native_workspace, "tree_signature", counted):
+            await self.service.read_room(room_id)
+            self.assertGreaterEqual(len(walks), 1, "a quick walk is repeated, so an edit shows at once")
+            walks.clear()
+            with patch("local_agent_coordinator.room_service._DISPLAY_REUSE_MIN_COST", 0):
+                await self.service.read_room(room_id)   # records the walk as slow
+                walks.clear()
+                await self.service.read_room(room_id)
+                self.assertEqual(walks, [])
+                # The room's own records still count on every poll.
+                self.record(room_id, "warning", code="fictional_test_warning")
+                await self.service.read_room(room_id)
+                self.assertGreaterEqual(len(walks), 1)
+        self.assertEqual(len(self.audits), 2)
+
+    async def test_starting_gives_the_query_planner_statistics(self):
+        # Catches: a store with no statistics, where every by-kind event query
+        # walked the room's whole timeline (0.3 s each on a 156,000-event room).
+        import sqlite3
+        def analysed():
+            db = sqlite3.connect(self.service.store.path)
+            try:
+                return {row[0] for row in db.execute("SELECT tbl FROM sqlite_stat1")}
+            finally:
+                db.close()
+        analysed()  # Starting the service ran it: the statistics table exists.
+        await self.stopped_room()
+        self.assertNotIn("events", analysed())
+        self.service.store.refresh_statistics()
+        self.assertIn("events", analysed())

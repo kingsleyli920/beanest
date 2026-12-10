@@ -232,6 +232,18 @@ class QuotaGate:
         if self.blocks.pop(scope, None) is not None:
             self._save()
 
+    def lift(self, scope):
+        """The user said to go on: drop what this host remembers about a limit.
+
+        The record is the host's memory of an earlier refusal or reading, not
+        the provider's word now. The next usage read or real call re-records
+        a limit that still holds; nothing here claims the quota is back."""
+        lifted = self.blocks.pop(scope, None) is not None
+        self.unbound.pop(scope, None)
+        if lifted:
+            self._save()
+        return lifted
+
     def request_recheck(self, scope, account):
         if not self.snapshot(scope, account)["can_request_recheck"]:
             raise ValueError("availability_recheck_unavailable")

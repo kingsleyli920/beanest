@@ -25,6 +25,9 @@ from .room_contract import RoomError, checked_message, checked_text  # re-export
 from .message_choices import choice_fields
 
 PROJECT_MODES = ("python_artifacts", "python_sandbox", "project_files", "project_folder", "text_artifacts", "native_project")
+# What a running call streams while it works. These arrive many times a minute
+# and change no job, task or objective, so they do not make a room's state stale.
+STREAM_EVENT_KINDS = frozenset({"native_tool_activity", "native_progress_status"})
 from .stop_policy import continues_automatically, OWN_RECOVERY
 from .native_outcome import NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, FORMAT_ERRORS, completed_execution
 NATIVE_PARTIAL_RECOVERY_ERRORS = NATIVE_RECOVERY_ERRORS | {"cli_nonzero_exit", "native_side_effects_unconfirmed"}
@@ -72,6 +75,13 @@ def checked_id(value: object) -> str:
         raise RoomError("room_not_found") from None
 
 
+# Outbox kinds whose "preparing" phase leaves nothing a second send would
+# repeat: private folders thrown away unless the receipt commits with them,
+# or (a new attempt) the stop of the old one, which sending again only asks
+# for again.
+_DISCARDABLE_PREPARATION = frozenset({"message", "native_recovery", "run"})
+
+
 class RoomStore:
     def __init__(self, path: Path, *, clock=time.time, agents: dict[str, str] | None = None,
                  agent_adapters=None, agent_bean_styles=None):
@@ -99,6 +109,9 @@ class RoomStore:
         # Decoded timelines by room. Events are append-only and writers are
         # serialized, so each poll only decodes rows newer than the cache.
         self._timelines = OrderedDict()
+        # Bumped by every event that is not a call's progress stream; display reads
+        # reuse their last answer while a room's count stands (see RoomService._display_read).
+        self.structural_versions = {}
         self._timelines_lock = threading.Lock()
         self._kind_events = OrderedDict()
         if not Path(path).is_absolute():
@@ -450,6 +463,8 @@ class RoomStore:
         # The task list is ordered by last activity; archiving or restoring a task is not activity.
         if kind != "room_lifecycle":
             db.execute("UPDATE rooms SET updated_at=? WHERE id=?", (self.clock(), room_id))
+        if kind not in STREAM_EVENT_KINDS:
+            self.structural_versions[room_id] = self.structural_versions.get(room_id, 0) + 1
 
     def _record_native_cache_miss(self, db, job, session_id, usage, team_context):
         """Note a resumed Claude call that rewrote its whole context with nothing read.
@@ -971,11 +986,19 @@ class RoomStore:
             elif active:
                 state, reason = "in_flight", None
             elif row["phase"] == "received":
-                state, reason = "unconfirmed", "outbox_receipt_unconfirmed"
-            elif row["phase"] == "preparing":
-                state, reason = "unconfirmed", "outbox_preparation_unconfirmed"
+                state, reason, can_retire = "unconfirmed", "outbox_receipt_unconfirmed", True
+            elif row["phase"] == "preparing" and (row["kind"] not in _DISCARDABLE_PREPARATION
+                                                  or instance_id is None or row["last_instance_id"] == instance_id):
+                # A continue that only prepared private folders is held here
+                # only while the service that began it may still be at it. A
+                # service that has since quit took that preparation with it:
+                # nothing of it is recorded without the receipt, so the
+                # request is staged again (below) and can be sent or
+                # withdrawn. It used to stay "unconfirmed" for good, with no
+                # way to do either.
+                state, reason, can_retire = "unconfirmed", "outbox_preparation_unconfirmed", True
             elif row["legacy_unknown"] or row["room_id"] is not None and row["source_seq"] is None:
-                state, reason = "unconfirmed", "outbox_legacy_unconfirmed"
+                state, reason, can_retire = "unconfirmed", "outbox_legacy_unconfirmed", True
             elif reason:
                 state, can_retire = "conflict", True
             else:
@@ -990,7 +1013,7 @@ class RoomStore:
                             "AND json_extract(value_json,'$.kind')='job_cleanup' AND json_extract(value_json,'$.job_id')=? "
                             "ORDER BY seq DESC LIMIT 1", (row["room_id"], job[0])).fetchone()
                         if cleanup is None or cleanup[0] != 1:
-                            state, reason, can_send, can_retire = "unconfirmed", "outbox_cleanup_unconfirmed", False, False
+                            state, reason, can_send = "unconfirmed", "outbox_cleanup_unconfirmed", False
                             break
         value = {key: row[key] for key in ("seq", "scope", "request_id", "kind", "room_id", "fingerprint", "status",
                                           "created_at", "updated_at", "source_instance_id", "source_seq", "attempt_count")}
@@ -1078,6 +1101,20 @@ class RoomStore:
             return bool(db.execute("UPDATE user_outbox SET phase='preparing',updated_at=? WHERE request_key=? AND status='pending' AND phase!='received'",
                                    (self.clock(), key)).rowcount)
 
+    def end_outbox_preparation(self, request_id):
+        """The submission that marked preparation is over. With a receipt the
+        row is already received. Without one, a continue's preparation (the
+        private folders a partner would have received) was discarded or never
+        recorded, so the request is staged again, not left unconfirmed with
+        nothing the user can do. Preparation that leaves something behind
+        (a handoff's new room, a retry's stop) stays unconfirmed."""
+        key = hashlib.sha256(checked_text(request_id, 512).encode()).hexdigest()
+        with self._connection(write=True) as db:
+            return bool(db.execute("UPDATE user_outbox SET phase='precommit',updated_at=? WHERE request_key=? "
+                                   "AND status='pending' AND phase='preparing' AND kind IN (%s)"
+                                   % ",".join("?" * len(_DISCARDABLE_PREPARATION)),
+                                   (self.clock(), key, *sorted(_DISCARDABLE_PREPARATION))).rowcount)
+
     def outbox_received_ack(self, room_id, request_id):
         with self._connection() as db:
             room = self._room(db, room_id)
@@ -1100,7 +1137,12 @@ class RoomStore:
             if row["status"] in {"retired", "deleted"}:
                 return {"outbox": view}
             if not view["delivery"]["can_retire"] or (disposition == "received" and state not in {"received", "deleted"}
-                    or disposition == "abandoned" and state not in {"staged", "conflict"}):
+                    # Withdrawing is always the user's to do once no service
+                    # is working on the request: it sends nothing, and a
+                    # request already received reads as received, not here.
+                    # An unconfirmed one used to be neither sendable nor
+                    # withdrawable, with the window locked behind it.
+                    or disposition == "abandoned" and state not in {"staged", "conflict", "unconfirmed"}):
                 raise RoomError("outbox_retire_unavailable")
             db.execute("PRAGMA secure_delete=ON")
             db.execute("UPDATE user_outbox SET status=?,body_json=NULL,updated_at=? WHERE seq=?",
@@ -1208,6 +1250,23 @@ class RoomStore:
         already continued this exact state since the user last spoke."""
         with self._connection() as db:
             return self._auto_continue_state(db, room_id)
+
+    def stop_refused_by(self, room_id):
+        """The partner whose own account refused the call that ended the current
+        run (its login, key or subscription was rejected), or None. Unlike a
+        quota this does not come back by waiting: the same call gets the same
+        answer until the user fixes that account."""
+        with self._connection() as db:
+            team = self._team.team(db, room_id)
+            if team is None or not team["stop_reason"] or not team["current_run_id"]:
+                return None
+            for row in db.execute("SELECT j.provider,n.metadata_json FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
+                                  "JOIN native_executions n ON n.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
+                                  "AND j.status IN ('failed','unknown') AND j.error=?",
+                                  (room_id, team["current_run_id"], team["stop_reason"])).fetchall():
+                if (json.loads(row["metadata_json"]).get("failure_diagnostic") or {}).get("reason") == "provider_auth_error":
+                    return row["provider"]
+            return None
 
     def _auto_continue_state(self, db, room_id):
         team = self._team.team(db, room_id)
@@ -1724,6 +1783,10 @@ class RoomStore:
                 raise RoomError("text_reference_conflict")
             return {"room_id": room_id, **reference, "text": text, "characters": len(text),
                     "utf8_bytes": len(text.encode("utf-8")), "truncated": False}
+
+    def latest_seq(self, room_id):
+        with self._connection() as db:
+            return db.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE room_id=?", (room_id,)).fetchone()[0]
 
     def read_events(self, room_id, *, before_seq=None, after_seq=None, through_seq=None, limit=None, max_bytes=None):
         from .room_projection import EVENT_DEFAULT_BYTES, EVENT_DEFAULT_LIMIT, EVENT_MAX_BYTES, EVENT_MAX_LIMIT, wire_bytes
@@ -6352,7 +6415,25 @@ class RoomStore:
             # room can release it: two 九烛 rooms quit mid-call sat paused that way.
             self._team.objectives.settle_pause(db, room["id"])
 
+    def refresh_statistics(self):
+        """Tell the query planner how the tables are spread.
+
+        Nearly every read filters events by room and kind. With no statistics
+        the planner walks a room's whole timeline in order for those, reading
+        each event's JSON: on a long room that made one lifecycle check take
+        a third of a second, hundreds of times a minute. A failure here costs
+        only speed, so it never stops the service starting."""
+        try:
+            db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+            try:
+                db.execute("ANALYZE")
+            finally:
+                db.close()
+        except sqlite3.Error:
+            pass
+
     def recover(self):
+        self.refresh_statistics()
         with self._connection(write=True) as db:
             rooms = db.execute("SELECT DISTINCT room_id FROM jobs WHERE status IN ('queued','working') "
                                "UNION SELECT room_id FROM executions WHERE status IN ('queued','working')").fetchall()

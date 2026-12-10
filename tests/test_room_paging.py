@@ -89,6 +89,29 @@ class RoomPagingHTTPTests(unittest.TestCase):
         self.assertLess(size, 2048)
         return ack["room_id"], payload
 
+    def test_any_request_that_acts_makes_the_next_state_read_fresh(self):
+        # Catches: a reused state read surviving a request, so the window shows
+        # the old state after the user sent, cancelled or changed something.
+        from unittest.mock import patch
+        room, _ = self.create()
+        self.assertTrue(self.started.wait(3))
+        projections = []
+        snapshot = self.service._snapshot
+        def counted(*args, **kwargs):
+            projections.append(1)
+            return snapshot(*args, **kwargs)
+        self.service._snapshot = counted
+        with patch("local_agent_coordinator.room_service._DISPLAY_REUSE_MIN_COST", 0):
+            self.assertEqual(self.request("GET", f"/api/rooms/{room}/state")[0], 200)
+            self.assertEqual(self.request("GET", f"/api/rooms/{room}/state")[0], 200)
+            self.assertEqual(self.request("GET", "/api/rooms")[0], 200)
+            self.assertEqual(len(projections), 1)
+            # Even a request the service refuses counts: it is cheaper to read
+            # once more than to reason about which refusals changed nothing.
+            self.assertEqual(self.request("POST", f"/api/rooms/{room}/messages", {"text": 1})[0], 400)
+            self.assertEqual(self.request("GET", f"/api/rooms/{room}/state")[0], 200)
+            self.assertEqual(len(projections), 2)
+
     def test_one_mib_raw_utf8_reaches_worker_once_and_exact_readers_and_small_cancel(self):
         code, status, _ = self.request("GET", "/api/status")
         self.assertEqual(code, 200)

@@ -6555,6 +6555,22 @@ test('operation rejection belongs to its chat and cannot return after navigation
 });
 
 
+test('a message refused after the user left its chat comes back as the draft of that chat, not as a send stuck in progress', async () => {
+  // Catches: the refusal parking the request as "blocked", so returning showed "正在发送…" with the retry
+  // greyed out and the box locked, and nothing the user could press.
+  const saved = withNaturalContinuation(objectiveSnapshot({ status: 'running' })); const reply = deferred();
+  const ui = await browser({ rooms: [saved.room], saved, naturalContinuationSupport: true, messageReceiptsSupport: true, route(request) {
+    if (request.path.endsWith('/messages')) return reply.promise;
+  } });
+  ui.type('切走后被拒的话'); await ui.submit(); await ui.click('new-room');
+  reply.resolve({ error: 'native_recovery_unpublished_changes' }); await settle(); await ui.poll();
+  ui.get('rooms').children[0].fire('click'); await settle();
+  assert.equal(ui.get('pending-request').hidden, true);
+  assert.equal(ui.get('message').value, '切走后被拒的话');
+  assert.equal(ui.get('message').disabled, false);
+  assert.equal(ui.posts().filter((request) => request.path.endsWith('/messages')).length, 1);
+});
+
 test('an exact room hash restores the same chat with GET only and explicit new task clears the URL selection', async () => {
   const saved = snapshot({ events: [message(1, 'claude', '原聊天正文')] });
   const ui = await browser({ rooms: [saved.room], saved, selectSaved: false, locationHash: `#room=${roomId.toUpperCase()}` });
@@ -7556,6 +7572,28 @@ test('attempted in-flight and legacy-unknown host intents only reconcile reads a
     assert.equal(peer.dispatchCalls, 0); assert.equal(row.status, 'pending'); assert.equal(row.body.text, '原始未确认正文');
     assert.equal(ui.posts().some((request) => request.path.includes('outbox_scope=')), false);
   }
+});
+
+test('a request the service can neither send nor confirm can be dropped, and its text returns to the box', async () => {
+  // Catches: the panel offering only "核对状态" for an unconfirmed request, so the box stayed locked for good.
+  const peer = hostOutboxPeer(); const key = 'abababab-abab-4bab-8bab-abababababab';
+  await peer.route({ path: '/api/outbox', method: 'POST', body: { scope: peer.scope, request_id: key, kind: 'message', room_id: roomId, source_seq: 0, body: { text: '结果待确认的原话', target: 'all', request_id: key } } });
+  const row = peer.rows.get(key); row.delivery = { ...row.delivery, state: 'unconfirmed', reason: 'outbox_preparation_unconfirmed', can_send: false, can_retire: true }; row.attempt_count = 1;
+  const ui = await hostRoomBrowser(peer, { storage: new Map(), token: 'reopened-token' });
+  await ui.poll(); await ui.poll();
+  assert.equal(ui.get('pending-request').hidden, false); assert.match(ui.get('pending-title').textContent, /正在核对发送结果/);
+  assert.equal(ui.get('withdraw-request').hidden, false); assert.equal(ui.get('retry-request').hidden, true);
+  await ui.click('withdraw-request'); await settle(); await ui.poll();
+  assert.equal(ui.get('pending-request').hidden, true);
+  assert.equal(ui.get('message').value, '结果待确认的原话'); assert.equal(ui.get('message').disabled, false);
+  assert.equal(row.status, 'retired'); assert.equal(peer.dispatchCalls, 0);
+  // Still unsendable and not droppable while the service says so: no button.
+  const held = hostOutboxPeer(); const other = 'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd';
+  await held.route({ path: '/api/outbox', method: 'POST', body: { scope: held.scope, request_id: other, kind: 'message', room_id: roomId, source_seq: 0, body: { text: '还在处理的原话', target: 'all', request_id: other } } });
+  const busy = held.rows.get(other); busy.delivery = { ...busy.delivery, state: 'in_flight', can_send: false, can_retire: false }; busy.attempt_count = 1;
+  const second = await hostRoomBrowser(held, { storage: new Map(), token: 'reopened-token' });
+  await second.poll(); await second.poll();
+  assert.equal(second.get('withdraw-request').hidden, true);
 });
 
 test('a late committed host stage cannot dispatch after archive or release a newer request send slot', async () => {
@@ -10676,6 +10714,23 @@ test('English accepts typed continue as the bare command, joins names with Engli
   assert.doesNotMatch(footer, /小时|天窗口|模型周额度/);
   assert.match(ui.get('frozen-participants').textContent, /Claude Code, Codex|Codex, Claude Code/);
   assert.doesNotMatch(ui.get('frozen-participants').textContent, /、/);
+});
+test('a room about to be continued does not say so on the card of a partner that is out of quota', async () => {
+  // Catches: the real room where every out-of-quota partner card read "马上自动继续" beside "额度用完",
+  // and the list and partner cards said "马上" while the top card said the next try was minutes away.
+  const saved = restartSnapshot(); saved.objective.stop_reason = 'native_side_effects_unconfirmed';
+  saved.stop_kind = 'auto'; saved.auto_continue = { repeats: 1, next_at: null };
+  saved.room.objective_status = 'stopped'; saved.room.stop_kind = 'auto';
+  saved.team = { ...(saved.team || {}), phase: 'stopped', stop_reason: 'native_side_effects_unconfirmed' };
+  const [first, second] = saved.members;
+  first.status = 'needs_user'; second.status = 'needs_user';
+  saved.objective.retired_partners = { [first.id]: { reason: 'agent_quota_exhausted', cleanup_confirmed: true } };
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, continuousObjectiveSupport: true, naturalContinuationSupport: true });
+  assert.equal(ui.get(`status-${first.id}`).textContent, '等额度恢复');
+  assert.equal(ui.get(`status-${second.id}`).textContent, '稍后自动再试');
+  assert.match(ui.get('now-label').textContent, /^稍后自动再试/);
+  assert.match(ui.get('rooms').children[0].textContent, /稍后自动再试/);
+  assert.doesNotMatch(ui.get('rooms').children[0].textContent + ui.get('collaboration-outcome').textContent, /马上自动继续|几秒后自动继续/);
 });
 test('waiting for quota reads the same on the board and every partner card, without rearranging or repeating the stop', async () => {
   // Shape of a real room after #19: tasks held by all_partners_quota_exhausted, partners retired for quota.

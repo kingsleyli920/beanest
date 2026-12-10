@@ -67,7 +67,13 @@ class KimiAuthBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(row['type'] == 'turn.prompt' for row in rows), 1)
         self.assertEqual(rows[-1]['reason'], 'failed')
         self.assertEqual(rows[-1]['error']['details']['statusCode'], 403)
-        self.assertNotIn(PRIVATE, json.dumps(result))
+        # Changed 2026-12-09. This used to assert Kimi's own sentence appeared nowhere in the
+        # result. That hid "your subscription does not have access" from the user while the
+        # room retried for hours. What Kimi said is now the failed call's text, as in Kimi's
+        # terminal; the diagnostic, the receipt and the request id still never carry it.
+        self.assertEqual(result['text'], PRIVATE)
+        self.assertEqual(result['provider_said'], PRIVATE)
+        self.assertNotIn(PRIVATE, json.dumps({key: value for key, value in result.items() if key not in {'text', 'provider_said'}}))
         self.assertNotIn('FICTIONAL_REQUEST_ID_NEVER_EXPOSE', json.dumps(result))
 
     async def test_pre_prompt_auth_failure_never_submits_model_work(self):

@@ -203,3 +203,111 @@ class AutoContinueHTTPTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+SAID = 'Your current subscription does not have access to Kimi Code right now. Upgrade your plan.'
+
+
+class AccountRefusalFixture(OutcomeFixture):
+    """Kimi's work call is refused by its own account every time (an expired
+    subscription answers 403), as the wire diagnostic records it."""
+    async def invoke(self, agent, prompt, cwd, session_id=None, **options):
+        result = await super().invoke(agent, prompt, cwd, session_id=session_id, **options)
+        if self.results and self.results[-1]['result'] is result and self.results[-1]['selected']:
+            result['failure_code'] = 'native_provider_error'
+            result['provider_said'] = SAID
+            result['native_execution']['failure_diagnostic'] = {
+                'phase': 'prompt', 'reason': 'provider_auth_error', 'http_status': 403, 'prompt_sent': True}
+        return result
+
+
+class AccountRefusalTests(unittest.TestCase):
+    def setUp(self):
+        delay = patch.object(room_service, '_AUTO_CONTINUE_DELAY_SECONDS', 0)
+        delay.start()
+        self.addCleanup(delay.stop)
+
+    def stopped(self, fixture):
+        self.addCleanup(fixture.close)
+        fixture.release_peer.set()
+        fixture.create()
+        return fixture.wait(lambda value: value['objective']['status'] == 'stopped'
+                            and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
+
+    def test_a_call_the_partners_own_account_refused_is_not_pressed_again_for_the_user(self):
+        # Catches: Kimi answering "your subscription does not have access" and
+        # the host pressing 继续 every few minutes for hours, showing "about to
+        # continue" over a refusal only the user can clear.
+        fixture = AccountRefusalFixture({'native_case': 'nonzero'}, bad_phase='work', repeated=True)
+        value = self.stopped(fixture)
+        self.assertEqual(value['team']['stop_reason'], 'native_provider_error')
+        self.assertIsNone(value['stop_kind'])
+        # Catches: the refusal reaching the room as a bare code. In the real
+        # room the failed team call's text was dropped, so nothing said why.
+        said = [event for event in value['events'] if event['kind'] == 'message' and event.get('text') == SAID]
+        self.assertEqual([(event['sender'], event.get('job_id')) for event in said],
+                         [('kimi', fixture.results[-1]['job_id'])])
+        calls = len(fixture.calls)
+        # The watchdog's own step, as it runs every few seconds: it must not
+        # even note this stop as one to continue.
+        room_id = value['room']['id']
+        for _ in range(3):
+            fixture.service._schedule_auto_continue(room_id, fixture.service.store.snapshot(room_id, events=False))
+            self.assertNotIn(room_id, fixture.service._auto_continues)
+        code, later = fixture.request('GET', '/api/rooms/' + value['room']['id'])
+        self.assertEqual(code, 200)
+        self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in later['events']), 0)
+        self.assertEqual(len(fixture.calls), calls)
+        listed = next(room for room in fixture.request('GET', '/api/rooms')[1]['rooms'] if room['id'] == value['room']['id'])
+        self.assertIsNone(listed['stop_kind'])
+
+    def test_a_continue_refused_because_nobody_has_quota_reads_as_waiting_for_quota(self):
+        # Catches: every partner out of quota, the host's own continue turned
+        # away once a minute, and the room still saying "about to continue,
+        # nothing for you to do" for hours. The refusal itself is injected
+        # here; the real quota guard that raises it is covered in
+        # test_quota_gate.
+        fixture = OutcomeFixture({'native_case': 'nonzero'}, bad_phase='work', repeated=True)
+        self.addCleanup(fixture.close)
+        pressed = []
+        async def refused(*args, **kwargs):
+            pressed.append(args[1])
+            raise room_service.RoomError('all_partners_quota_exhausted')
+        fixture.service._send_natural_action = refused
+        fixture.release_peer.set()
+        fixture.create()
+        value = fixture.wait(lambda item: item.get('stop_kind') == 'quota_wait')
+        self.assertEqual(len(pressed), 1)
+        self.assertNotIn('auto_continue', value)
+        self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in value['events']), 0)
+        room_id = value['room']['id']
+        listed = next(room for room in fixture.request('GET', '/api/rooms')[1]['rooms'] if room['id'] == room_id)
+        self.assertEqual(listed['stop_kind'], 'quota_wait')
+        # The next try waits as long as a quota recheck, not one minute.
+        service = fixture.service
+        fixture.wait(lambda item: service._auto_continues[room_id]['task'].done() if service._auto_continues[room_id]['task'] else True)
+        service._schedule_auto_continue(room_id, service.store.snapshot(room_id, events=False))
+        state = dict(service._auto_continues[room_id])
+        self.assertEqual((state['refused'], state['delay']), ('all_partners_quota_exhausted', 300))
+        self.assertEqual(len(pressed), 1)
+
+    def test_the_same_stop_without_an_account_refusal_is_still_continued(self):
+        # Catches: the rule above swallowing ordinary provider errors, which a
+        # second try usually passes.
+        fixture = AccountRefusalFixture({'native_case': 'nonzero'}, bad_phase='work')
+        self.addCleanup(fixture.close)
+        fixture.release_peer.set()
+        original = AccountRefusalFixture.invoke
+
+        async def plain(agent, prompt, cwd, session_id=None, **options):
+            result = await original(fixture, agent, prompt, cwd, session_id=session_id, **options)
+            if (result.get('native_execution') or {}).get('failure_diagnostic'):
+                result['native_execution']['failure_diagnostic']['reason'] = 'provider_error'
+            return result
+        fixture.service.native_invoke = plain
+        fixture.create()
+        final = fixture.wait(lambda value: sum(event['kind'] == 'objective_auto_continued' for event in value['events']) >= 1
+                             and value['objective']['status'] != 'running'
+                             and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
+        self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in final['events']), 1)
+        self.assertEqual(final['objective']['status'], 'complete', final['team'])

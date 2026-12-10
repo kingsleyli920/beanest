@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import stat
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -12,6 +13,7 @@ from local_agent_coordinator import adapters
 from local_agent_coordinator.agent_registry import default_registry
 from local_agent_coordinator.partner_manager import PartnerError, PartnerManager
 from local_agent_coordinator.quota_gate import QuotaGate
+from local_agent_coordinator import room_service as room_service_module
 from local_agent_coordinator.room_service import RoomError, RoomService
 from tests import test_room_server as http
 from tests.test_claude_usage import usage as claude_usage
@@ -314,6 +316,98 @@ class QuotaDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.manager.get("codex")["enabled"])
         self.assertEqual(self.calls, [])
 
+    async def room(self):
+        created = await self.service.create_room("Work", "codex", "quota-room", participants=["codex"])
+        async def workers_finished():
+            while any(not task.done() for task in self.service._workers.values()):
+                await asyncio.gather(*list(self.service._workers.values()), return_exceptions=True)
+        await within(workers_finished(), 5)
+        return created["room"]["id"]
+
+    async def test_a_partner_the_user_names_is_handed_the_work_whatever_its_usage_reads(self):
+        # Catches: the host refusing to pass the user's own word to a partner
+        # because its usage reads 100%. The host only holds the room; the
+        # partner's own reply says whether it can work.
+        with patch.object(adapters, "account_status", new=AsyncMock(return_value=account(used=20))):
+            room_id = await self.room()
+        await self.exhaust()
+        with self.assertRaises(RoomError) as caught:
+            await self.service._guard_availability(["codex"])
+        self.assertEqual(caught.exception.code, "agent_quota_exhausted")
+        with patch.object(adapters, "account_status", new=AsyncMock(return_value=account(used=100))):
+            # "everyone, go on" does not pretend a meter that reads spent is not.
+            self.service.user_continues(room_id, "all")
+            self.assertNotEqual(self.manager.get("codex")["availability"]["state"], "blocked")
+            await self.manager.refresh_account("codex", force=True)   # the read the desktop service makes before a dispatch
+            with self.assertRaises(RoomError) as caught:
+                await self.service._guard_availability(["codex"])
+            self.assertEqual(caught.exception.code, "agent_quota_exhausted")
+            self.service.user_continues(room_id, "codex")
+            await self.manager.refresh_account("codex", force=True)
+            self.assertEqual(self.manager.get("codex")["availability"]["state"], "blocked")
+            await self.service._guard_availability(["codex"])
+            with patch.object(room_service_module.time, "monotonic", return_value=time.monotonic() + 121):
+                with self.assertRaises(RoomError):
+                    await self.service._guard_availability(["codex"])
+
+    async def test_naming_one_partner_does_not_open_the_others(self):
+        # Catches: "codex, go on" also lifting or waving through a partner the user did not name.
+        self.manager.add(id="kimi", name="Kimi Code", adapter="kimi")
+        self.service._sync_partners()
+        with patch.object(adapters, "account_status", new=AsyncMock(return_value=kimi_account())):
+            await self.manager.refresh_account("kimi", force=True)
+            created = await self.service.create_room("Work", "codex", "two-partners", participants=["codex", "kimi"])
+            await self.manager.record_subscription_limit("kimi", self.manager.account_identity("kimi"))
+        room_id = created["room"]["id"]
+        self.assertEqual(self.manager.get("kimi")["availability"]["state"], "blocked")
+        self.service.user_continues(room_id, "codex")
+        self.assertEqual(self.manager.get("kimi")["availability"]["state"], "blocked")
+        with self.assertRaises(RoomError) as caught:
+            await self.service._guard_availability(["kimi"])
+        self.assertEqual(caught.exception.code, "agent_quota_exhausted")
+        self.service.user_continues(room_id, "all")
+        self.assertEqual(self.manager.get("kimi")["availability"]["state"], "unknown")
+        await self.service._guard_availability(["kimi"])
+
+    async def test_one_unreadable_login_does_not_stop_the_partners_that_can_work(self):
+        # Catches: the "kimi继续" that sat on "sending": one partner's login
+        # could not be read, and that refusal ended the continue for everyone
+        # (agent_quota_unconfirmed) before any partner was tried.
+        policy = {"mode": "autonomous", "quota_failover": True}
+        states = {"codex": ("blocked", "account_identity_unknown"), "claude": ("available", None)}
+        def get(identifier):
+            state, reason = states[identifier]
+            return {"availability": {"state": state, "reason": reason}}
+        with patch.object(self.service.partner_manager, "refresh_availability", new=AsyncMock()), \
+                patch.object(self.service.partner_manager, "get", side_effect=get):
+            self.assertEqual(await self.service._guard_continue_availability(["codex", "claude"], policy, True), ["codex"])
+            # What the host starts by itself still waits for the login.
+            with self.assertRaises(RoomError) as caught:
+                await self.service._guard_continue_availability(["codex", "claude"], policy, False)
+            self.assertEqual(caught.exception.code, "agent_quota_unconfirmed")
+            states["claude"] = ("blocked", "subscription_limit_reached")
+            with self.assertRaises(RoomError) as caught:
+                await self.service._guard_continue_availability(["codex", "claude"], policy, True)
+            self.assertEqual(caught.exception.code, "all_partners_quota_exhausted")
+            # Without failover the single refusal still names itself.
+            with self.assertRaises(RoomError) as caught:
+                await self.service._guard_continue_availability(["codex"], None, True)
+            self.assertEqual(caught.exception.code, "agent_quota_unconfirmed")
+
+    async def test_only_the_users_own_continue_lifts_holds(self):
+        # Catches: a partner's or the host's own message lifting quota holds,
+        # or a plain chat line doing so.
+        with patch.object(adapters, "account_status", new=AsyncMock(return_value=account(used=20))):
+            room_id = await self.room()
+        seen = []
+        with patch.object(self.service, "user_continues", side_effect=lambda *args: seen.append(args)):
+            for options in ({"intent": "continue"}, {"intent": "continue", "source": "mcp"}, {}):
+                try:
+                    await self.service.send_message(room_id, "go on", "codex", str(uuid4()), **options)
+                except RoomError:
+                    pass
+        self.assertEqual(seen, [(room_id, "codex")])
+
     async def test_classified_native_limit_binds_current_account_and_blocks_alias_next_dispatch(self):
         await self.service.shutdown()
         attempts = []
@@ -359,6 +453,22 @@ class QuotaHTTPTests(unittest.TestCase):
         self.service.request_availability_recheck.assert_awaited_once_with("claude")
         self.assertEqual(self.request("POST", "/api/mcp/partners/claude/availability/recheck", {},
             headers={"X-LAC-Instance": self.server.instance_id})[0], 403)
+
+
+    def test_the_continue_button_lifts_holds_before_the_room_is_asked_to_go_on(self):
+        # Catches: the 继续 button (not a typed message) still running into a
+        # quota hold the host only remembers.
+        room, run = str(uuid4()), str(uuid4())
+        order = []
+        self.service.user_continues = lambda *args: order.append(("lift",) + args)
+        async def recover(*args, **kwargs):
+            order.append(("recover", args[0]))
+            return {"room": {"id": room}}
+        self.service.recover_native = recover
+        code = self.request("POST", f"/api/rooms/{room}/recover-native",
+                               {"request_id": "continue-1", "run_id": run, "revision": 1, "digest": "a" * 64})[0]
+        self.assertEqual(code, 200)
+        self.assertEqual(order, [("lift", room), ("recover", room)])
 
 
 def kimi_account(key="kimi-user-1", *, five_hour_used=0, month_used=None):
@@ -416,6 +526,28 @@ class KimiMonthlyLimitTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.record_subscription_limit("kimi", self.manager.account_identity("kimi"))
         self.assertEqual(self.manager.get("kimi")["availability"]["state"], "blocked")
         self.assertEqual((await self.observe(kimi_account(month_used=40), "kimi"))["availability"]["state"], "available")
+
+    async def test_the_users_continue_drops_a_refusal_the_host_only_remembers(self):
+        # Catches: a refusal recorded days ago keeping the user's "kimi继续"
+        # from ever reaching Kimi, with no meter that could clear it. The
+        # record is the host's memory; a refusal that still holds comes back
+        # from Kimi's own next answer.
+        self.manager.add(id="kimi", name="Kimi Code", adapter="kimi")
+        await self.observe(kimi_account(), "kimi")
+        identity = self.manager.account_identity("kimi")
+        with patch.object(adapters, "account_status", new=AsyncMock(return_value=kimi_account())):
+            await self.manager.record_subscription_limit("kimi", identity)
+        self.assertEqual(self.manager.get("kimi")["availability"]["state"], "blocked")
+        self.assertIs(self.manager.lift_quota_hold("kimi"), True)
+        self.assertEqual(self.manager.get("kimi")["availability"]["state"], "unknown")
+        self.assertTrue(self.manager.get("kimi")["selectable"])
+        self.assertEqual(json.loads((self.root / "partners" / "quota-gates.json").read_text())["blocks"], {})
+        self.assertIs(self.manager.lift_quota_hold("kimi"), False)
+        restarted = PartnerManager(self.manager.root, self.base, clock=lambda: self.now)
+        self.assertEqual(restarted.get("kimi")["availability"]["state"], "unknown")
+        with patch.object(adapters, "account_status", new=AsyncMock(return_value=kimi_account())):
+            await self.manager.record_subscription_limit("kimi", identity)
+        self.assertEqual(self.manager.get("kimi")["availability"]["state"], "blocked")
 
     async def test_another_kimi_login_is_not_blocked_by_the_exhausted_one(self):
         self.manager.add(id="kimi", name="Kimi Code", adapter="kimi")
