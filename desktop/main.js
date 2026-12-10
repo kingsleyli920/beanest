@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, Menu, ipcMain, nativeTheme, powerSaveBlocker, shell } = require('electron');
+const { app, BrowserWindow, dialog, Menu, ipcMain, nativeTheme, powerMonitor, powerSaveBlocker, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const { mkdirSync, chmodSync, readFileSync, existsSync } = require('node:fs');
 const path = require('node:path');
@@ -8,6 +8,7 @@ const { parseServerUrl, stopOwnedChild } = require('./lifecycle');
 const { APP_NAME, DISPLAY_NAME, menuTemplate } = require('./menu');
 const { installProjectPicker } = require('./project-picker');
 const { createPowerGuard, readOwnedActivity } = require('./power-guard');
+const { INSTALLER_QUIT_FILE, consumeInstallerQuit, shouldQuit } = require('./quit-guard');
 const { createChatLocation } = require('./chat-location');
 const { installExternalPages } = require('./external-pages');
 const { strings, loadLocale, saveLocale, installLocale } = require('./locale');
@@ -16,6 +17,9 @@ const { parseInstallation, dataDirectoryName, runtimeDirectoryFor, serverLaunch 
 
 let serverProcess;
 let quitting = false;
+let quitCheck = null;
+let systemShuttingDown = false;
+let quitQuestion = null;
 let serverUrl;
 let mainWindow;
 let powerGuard;
@@ -196,6 +200,12 @@ app.whenReady().then(async () => {
     });
     installProjectPicker(ipcMain, dialog, () => mainWindow, () => serverUrl, () => currentLocale);
     installExternalPages(ipcMain, shell, () => mainWindow, () => serverUrl);
+    // macOS posts this for shutdown, restart and logout before asking apps to
+    // quit. Those quits never wait on the question below.
+    powerMonitor.on('shutdown', () => {
+      systemShuttingDown = true;
+      quitQuestion?.abort();
+    });
     await openWindow(await startRoomServer());
     powerGuard = createPowerGuard({ powerSaveBlocker, readStatus: readAutonomousStatus });
     powerGuard.start();
@@ -211,9 +221,30 @@ app.whenReady().then(async () => {
   }
 });
 
-app.on('before-quit', (event) => {
-  if (quitting) return;
-  event.preventDefault();
+// Asks on the main window as a sheet: a sheet can be dismissed when a
+// shutdown starts, while a window-less alert would block the main process.
+async function confirmQuitWithActiveWork() {
+  if ((!mainWindow || mainWindow.isDestroyed()) && serverUrl) await openWindow(serverUrl);
+  const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  if (window) {
+    if (window.isMinimized()) window.restore();
+    window.show();
+    if (process.platform === 'darwin') app.focus({ steal: true });
+  }
+  const copy = strings(currentLocale);
+  quitQuestion = new AbortController();
+  const options = { type: 'warning', title: copy.displayName, message: copy.quitActiveTitle,
+    detail: copy.quitActiveDetail, buttons: [copy.keepRunning, copy.quitAnyway],
+    defaultId: 0, cancelId: 0, noLink: true, signal: quitQuestion.signal };
+  try {
+    const { response } = await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options));
+    return response === 1;
+  } finally {
+    quitQuestion = null;
+  }
+}
+
+function stopServiceAndQuit() {
   quitting = true;
   powerGuard?.dispose();
   void stopOwnedChild(serverProcess).then(async (cleanup) => {
@@ -227,11 +258,28 @@ app.on('before-quit', (event) => {
       });
     }
   }).finally(() => app.quit());
+}
+
+app.on('before-quit', (event) => {
+  if (quitting) return;
+  event.preventDefault();
+  // A second Cmd-Q while the status is read or the question is open waits for it.
+  if (quitCheck) return;
+  quitCheck = shouldQuit({
+    systemShuttingDown: () => systemShuttingDown,
+    installerQuit: () => consumeInstallerQuit(path.join(dataPath, INSTALLER_QUIT_FILE)),
+    readStatus: readAutonomousStatus,
+    confirm: confirmQuitWithActiveWork,
+  }).catch(() => true).then((proceed) => {
+    quitCheck = null;
+    if (proceed) stopServiceAndQuit();
+  });
 });
 
 // Closing the window on a Mac leaves the app running, as Mac apps do: a task in
 // progress carries on instead of being stopped by a click on the close button.
-// Quit (Cmd-Q or the menu) still stops the service through before-quit.
+// Quit (Cmd-Q or the menu) still stops the service through before-quit, after
+// asking first when an autonomous task is running.
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });

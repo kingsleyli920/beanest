@@ -5,9 +5,11 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "install-macos.sh"
@@ -124,6 +126,45 @@ class InstallScriptTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("签名校验没通过", result.stderr.decode())
         self.assertFalse((self.applications / APP).exists())
+
+    def test_quitting_a_running_app_leaves_a_one_time_marker_naming_it(self):
+        # Catches: the installer stuck behind the "task in progress" question, the marker
+        # missing or readable by others at quit time, or one left behind afterwards.
+        self.assertEqual(self.install().returncode, 0)
+        executable = self.applications / APP / "Contents" / "MacOS" / "beanest"
+        running = subprocess.Popen(["/bin/sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done",
+                                    str(executable)], start_new_session=True)
+        self.addCleanup(lambda: running.poll() is None and os.killpg(running.pid, signal.SIGKILL))
+        data = self.root / "Library" / "Application Support" / "io.github.kingsleyli920.beanest"
+        data.mkdir(parents=True, mode=0o700)
+        stubs = self.root / "stubs"
+        stubs.mkdir()
+        seen = self.root / "seen"
+        # Never the real osascript: it would quit the Beanest installed on this Mac.
+        stub = stubs / "osascript"
+        stub.write_text(
+            "#!/bin/bash\n"
+            f"marker='{data}/installer-quit'\n"
+            f"printf '%s\\n' \"$*\" > '{seen}.args'\n"
+            f"[ -f \"$marker\" ] && cp \"$marker\" '{seen}' && stat -f %Lp \"$marker\" > '{seen}.mode'\n"
+            f"kill -TERM {running.pid}\n", encoding="utf-8")
+        stub.chmod(0o755)
+        deadline = time.monotonic() + 5
+        while subprocess.run(["pgrep", "-f", f"{self.applications / APP}/Contents/MacOS/"],
+                             capture_output=True).returncode != 0:
+            self.assertLess(time.monotonic(), deadline, "the fictional app never showed up in pgrep")
+            time.sleep(0.05)
+        started = time.monotonic()
+        result = self.install(arch="x64", PATH=f"{stubs}:/usr/bin:/bin:/usr/sbin:/sbin")
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(self.installed_label(), "fictional-x64")
+        self.assertEqual((self.root / "seen.args").read_text(encoding="utf-8"),
+                         '-e tell application id "io.github.kingsleyli920.beanest" to quit\n')
+        self.assertEqual(seen.read_text(encoding="utf-8").split(), [str(running.pid)])
+        self.assertEqual((self.root / "seen.mode").read_text(encoding="utf-8").strip(), "600")
+        self.assertFalse((data / "installer-quit").exists())
+        self.assertEqual([path.name for path in data.iterdir()], [])
 
 
 if __name__ == "__main__":
