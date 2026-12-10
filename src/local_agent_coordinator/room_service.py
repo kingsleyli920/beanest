@@ -4272,6 +4272,7 @@ class RoomService(RoomPromptMixin):
     def finish_outbox_submission(self, submission):
         if submission and "key" in submission:
             self._outbox_submissions.discard(submission["key"])
+            self.store.end_outbox_preparation(submission["request_id"])
 
     @staticmethod
     def _room_work_activity(snapshot, roles):

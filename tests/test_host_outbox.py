@@ -146,6 +146,53 @@ class HostOutboxHTTPTests(unittest.TestCase):
         self.assertEqual(self.exact(body["request_id"])[0]["delivery"]["state"], "received")
         self.assertEqual(self.retire(linked, "received")[0], 200)
 
+    def preparing(self, kind="message"):
+        room, _ = self.service.store.create_room("A room whose continue was preparing.", "claude", str(uuid4()))
+        body = ({"text": "kimi继续", "target": "claude", "request_id": str(uuid4())} if kind == "message" else
+                {"run_id": str(uuid4()), "revision": 1, "digest": "a" * 64, "request_id": str(uuid4()),
+                 "execution_policy": {"mode": "autonomous"}, "runtime_settings": {"permission": "full_access", "members": {}}})
+        body, item = self.stage(kind, room, body)
+        submission = self.service.begin_outbox_submission(self.scope, f"/api/rooms/{room}/" + ("messages" if kind == "message" else "native-handoff"),
+                                                          body, instance_id=self.server.instance_id)
+        self.assertIs(self.service.store.mark_outbox_preparation(body["request_id"]), True)
+        return body, item, submission
+
+    def test_a_continue_interrupted_while_preparing_can_be_sent_again_after_a_restart(self):
+        # Catches: quitting the app (or an update) while a continue was
+        # preparing private folders left the message "result unconfirmed" for
+        # good: the window could neither send it again nor withdraw it.
+        body, item, _ = self.preparing()
+        held, _ = self.exact(body["request_id"])
+        self.assertEqual((held["delivery"]["state"], held["delivery"]["can_send"]), ("in_flight", False))
+        self.restart()
+        again, _ = self.exact(body["request_id"])
+        self.assertEqual((again["delivery"]["state"], again["delivery"]["reason"]), ("staged", None))
+        self.assertIs(again["delivery"]["can_send"], True)
+        self.assertEqual(again["body"], body)
+        self.assertEqual(self.retire(item, "abandoned")[0], 200)
+
+    def test_a_continue_that_failed_after_preparing_is_not_left_unconfirmed(self):
+        # Catches: a continue refused after it had begun preparing (same
+        # service, still running) staying unconfirmed, where the window can
+        # neither retry nor drop it.
+        body, item, submission = self.preparing()
+        self.service.finish_outbox_submission(submission)
+        after, _ = self.exact(body["request_id"])
+        self.assertEqual((after["delivery"]["state"], after["delivery"]["can_send"], after["delivery"]["can_retire"]),
+                         ("staged", True, True))
+
+    def test_preparation_that_leaves_something_behind_stays_unconfirmed(self):
+        # Catches: the release above also reopening a handoff whose new room
+        # may already exist.
+        body, item, submission = self.preparing("native_handoff")
+        self.service.finish_outbox_submission(submission)
+        after, _ = self.exact(body["request_id"])
+        self.assertEqual((after["delivery"]["state"], after["delivery"]["reason"], after["delivery"]["can_send"]),
+                         ("unconfirmed", "outbox_preparation_unconfirmed", False))
+        self.restart()
+        later, _ = self.exact(body["request_id"])
+        self.assertEqual((later["delivery"]["state"], later["delivery"]["can_send"]), ("unconfirmed", False))
+
     def test_stage_then_stop_or_archive_supersedes_send_without_blocking_controls(self):
         room, _ = paging.RoomPagingHTTPTests.create(self)
         self.assertTrue(self.started.wait(3))

@@ -75,6 +75,11 @@ def checked_id(value: object) -> str:
         raise RoomError("room_not_found") from None
 
 
+# Outbox kinds whose "preparing" phase only builds private folders that are
+# thrown away unless the receipt commits with them.
+_DISCARDABLE_PREPARATION = frozenset({"message", "native_recovery"})
+
+
 class RoomStore:
     def __init__(self, path: Path, *, clock=time.time, agents: dict[str, str] | None = None,
                  agent_adapters=None, agent_bean_styles=None):
@@ -980,7 +985,15 @@ class RoomStore:
                 state, reason = "in_flight", None
             elif row["phase"] == "received":
                 state, reason = "unconfirmed", "outbox_receipt_unconfirmed"
-            elif row["phase"] == "preparing":
+            elif row["phase"] == "preparing" and (row["kind"] not in _DISCARDABLE_PREPARATION
+                                                  or instance_id is None or row["last_instance_id"] == instance_id):
+                # A continue that only prepared private folders is held here
+                # only while the service that began it may still be at it. A
+                # service that has since quit took that preparation with it:
+                # nothing of it is recorded without the receipt, so the
+                # request is staged again (below) and can be sent or
+                # withdrawn. It used to stay "unconfirmed" for good, with no
+                # way to do either.
                 state, reason = "unconfirmed", "outbox_preparation_unconfirmed"
             elif row["legacy_unknown"] or row["room_id"] is not None and row["source_seq"] is None:
                 state, reason = "unconfirmed", "outbox_legacy_unconfirmed"
@@ -1085,6 +1098,20 @@ class RoomStore:
         with self._connection(write=True) as db:
             return bool(db.execute("UPDATE user_outbox SET phase='preparing',updated_at=? WHERE request_key=? AND status='pending' AND phase!='received'",
                                    (self.clock(), key)).rowcount)
+
+    def end_outbox_preparation(self, request_id):
+        """The submission that marked preparation is over. With a receipt the
+        row is already received. Without one, a continue's preparation (the
+        private folders a partner would have received) was discarded or never
+        recorded, so the request is staged again, not left unconfirmed with
+        nothing the user can do. Preparation that leaves something behind
+        (a handoff's new room, a retry's stop) stays unconfirmed."""
+        key = hashlib.sha256(checked_text(request_id, 512).encode()).hexdigest()
+        with self._connection(write=True) as db:
+            return bool(db.execute("UPDATE user_outbox SET phase='precommit',updated_at=? WHERE request_key=? "
+                                   "AND status='pending' AND phase='preparing' AND kind IN (%s)"
+                                   % ",".join("?" * len(_DISCARDABLE_PREPARATION)),
+                                   (self.clock(), key, *sorted(_DISCARDABLE_PREPARATION))).rowcount)
 
     def outbox_received_ack(self, room_id, request_id):
         with self._connection() as db:
