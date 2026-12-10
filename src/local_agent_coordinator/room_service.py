@@ -127,6 +127,13 @@ def _auto_continue_delay(repeats):
 # can_recover_native while nothing it reads has visibly moved, for at most this
 # long. recover-native, automatic or not, always audits afresh before acting.
 _RECOVERY_DISPLAY_SECONDS = 30
+_RECOVERY_DISPLAY_MAX_SECONDS = 300
+# A display read is reused only when computing it took at least this long, so a
+# short room always reads afresh; then for ten times what it took, within these
+# bounds, so that reading one room costs the shared loop about a tenth of its time.
+_DISPLAY_REUSE_MIN_COST = 0.15
+_DISPLAY_REUSE_MIN_SECONDS = 10
+_DISPLAY_REUSE_MAX_SECONDS = 30
 
 
 _OUTBOX_ROUTES = {"create": None, "message": "messages", "run": "runs", "suggested": "runs", "accept": "accept",
@@ -519,6 +526,7 @@ class RoomService(RoomPromptMixin):
         self._handed = set()        # what a running call was already handed, so it is handed once
         self._stop_kinds = {}
         self._recovery_displays = {}
+        self._display_reads = {}
         self._signature_paths = {}
         self._late_cleanup_checks = {}
         self._task_leftovers = {}
@@ -2827,21 +2835,36 @@ class RoomService(RoomPromptMixin):
         any time, so this only decides what the button shows: recover-native
         and every other action call _snapshot without poll and audit afresh."""
         room_id = snapshot["room"]["id"]
-        key = self._recovery_display_key(snapshot, requirements, kind) if reuse else None
         now = self.clock()
         cached = self._recovery_displays.get(room_id)
-        if (reuse and cached is not None and cached[0] == key
-                and cached[1] <= now < cached[1] + _RECOVERY_DISPLAY_SECONDS):
+        fresh = reuse and cached is not None and cached[1] <= now < cached[1] + cached[5]
+        # The room's own records are compared on every poll. The key also walks
+        # every file each partner holds; where that walk was itself slow (a
+        # large project), it is repeated only with the audit, and a change
+        # inside a tree shows at the expiry, as the rest the key cannot see.
+        records = self._recovery_display_key(snapshot, requirements, kind, trees=False) if reuse else None
+        if fresh and cached[3] == records and cached[4] >= _DISPLAY_REUSE_MIN_COST:
+            return cached[2]
+        started = time.perf_counter()
+        key = self._recovery_display_key(snapshot, requirements, kind) if reuse else None
+        walk = time.perf_counter() - started
+        if fresh and cached[0] == key:
+            self._recovery_displays[room_id] = (key, cached[1], cached[2], records, walk, cached[5])
             return cached[2]
         try:
             outcome = (audit(), None)
         except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError) as error:
             outcome = (None, error.code)
         if reuse:
-            self._recovery_displays[room_id] = (key, now, outcome)
+            # An audit that took seconds (it reads every private tree) is kept
+            # for ten times as long as it took, so showing one button never
+            # costs the shared loop more than about a tenth of its time.
+            spent = time.perf_counter() - started
+            self._recovery_displays[room_id] = (key, now, outcome, records, walk, min(
+                _RECOVERY_DISPLAY_MAX_SECONDS, max(_RECOVERY_DISPLAY_SECONDS, 10 * spent)))
         return outcome
 
-    def _recovery_display_key(self, snapshot, requirements, kind):
+    def _recovery_display_key(self, snapshot, requirements, kind, *, trees=True):
         """What a recovery audit reads, taken before it runs: the room's
         records (requirements, members, jobs, calls, run binding, latest event),
         the shared head, each private tree's stored state and stat signature,
@@ -2860,9 +2883,9 @@ class RoomService(RoomPromptMixin):
             evidence += sorted(entry.path for entry in os.scandir(receipts))
         except OSError:
             pass
-        trees = []
-        session_homes = self.store.native_session_homes(room_id) if sessions else {}
-        for provider, raw in self.store.native_workspace_rows(room_id):
+        walk, trees = trees, []
+        session_homes = self.store.native_session_homes(room_id) if sessions and walk else {}
+        for provider, raw in self.store.native_workspace_rows(room_id) if walk else ():
             stored = hashlib.sha256(raw.encode("utf-8", "surrogateescape")).hexdigest()
             paths = self._signature_paths.get((room_id, provider, stored))
             if paths is None:
@@ -2897,7 +2920,7 @@ class RoomService(RoomPromptMixin):
                    "team": [team.get("phase"), team.get("stop_reason")],
                    "objective": [(snapshot.get("objective") or {}).get(key) for key in ("id", "status", "stop_reason")],
                    "project": [project.get("available"), project.get("revision"), project.get("snapshot_sha256")],
-                   "trees": trees, "evidence": native_workspace.tree_signature(evidence)}
+                   "trees": trees, "evidence": native_workspace.tree_signature(evidence) if walk else None}
         return hashlib.sha256(json.dumps(records, sort_keys=True, default=str).encode()).hexdigest()
 
     def _audit_native_recovery(self, snapshot, receivers=None, *, fresh_quota=False, generic=False):
@@ -4180,20 +4203,23 @@ class RoomService(RoomPromptMixin):
                 continue
             reason = self._room_lifecycle_reason(room["id"])
             room.update(lifecycle_can_change=reason is None, lifecycle_blocked_reason=reason)
-            snapshot = None
-            if room.get("collaboration"):
-                snapshot = self._snapshot(room["id"], list_view=True)
-                room["outcome_state"] = snapshot["collaboration"]["outcome"]["state"]
-                room["stop_kind"] = self._listed_stop_kind(snapshot)
+            def listed(room_id=room["id"], collaborates=bool(room.get("collaboration"))):
+                if not collaborates:
+                    return {"work_activity": self._room_work_activity(self.store.snapshot(room_id, events=False),
+                                                                      self.store.job_roles(room_id))}
+                snapshot = self._snapshot(room_id, list_view=True)
+                fields = {"outcome_state": snapshot["collaboration"]["outcome"]["state"],
+                          "stop_kind": self._listed_stop_kind(snapshot)}
                 if snapshot.get("objective"):
-                    room["objective_status"] = snapshot["objective"]["status"]
+                    fields["objective_status"] = snapshot["objective"]["status"]
                     # Without these the list took a pause still finishing its call for a stopped room.
-                    room["objective_pause_requested"] = snapshot["objective"]["pause_requested"]
-                    room["objective_resume_requested"] = snapshot["objective"]["resume_requested"]
-                    room["objective_id"] = snapshot["objective"]["id"]
-                    room["objective_goal"] = snapshot["objective"]["original_goal"]
-            room["work_activity"] = (snapshot["room"]["work_activity"] if snapshot else
-                self._room_work_activity(self.store.snapshot(room["id"], events=False), self.store.job_roles(room["id"])))
+                    fields["objective_pause_requested"] = snapshot["objective"]["pause_requested"]
+                    fields["objective_resume_requested"] = snapshot["objective"]["resume_requested"]
+                    fields["objective_id"] = snapshot["objective"]["id"]
+                    fields["objective_goal"] = snapshot["objective"]["original_goal"]
+                fields["work_activity"] = snapshot["room"]["work_activity"]
+                return fields
+            room.update(self._display_read("listed", room["id"], listed)[0])
         result["lifecycle_operations"] = self.store.lifecycle_operations()
         return room_projection.compact_rooms(result) if compact else result
 
@@ -4243,12 +4269,60 @@ class RoomService(RoomPromptMixin):
                 "state": ("aligned" if aligned else "different") if known else "unavailable",
                 "canonical": canonical, "private": private}
 
+    def display_changed(self, room_id=None):
+        """Something acted on a room (or, with no room, on anything): the next
+        display read computes afresh."""
+        if room_id is None:
+            self._display_reads.clear()
+        else:
+            for key in [key for key in self._display_reads if key[1] == room_id]:
+                del self._display_reads[key]
+
+    def _display_read(self, name, room_id, compute):
+        """A display read of a long room, reused while the room stands still.
+
+        The window polls every few seconds, and a long room's state takes
+        seconds to project on the one loop every request shares, so polling
+        alone kept the service too busy to take a message. An answer is reused
+        only when it was slow to compute, nothing but a call's progress stream
+        has been written to the room since, no request has acted on anything,
+        and it is still young. What none of those can see (the clock, a
+        partner's availability, files a partner edits) shows when it expires.
+        Actions never read through here."""
+        version = self.store.structural_versions.get(room_id, 0)
+        cached = self._display_reads.get((name, room_id))
+        now = time.monotonic()
+        if cached is not None and cached[0] == version and now < cached[1]:
+            return cached[2], True
+        started = time.perf_counter()
+        value = compute()
+        cost = time.perf_counter() - started
+        if cost >= _DISPLAY_REUSE_MIN_COST:
+            if len(self._display_reads) >= 64:
+                self._display_reads.clear()
+            # Read the version again: computing may itself have recorded something.
+            self._display_reads[(name, room_id)] = (
+                self.store.structural_versions.get(room_id, 0),
+                time.monotonic() + min(_DISPLAY_REUSE_MAX_SECONDS, max(_DISPLAY_REUSE_MIN_SECONDS, 10 * cost)), value)
+        else:
+            self._display_reads.pop((name, room_id), None)
+        return value, False
+
     async def read_room_state(self, room_id):
         self._available()
-        snapshot = self._snapshot(room_id, poll=True, metadata_only=True)
-        # However long the room has run, its state is returned whole: a size
-        # limit here would leave a long room impossible to open.
-        return room_projection.room_state(snapshot, self.store.job_roles(room_id), self._native_permission)
+        def compute():
+            snapshot = self._snapshot(room_id, poll=True, metadata_only=True)
+            # However long the room has run, its state is returned whole: a size
+            # limit here would leave a long room impossible to open.
+            return room_projection.room_state(snapshot, self.store.job_roles(room_id), self._native_permission)
+        state, reused = self._display_read("state", room_id, compute)
+        if reused:
+            # The timeline is read separately and stays live: point the window
+            # at the newest event so a call's progress keeps arriving.
+            latest = self.store.latest_seq(room_id)
+            if latest > state["through_seq"]:
+                state = {**state, "through_seq": latest}
+        return state
 
     async def read_room_events(self, room_id, **cursor):
         if self._closed:

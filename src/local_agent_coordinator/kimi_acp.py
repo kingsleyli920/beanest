@@ -303,6 +303,41 @@ def failed_turn_diagnostic(path, initial):
         return None
 
 
+def failed_turn_message(path, initial):
+    """What Kimi itself said when this call's turn failed, or None.
+
+    The user reads it in the room as Kimi's own message, as they would in
+    Kimi's terminal: "your subscription does not have access" tells them what
+    to do, where an error code only tells them something went wrong.
+    """
+    identity, offset = initial
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or identity is not None and identity != (info.st_dev, info.st_ino)
+                    or info.st_size < offset):
+                return None
+            stream.seek(offset)
+            message = None
+            while raw := stream.readline():
+                if not raw.endswith(b"\n") or b'"turn.ended"' not in raw:
+                    continue
+                row = adapters._strict_json(raw)
+                if (isinstance(row, dict) and row.get("type") == "turn.ended" and row.get("agentId") in {None, "main"}
+                        and row.get("reason") == "failed" and isinstance(row.get("error"), dict)):
+                    error = row["error"]
+                    if error.get("code") == "compaction.failed" and isinstance(error.get("cause"), dict):
+                        error = error["cause"]
+                    message = error.get("message")
+        if not isinstance(message, str):
+            return None
+        message = " ".join("".join(character if character.isprintable() else " " for character in message).split())
+        return message[:1000] or None
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return None
+
+
 def turn_usage(path, initial):
     """Token counts of this call's newly appended records, or None when unknown.
 
@@ -561,7 +596,7 @@ class _KimiTurn:
     def __init__(self, cwd, *, model, effort, permission, updates, progress_file, sandbox):
         self.cwd, self.model, self.effort, self.permission = cwd, model, effort, permission
         self.updates, self.progress_file, self.sandbox = updates, progress_file, sandbox
-        self.path, self.before, self.usage = None, None, None
+        self.path, self.before, self.usage, self.said = None, None, None, None
 
     async def launch(self):
         return await start(self.cwd, on_update=self.updates, permission=self.permission,
@@ -596,6 +631,7 @@ class _KimiTurn:
                 diagnostic = safe_failure_diagnostic({**diagnostic, **wire_failure})
         if prompt_sent and self.path is not None and self.before is not None:
             self.usage = turn_usage(self.path, self.before)
+            self.said = failed_turn_message(self.path, self.before)
         if diagnostic is not None and diagnostic.get("reason") == "provider_quota_exhausted" and result["status"] == "failed":
             result["failure_code"] = "subscription_limit_reached"
         return diagnostic
@@ -611,6 +647,9 @@ class _KimiTurn:
 
     def finish(self, result):
         result["usage"] = self.usage
+        # A turn Kimi refused has no answer; what it said instead is its message.
+        if result["status"] == "failed" and not result.get("text") and self.said:
+            result["text"] = self.said
 
 
 async def invoke_native(prompt, cwd, session_id=None, timeout=None, *, permission="plan",

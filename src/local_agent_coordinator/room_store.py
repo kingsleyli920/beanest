@@ -25,6 +25,9 @@ from .room_contract import RoomError, checked_message, checked_text  # re-export
 from .message_choices import choice_fields
 
 PROJECT_MODES = ("python_artifacts", "python_sandbox", "project_files", "project_folder", "text_artifacts", "native_project")
+# What a running call streams while it works. These arrive many times a minute
+# and change no job, task or objective, so they do not make a room's state stale.
+STREAM_EVENT_KINDS = frozenset({"native_tool_activity", "native_progress_status"})
 from .stop_policy import continues_automatically, OWN_RECOVERY
 from .native_outcome import NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, FORMAT_ERRORS, completed_execution
 NATIVE_PARTIAL_RECOVERY_ERRORS = NATIVE_RECOVERY_ERRORS | {"cli_nonzero_exit", "native_side_effects_unconfirmed"}
@@ -99,6 +102,9 @@ class RoomStore:
         # Decoded timelines by room. Events are append-only and writers are
         # serialized, so each poll only decodes rows newer than the cache.
         self._timelines = OrderedDict()
+        # Bumped by every event that is not a call's progress stream; display reads
+        # reuse their last answer while a room's count stands (see RoomService._display_read).
+        self.structural_versions = {}
         self._timelines_lock = threading.Lock()
         self._kind_events = OrderedDict()
         if not Path(path).is_absolute():
@@ -450,6 +456,8 @@ class RoomStore:
         # The task list is ordered by last activity; archiving or restoring a task is not activity.
         if kind != "room_lifecycle":
             db.execute("UPDATE rooms SET updated_at=? WHERE id=?", (self.clock(), room_id))
+        if kind not in STREAM_EVENT_KINDS:
+            self.structural_versions[room_id] = self.structural_versions.get(room_id, 0) + 1
 
     def _record_native_cache_miss(self, db, job, session_id, usage, team_context):
         """Note a resumed Claude call that rewrote its whole context with nothing read.
@@ -1724,6 +1732,10 @@ class RoomStore:
                 raise RoomError("text_reference_conflict")
             return {"room_id": room_id, **reference, "text": text, "characters": len(text),
                     "utf8_bytes": len(text.encode("utf-8")), "truncated": False}
+
+    def latest_seq(self, room_id):
+        with self._connection() as db:
+            return db.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE room_id=?", (room_id,)).fetchone()[0]
 
     def read_events(self, room_id, *, before_seq=None, after_seq=None, through_seq=None, limit=None, max_bytes=None):
         from .room_projection import EVENT_DEFAULT_BYTES, EVENT_DEFAULT_LIMIT, EVENT_MAX_BYTES, EVENT_MAX_LIMIT, wire_bytes
@@ -6352,7 +6364,25 @@ class RoomStore:
             # room can release it: two 九烛 rooms quit mid-call sat paused that way.
             self._team.objectives.settle_pause(db, room["id"])
 
+    def refresh_statistics(self):
+        """Tell the query planner how the tables are spread.
+
+        Nearly every read filters events by room and kind. With no statistics
+        the planner walks a room's whole timeline in order for those, reading
+        each event's JSON: on a long room that made one lifecycle check take
+        a third of a second, hundreds of times a minute. A failure here costs
+        only speed, so it never stops the service starting."""
+        try:
+            db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+            try:
+                db.execute("ANALYZE")
+            finally:
+                db.close()
+        except sqlite3.Error:
+            pass
+
     def recover(self):
+        self.refresh_statistics()
         with self._connection(write=True) as db:
             rooms = db.execute("SELECT DISTINCT room_id FROM jobs WHERE status IN ('queued','working') "
                                "UNION SELECT room_id FROM executions WHERE status IN ('queued','working')").fetchall()
