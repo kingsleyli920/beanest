@@ -146,6 +146,43 @@ class FolderDisplayHTTPTests(unittest.TestCase):
         self.assertEqual(raw["project"]["snapshot_sha256"], expected_digest)
         self.assertEqual(self.calls, [])
 
+    def test_an_action_snapshot_rechecks_every_file_without_holding_their_text(self):
+        # Catches an action snapshot keeping every file's text: in the 九烛 room
+        # that was ~400M characters held at once, leaving the service at ~1.8 GB.
+        # It must still re-read and hash-check each file on every action.
+        room_id, project, content = self.large_project()
+        expected_digest = project_digest(project.snapshot())
+        raw = project._raw
+        held, reads = [], []
+
+        def tracked(blobs, entry):
+            value = raw(blobs, entry)
+            reads.append(entry["path"])
+            held.append(len(value))
+            return value
+
+        for attempt in range(2):
+            reads.clear()
+            with patch.object(project, "_raw", side_effect=tracked):
+                action = self.service._snapshot(room_id)
+            self.assertIn("report.txt", reads, f"action {attempt} rechecked the stored file")
+            self.assertNotIn("content", action["project"]["files"][0])
+            self.assertTrue(action["project"]["files"][0]["content_available"])
+            self.assertEqual(action["project"]["snapshot_sha256"], expected_digest)
+            self.assertEqual(action["current_run"]["digest"] if action.get("current_run") else expected_digest, expected_digest)
+        self.assertLessEqual(max(held), len(content.encode("utf-8")), "one file at a time")
+        blob = next(path for path in self.root.rglob("*") if path.is_file() and path.parent.name == "blobs"
+                    and path.stat().st_size == len(content.encode("utf-8")))
+        blob.chmod(0o600)
+        blob.write_bytes(blob.read_bytes()[:-1] + b"X")
+        with self.assertRaises(Exception):
+            project.verified_metadata_snapshot()
+        self.assertIs(self.service._snapshot(room_id)["project"]["available"], False,
+                      "an action never trusts changed bytes")
+        code, legacy, _ = self.request("GET", f"/api/rooms/{room_id}")
+        self.assertEqual(code, 200, legacy)
+        self.assertIs(legacy["project"]["available"], False, "nor does the legacy full read")
+
     def test_cold_code_status_uses_only_fresh_metadata_while_binding_keeps_full_read(self):
         room_id, project, _ = self.large_project()
         original = self.service._code_status_context(room_id)
