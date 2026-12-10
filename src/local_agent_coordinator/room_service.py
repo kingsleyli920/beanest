@@ -3001,6 +3001,7 @@ class RoomService(RoomPromptMixin):
         from .kimi_acp import ACPError, session_wire
         room_id = snapshot["room"]["id"]
         run, project, team = snapshot["current_run"], snapshot.get("project") or {}, snapshot.get("team") or {}
+        from . import folder_workspace
         records = [requirements, snapshot["native_executions"], snapshot["members"]]
         named = sorted({name for name in _field_strings(requirements, {"write_paths", "paths"}) if name})
         sessions = sorted({name for name in _field_strings(records, {"session_id"}) if name})
@@ -3037,7 +3038,10 @@ class RoomService(RoomPromptMixin):
                     evidence.append(str(session_wire(root, session, **({"home": home} if home else {}))))
                 except ACPError:  # Not a Kimi session ID: no wire to watch.
                     pass
+        # "excluded": the audit also depends on which directories a private
+        # tree leaves out; an outcome judged under other rules is not this one.
         records = {"kind": kind, "requirements": requirements, "calls": snapshot["native_executions"],
+                   "excluded": sorted(folder_workspace._EXCLUDED_DIRS),
                    "members": [[member[key] for key in ("id", "status", "session_id", "identity_uncertain")]
                                for member in snapshot["members"]],
                    "jobs": [[job["id"], job["status"], job["error"]] for job in snapshot["jobs"]],
