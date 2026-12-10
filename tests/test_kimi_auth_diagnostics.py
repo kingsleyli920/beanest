@@ -89,6 +89,7 @@ class KimiAuthDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         result=await self.invoke()
         self.assertEqual(result['status'],'failed')
         self.assertEqual(result['text'],said)
+        self.assertEqual(result['provider_said'],said)
         self.assertEqual(result['native_execution']['failure_diagnostic']['reason'],'provider_auth_error')
         self.assertNotIn(fixture.PRIVATE,json.dumps(result))
 

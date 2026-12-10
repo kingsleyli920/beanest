@@ -7356,6 +7356,11 @@ class RoomService(RoomPromptMixin):
             if native and code == "subscription_limit_reached" and observation.get("side_effects_possible"):
                 code = "native_side_effects_unconfirmed"
             code = code if isinstance(code, str) and code in _FAILURES else "provider_failed"
+            if not text and isinstance(result.get("provider_said"), str):
+                # What the partner's provider said when it refused ("your
+                # subscription does not have access"): shown as the partner's
+                # own message, as it would be in the partner's terminal.
+                text = _visible(result["provider_said"])[:1000]
             # The session was confirmed above; outside a native project the
             # failure leaves the outcome open, not who the partner is.
             self.store.finish_job(job["id"], session_id=identity, message=text, usage=usage,

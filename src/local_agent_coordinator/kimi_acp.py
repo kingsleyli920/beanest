@@ -648,8 +648,13 @@ class _KimiTurn:
     def finish(self, result):
         result["usage"] = self.usage
         # A turn Kimi refused has no answer; what it said instead is its message.
-        if result["status"] == "failed" and not result.get("text") and self.said:
-            result["text"] = self.said
+        if result["status"] == "failed" and self.said:
+            # Kimi's own words about why it refused, apart from any model
+            # output: the room shows them even where a failed call's text is
+            # otherwise dropped (a team task's half-written reply).
+            result["provider_said"] = self.said
+            if not result.get("text"):
+                result["text"] = self.said
 
 
 async def invoke_native(prompt, cwd, session_id=None, timeout=None, *, permission="plan",

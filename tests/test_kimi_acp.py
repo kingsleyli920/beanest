@@ -280,7 +280,9 @@ class KimiACPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["status"], result.get("failure_code")), ("failed", code))
         self.assertTrue(result["cleanup_confirmed"])
         self.assertTrue(result["native_execution"]["cleanup_confirmed"])
-        self.assertNotIn(PRIVATE, json.dumps(result))
+        # Changed 2026-12-09: what the provider said when it refused is carried in provider_said, so the
+        # room can show it as the partner's own message; nothing else in the result may contain it.
+        self.assertNotIn(PRIVATE, json.dumps({key: value for key, value in result.items() if key != "provider_said"}))
 
     async def test_completed_exact_turn_schema_tools_and_opaque_session(self):
         for new_shape in (False, True):

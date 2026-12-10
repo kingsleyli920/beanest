@@ -205,6 +205,9 @@ if __name__ == '__main__':
     unittest.main()
 
 
+SAID = 'Your current subscription does not have access to Kimi Code right now. Upgrade your plan.'
+
+
 class AccountRefusalFixture(OutcomeFixture):
     """Kimi's work call is refused by its own account every time (an expired
     subscription answers 403), as the wire diagnostic records it."""
@@ -212,6 +215,7 @@ class AccountRefusalFixture(OutcomeFixture):
         result = await super().invoke(agent, prompt, cwd, session_id=session_id, **options)
         if self.results and self.results[-1]['result'] is result and self.results[-1]['selected']:
             result['failure_code'] = 'native_provider_error'
+            result['provider_said'] = SAID
             result['native_execution']['failure_diagnostic'] = {
                 'phase': 'prompt', 'reason': 'provider_auth_error', 'http_status': 403, 'prompt_sent': True}
         return result
@@ -238,6 +242,11 @@ class AccountRefusalTests(unittest.TestCase):
         value = self.stopped(fixture)
         self.assertEqual(value['team']['stop_reason'], 'native_provider_error')
         self.assertIsNone(value['stop_kind'])
+        # Catches: the refusal reaching the room as a bare code. In the real
+        # room the failed team call's text was dropped, so nothing said why.
+        said = [event for event in value['events'] if event['kind'] == 'message' and event.get('text') == SAID]
+        self.assertEqual([(event['sender'], event.get('job_id')) for event in said],
+                         [('kimi', fixture.results[-1]['job_id'])])
         calls = len(fixture.calls)
         # The watchdog's own step, as it runs every few seconds: it must not
         # even note this stop as one to continue.

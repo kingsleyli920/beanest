@@ -31,7 +31,10 @@ class KimiQuotaFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(observation['cleanup_confirmed'])
         self.assertEqual(observation['failure_diagnostic']['reason'],'provider_quota_exhausted')
         self.assertEqual(sum(row.get('method')=='session/prompt' for row in self.trace()),1)
-        self.assertNotIn(fixture.PRIVATE,json.dumps(result))
+        # Changed 2026-12-09: what the provider said when it refused is carried in provider_said, so the
+        # room can show it as the partner's own message; nothing else in the result may contain it.
+        self.assertEqual(result['provider_said'],fixture.PRIVATE)
+        self.assertNotIn(fixture.PRIVATE,json.dumps({key:value for key,value in result.items() if key!='provider_said'}))
 
     async def test_quota_failure_wrapped_by_automatic_compaction_is_exhausted_quota(self):
         # Catches: Kimi 2.x reports a 5-hour limit hit during auto compaction as
@@ -54,7 +57,10 @@ class KimiQuotaFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((diagnostic['phase'],diagnostic['reason'],diagnostic['http_status']),
                          ('compaction','provider_quota_exhausted',429))
         self.assertEqual(sum(row.get('method')=='session/prompt' for row in self.trace()),1)
-        self.assertNotIn(fixture.PRIVATE,json.dumps(result))
+        # Changed 2026-12-09: what the provider said when it refused is carried in provider_said, so the
+        # room can show it as the partner's own message; nothing else in the result may contain it.
+        self.assertEqual(result['provider_said'],fixture.PRIVATE)
+        self.assertNotIn(fixture.PRIVATE,json.dumps({key:value for key,value in result.items() if key!='provider_said'}))
 
     async def test_other_429_wrong_status_or_retryable_failure_is_not_exhausted_quota(self):
         for name,status,retryable in [('APIProviderRateLimitError',429,True),('APIStatusError',429,False),

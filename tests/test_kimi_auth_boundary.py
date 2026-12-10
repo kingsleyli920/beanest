@@ -72,7 +72,8 @@ class KimiAuthBoundaryTests(unittest.IsolatedAsyncioTestCase):
         # room retried for hours. What Kimi said is now the failed call's text, as in Kimi's
         # terminal; the diagnostic, the receipt and the request id still never carry it.
         self.assertEqual(result['text'], PRIVATE)
-        self.assertNotIn(PRIVATE, json.dumps({key: value for key, value in result.items() if key != 'text'}))
+        self.assertEqual(result['provider_said'], PRIVATE)
+        self.assertNotIn(PRIVATE, json.dumps({key: value for key, value in result.items() if key not in {'text', 'provider_said'}}))
         self.assertNotIn('FICTIONAL_REQUEST_ID_NEVER_EXPOSE', json.dumps(result))
 
     async def test_pre_prompt_auth_failure_never_submits_model_work(self):
