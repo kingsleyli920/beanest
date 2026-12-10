@@ -261,6 +261,36 @@ class AccountRefusalTests(unittest.TestCase):
         listed = next(room for room in fixture.request('GET', '/api/rooms')[1]['rooms'] if room['id'] == value['room']['id'])
         self.assertIsNone(listed['stop_kind'])
 
+    def test_a_continue_refused_because_nobody_has_quota_reads_as_waiting_for_quota(self):
+        # Catches: every partner out of quota, the host's own continue turned
+        # away once a minute, and the room still saying "about to continue,
+        # nothing for you to do" for hours. The refusal itself is injected
+        # here; the real quota guard that raises it is covered in
+        # test_quota_gate.
+        fixture = OutcomeFixture({'native_case': 'nonzero'}, bad_phase='work', repeated=True)
+        self.addCleanup(fixture.close)
+        pressed = []
+        async def refused(*args, **kwargs):
+            pressed.append(args[1])
+            raise room_service.RoomError('all_partners_quota_exhausted')
+        fixture.service._send_natural_action = refused
+        fixture.release_peer.set()
+        fixture.create()
+        value = fixture.wait(lambda item: item.get('stop_kind') == 'quota_wait')
+        self.assertEqual(len(pressed), 1)
+        self.assertNotIn('auto_continue', value)
+        self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in value['events']), 0)
+        room_id = value['room']['id']
+        listed = next(room for room in fixture.request('GET', '/api/rooms')[1]['rooms'] if room['id'] == room_id)
+        self.assertEqual(listed['stop_kind'], 'quota_wait')
+        # The next try waits as long as a quota recheck, not one minute.
+        service = fixture.service
+        fixture.wait(lambda item: service._auto_continues[room_id]['task'].done() if service._auto_continues[room_id]['task'] else True)
+        service._schedule_auto_continue(room_id, service.store.snapshot(room_id, events=False))
+        state = dict(service._auto_continues[room_id])
+        self.assertEqual((state['refused'], state['delay']), ('all_partners_quota_exhausted', 300))
+        self.assertEqual(len(pressed), 1)
+
     def test_the_same_stop_without_an_account_refusal_is_still_continued(self):
         # Catches: the rule above swallowing ordinary provider errors, which a
         # second try usually passes.

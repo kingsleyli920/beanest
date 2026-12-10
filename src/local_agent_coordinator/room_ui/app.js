@@ -4502,7 +4502,7 @@ function sidebarObjectiveLabel(room) {
   // A finished read-only discussion is "讨论已结束" in the list too, as on its card and partner cards.
   if (room.objective_status === 'complete' && (open ? isReadOnlyDiscussion(open) : room.work_mode === 'plan')) return open ? readOnlyLabel(open, true) : t("讨论已结束");
   const stop = roomStopKind(room);
-  if (stop) return stop === 'quota_wait' ? t("等额度恢复") : t("马上自动继续");
+  if (stop) return stop === 'quota_wait' ? t("等额度恢复") : autoResumeLabel(open);
   if (room.objective_status !== 'paused') return objectiveRoomLabels[room.objective_status];
   if ((open?.objective ? open.objective.resume_requested : room.objective_resume_requested) === true) return objectiveRoomLabels.running;
   const activity = roomWorkActivity(room);
@@ -4566,11 +4566,28 @@ function hostResultInterruptionMessage(snapshot) {
   const action = boundPlatformDisplayText(outcome?.next_action, outcome?.next_action_i18n);
   return reason && action ? [reason, action].join(interfaceWordSpace()) : t(hostResultInterruptionText);
 }
+// "Right away" only the first time: once the same stop has been continued, the next try is minutes away.
+function autoResumeLabel(snapshot = state.snapshot) {
+  return Number(snapshot?.auto_continue?.repeats) > 0 ? t("稍后自动再试") : t("马上自动继续");
+}
+// A room that resumes by itself resumes with the partners that can work. One that is out of quota, or that
+// left this objective, does not "continue right away": its card says what it is waiting for.
+function memberStopLabel(id, objective, retired) {
+  const resume = state.snapshot && Object.hasOwn(state.snapshot, 'stop_kind') ? state.snapshot.stop_kind : null;
+  if (['auto', 'quota_wait'].includes(resume) && ['stopped', 'interrupted', 'needs_user'].includes(objective.status)) {
+    if (waitsOnUser(id)) return t("等你处理");
+    const info = availabilityInfo(id);
+    if (['agent_quota_exhausted', 'subscription_limit_reached'].includes(retired?.reason)
+      || info.blocked && ['subscription_limit_reached', 'quota_exhausted', 'spend_cap_reached'].includes(info.value?.reason)) return t("等额度恢复");
+    if (retired?.cleanup_confirmed === true) return t("本轮暂不参与");
+  }
+  return objectiveLabel(objective);
+}
 function objectiveLabel(objective) {
   // A stop the service resumes by itself is titled like the card at the top, never as a plain stop.
   const resume = state.snapshot && Object.hasOwn(state.snapshot, 'stop_kind') ? state.snapshot.stop_kind : null;
   if (['stopped', 'interrupted', 'needs_user'].includes(objective.status) && resume === 'quota_wait') return t("等额度恢复");
-  if (['stopped', 'interrupted', 'needs_user'].includes(objective.status) && resume === 'auto') return t("马上自动继续");
+  if (['stopped', 'interrupted', 'needs_user'].includes(objective.status) && resume === 'auto') return autoResumeLabel();
   if (hostResultInterruption(objective)) return t("处理遇到技术问题"); if (idleReadOnlyDiscussion()) return readOnlyLabel(); if (objective.status === 'complete' && isReadOnlyDiscussion()) return readOnlyLabel(state.snapshot, true); return pauseCancelled(objective) ? objectiveLabels.running : objective.status === 'paused' && objective.pause_requested === true ? t("正在暂停，等待当前处理结束") : objectiveLabels[objective.status]; }
 function currentObjective(snapshot = state.snapshot) {
   const objective = snapshot?.objective;
@@ -5045,7 +5062,7 @@ function renderCollaboration(snapshot) {
   const resumeKind = Object.hasOwn(snapshot, 'stop_kind') && ['auto', 'quota_wait'].includes(snapshot.stop_kind) ? snapshot.stop_kind : null;
   // The stop line under the title already says why and what happens next; the generic stop text would contradict it.
   const reason = discussionIdle ? readOnlyBuild(snapshot) ? t("现在是只读权限，伙伴只能看不能改。要改文件，在“设置”里把权限换成 {p0}。", { p0: writablePermissionName(snapshot) })
-    : t("现在没在做事。可以接着讨论，或切到“动手”开工。已有成果和改动都在。") : resumeKind ? resumeKind === 'auto' ? t("几秒后自动继续，不用你操作。") : ''
+    : t("现在没在做事。可以接着讨论，或切到“动手”开工。已有成果和改动都在。") : resumeKind ? resumeKind === 'auto' && !(Number(snapshot?.auto_continue?.repeats) > 0) ? t("几秒后自动继续，不用你操作。") : ''
     : singlePartner && Object.hasOwn(singlePartnerReasons, outcomeState) ? singlePartnerReasons[outcomeState] : outcome.reason;
   const accepted = Number.isFinite(snapshot.current_run?.accepted_at);
   const technicalInterruption = hostResultInterruption(objective);
@@ -5554,7 +5571,7 @@ function memberActivity(snapshot, member) {
   }
   else if (!job && objective && ['stopped', 'interrupted', 'needs_user'].includes(objective.status)) {
     status = objective.status === 'needs_user' ? 'needs_user' : objective.status;
-    label = objectiveLabel(objective); task = hostResultInterruption(objective) ? hostResultInterruptionMessage(snapshot) : objective.stop_reason ? stopReasonMessage(objective.stop_reason)
+    label = memberStopLabel(id, objective, retired); task = hostResultInterruption(objective) ? hostResultInterruptionMessage(snapshot) : objective.stop_reason ? stopReasonMessage(objective.stop_reason)
       : objective.next_step?.question || t("当前进度已保留，请查看下一步与任务记录。");
   } else if (!job && objective?.status === 'complete') { label = isReadOnlyDiscussion(snapshot) ? readOnlyLabel(snapshot, true) : Number.isFinite(snapshot.current_run?.accepted_at) ? t("目标已确认完成") : t("目标已交付"); task = readOnlyBuild(snapshot)
     ? t("现在是只读权限，伙伴只能看不能改。要改文件，在“设置”里把权限换成 {p0}。", { p0: writablePermissionName(snapshot) })

@@ -98,6 +98,10 @@ def _visible(text: str) -> str:
 # A room whose partners all ran out of quota rechecks this often; a check
 # refreshes account usage but never calls a model while still exhausted.
 _QUOTA_WAIT_RECHECK_SECONDS = 300
+# The host's own continue was turned away because no partner has quota (or a
+# readable login) to take it. The room is then waiting for quota, whatever
+# code it stopped on; it is not "about to continue".
+_QUOTA_REFUSALS = frozenset({"all_partners_quota_exhausted", "agent_quota_exhausted", "agent_quota_unconfirmed"})
 # A recoverable stop is continued after this pause, so cleanup receipts and
 # the dedicated quota recoveries settle first.
 _AUTO_CONTINUE_DELAY_SECONDS = 15
@@ -1881,6 +1885,8 @@ class RoomService(RoomPromptMixin):
         candidate = self._stop_kind_candidate(snapshot)
         if candidate != "auto":
             return candidate
+        if self._auto_continue_refused_for_quota(snapshot):
+            return "quota_wait"
         cached = self._stop_kinds.get(snapshot["room"]["id"])
         if cached and cached[0] == self._stop_kind_key(snapshot):
             return cached[1]
@@ -1928,6 +1934,14 @@ class RoomService(RoomPromptMixin):
             return "auto"
         return None
 
+    def _auto_continue_refused_for_quota(self, snapshot):
+        """The host already pressed 继续 on exactly this stop and was turned
+        away because no partner has quota. Until one does, saying "about to
+        continue" promises what cannot happen."""
+        state = getattr(self, "_auto_continues", {}).get(snapshot["room"]["id"])
+        return bool(state and state.get("refused") in _QUOTA_REFUSALS and snapshot.get("current_run")
+                    and state["key"] == (snapshot["current_run"]["id"], (snapshot.get("team") or {}).get("stop_reason")))
+
     def _account_refused(self, snapshot):
         """The partner whose own account refused the call this stop came from.
         Pressing 继续 gets the same refusal until the user fixes that account,
@@ -1958,7 +1972,8 @@ class RoomService(RoomPromptMixin):
             return kind
         if self._account_refused(snapshot):
             return None
-        if self._recovery_waits_for_quota(snapshot, (snapshot.get("current_run") or {}).get("native_recovery_reason")):
+        if (self._auto_continue_refused_for_quota(snapshot)
+                or self._recovery_waits_for_quota(snapshot, (snapshot.get("current_run") or {}).get("native_recovery_reason"))):
             return "quota_wait"
         if (snapshot["objective"]["status"] != "needs_user"
                 and (continuation is None or not continuation["can_send"]
@@ -5885,15 +5900,18 @@ class RoomService(RoomPromptMixin):
         key = (snapshot["current_run"]["id"], code)
         state = self._auto_continues.get(room_id)
         if state is None or state["key"] != key:
-            self._auto_continues[room_id] = {"key": key, "at": self.clock(), "task": None, "delay": None}
+            self._auto_continues[room_id] = {"key": key, "at": self.clock(), "task": None, "delay": None, "refused": None}
             return
         if state["delay"] is None:
             state["delay"] = _auto_continue_delay(self.store.auto_continue_state(room_id)[1])
         if state["task"] is not None:
             if state["task"].done():
                 # It ended without moving the room on (the continue was
-                # refused just then, or changed nothing): try again later.
-                state.update(task=None, at=self.clock(), delay=max(state["delay"], _AUTO_CONTINUE_RETRY_SECONDS))
+                # refused just then, or changed nothing): try again later,
+                # and no sooner than quota is looked at again when that is
+                # what it was refused for.
+                retry = _QUOTA_WAIT_RECHECK_SECONDS if state.get("refused") in _QUOTA_REFUSALS else _AUTO_CONTINUE_RETRY_SECONDS
+                state.update(task=None, at=self.clock(), delay=max(state["delay"], retry))
             return
         if self.clock() - state["at"] < state["delay"]:
             return
@@ -5915,7 +5933,10 @@ class RoomService(RoomPromptMixin):
         try:
             await self._send_natural_action(snapshot, continuation["action"], None, "auto-continue-" + str(uuid4()),
                                             continuation["binding"], None)
-        except RoomError:
+        except RoomError as error:
+            state = self._auto_continues.get(room_id)
+            if state and state["key"] == (run_id, code):
+                state["refused"] = error.code
             return
         self.store.note_auto_continued(room_id, fingerprint, code, run_id)
         self.store.deliver_held_messages(room_id)

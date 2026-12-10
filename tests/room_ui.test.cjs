@@ -10677,6 +10677,23 @@ test('English accepts typed continue as the bare command, joins names with Engli
   assert.match(ui.get('frozen-participants').textContent, /Claude Code, Codex|Codex, Claude Code/);
   assert.doesNotMatch(ui.get('frozen-participants').textContent, /、/);
 });
+test('a room about to be continued does not say so on the card of a partner that is out of quota', async () => {
+  // Catches: the real room where every out-of-quota partner card read "马上自动继续" beside "额度用完",
+  // and the list and partner cards said "马上" while the top card said the next try was minutes away.
+  const saved = restartSnapshot(); saved.objective.stop_reason = 'native_side_effects_unconfirmed';
+  saved.stop_kind = 'auto'; saved.auto_continue = { repeats: 1, next_at: null };
+  saved.room.objective_status = 'stopped'; saved.room.stop_kind = 'auto';
+  saved.team = { ...(saved.team || {}), phase: 'stopped', stop_reason: 'native_side_effects_unconfirmed' };
+  const [first, second] = saved.members;
+  first.status = 'needs_user'; second.status = 'needs_user';
+  saved.objective.retired_partners = { [first.id]: { reason: 'agent_quota_exhausted', cleanup_confirmed: true } };
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, continuousObjectiveSupport: true, naturalContinuationSupport: true });
+  assert.equal(ui.get(`status-${first.id}`).textContent, '等额度恢复');
+  assert.equal(ui.get(`status-${second.id}`).textContent, '稍后自动再试');
+  assert.match(ui.get('now-label').textContent, /^稍后自动再试/);
+  assert.match(ui.get('rooms').children[0].textContent, /稍后自动再试/);
+  assert.doesNotMatch(ui.get('rooms').children[0].textContent + ui.get('collaboration-outcome').textContent, /马上自动继续|几秒后自动继续/);
+});
 test('waiting for quota reads the same on the board and every partner card, without rearranging or repeating the stop', async () => {
   // Shape of a real room after #19: tasks held by all_partners_quota_exhausted, partners retired for quota.
   const saved = restartSnapshot(); saved.objective.stop_reason = 'all_partners_quota_exhausted';
