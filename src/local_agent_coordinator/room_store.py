@@ -5388,7 +5388,7 @@ class RoomStore:
                    for job in db.execute("SELECT j.id,j.status FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE t.run_id=?",
                                          (team["current_run_id"],)))
 
-    def finish_quota_job(self, job_id, code="subscription_limit_reached", *, peer_required=False):
+    def finish_quota_job(self, job_id, code="subscription_limit_reached", *, peer_required=False, message=""):
         """Record a precise provider refusal; retire only after cleanup proof.
 
         A refusal the caller retires a partner for is not a question of quota,
@@ -5407,6 +5407,10 @@ class RoomStore:
             db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?", (code, job_id))
             db.execute("UPDATE members SET status='needs_user',current_task=NULL WHERE room_id=? AND provider=?",
                        (job["room_id"], job["provider"]))
+            if message:
+                # What the provider said when it refused, as the partner's own message.
+                self._event(db, job["room_id"], "message", sender=job["provider"], recipient="all",
+                            text=message, job_id=job_id)
             self._event(db, job["room_id"], "job_finished", sender=job["provider"], job_id=job_id,
                         status="failed", error=code)
             return True

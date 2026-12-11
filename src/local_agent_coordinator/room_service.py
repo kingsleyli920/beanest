@@ -93,6 +93,17 @@ def rate_limited_cleanly(result):
             and observation.get("tool_calls") == 0 and observation.get("side_effects_possible") is False)
 
 
+def account_refused_cleanly(result):
+    """The partner's own account turned the call away (its login or subscription
+    answered 401/403) before any tool ran: nothing changed, and the same call
+    gets the same answer until the user fixes that account."""
+    observation = result.get("native_execution") if isinstance(result, dict) else None
+    return (isinstance(observation, dict) and result.get("failure_code") == "native_provider_error"
+            and (observation.get("failure_diagnostic") or {}).get("reason") == "provider_auth_error"
+            and result.get("cleanup_confirmed") is True and observation.get("cleanup_confirmed") is True
+            and observation.get("tool_calls") == 0 and observation.get("side_effects_possible") is False)
+
+
 def _visible(text: str) -> str:
     return _SECRET.sub("[redacted]", text)
 
@@ -7236,6 +7247,16 @@ class RoomService(RoomPromptMixin):
                     # sent, the partner leaves this objective and the others carry on.
                     retire_reason = NATIVE_PREFLIGHT_FAILED
                 elif preflight and self.store.finish_quota_job(job["id"], NATIVE_PREFLIGHT_FAILED, peer_required=True):
+                    retire_reason = NATIVE_PREFLIGHT_FAILED
+                elif (account_refused_cleanly(result)
+                        and self.store.finish_quota_job(
+                            job["id"], NATIVE_PREFLIGHT_FAILED, peer_required=True,
+                            message=_visible(result["provider_said"])[:1000]
+                            if isinstance(result.get("provider_said"), str) else "")):
+                    # One partner's account refusing it is that partner's
+                    # trouble: it leaves this objective with what its provider
+                    # said shown as its message, and the others carry on.
+                    # Stopping here interrupted partners in the middle of work.
                     retire_reason = NATIVE_PREFLIGHT_FAILED
                 else:
                     self._finish(job, result)
