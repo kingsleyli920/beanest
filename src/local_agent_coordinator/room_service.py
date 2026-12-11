@@ -5858,11 +5858,12 @@ class RoomService(RoomPromptMixin):
         except (SVGPreviewError,ProjectWorkspaceError) as error:
             raise RoomError(error.code) from None
 
-    def _schedule_quota_handoff(self, room_id):
+    def _schedule_quota_handoff(self, room_id, snapshot=None):
         """Schedule once per bound failure, never from error text or account guesses."""
         if self._closed or room_id in self._captures:
             return
-        snapshot = self.store.snapshot(room_id, events=False)  # Run each watchdog tick: no timeline needed.
+        if snapshot is None:
+            snapshot = self.store.snapshot(room_id, events=False)  # Run each watchdog tick: no timeline needed.
         objective = snapshot.get("objective") or {}
         policy = objective.get("execution_policy") or {}
         if (snapshot["room"]["lifecycle_state"] != "active"
@@ -7922,12 +7923,17 @@ class RoomService(RoomPromptMixin):
             # these steps reads the timeline, and copying a long room's (139k
             # events) each time kept the app busy and its memory high.
             snapshot = self.store.snapshot(room["id"], events=False)
+            # Each step below used to read the room again, three reads a room
+            # every 2 s. While nothing has been written since this one, it is
+            # still the room.
+            generation = self.store.write_generation
             # Archived and removed rooms never hand over, wait for quota or
             # continue by themselves; those steps return early for them, but
             # only after reading the room again. Late cleanup still applies.
             active = snapshot["room"]["lifecycle_state"] == "active"
             if active:
-                self._schedule_quota_handoff(room["id"])
+                self._schedule_quota_handoff(
+                    room["id"], snapshot if self.store.write_generation == generation else None)
                 self._schedule_quota_wait(room["id"], snapshot)
             self._confirm_late_cleanup(room["id"], snapshot)
             if active:
@@ -7935,7 +7941,8 @@ class RoomService(RoomPromptMixin):
                 self.store.deliver_held_messages(room["id"])
             self._settle_clean_stop(room["id"])
             if active:
-                self._schedule_auto_continue(room["id"], self.store.snapshot(room["id"], events=False))
+                self._schedule_auto_continue(room["id"], snapshot if self.store.write_generation == generation
+                                             else self.store.snapshot(room["id"], events=False))
             else:
                 self._auto_continues.pop(room["id"], None)
             objective = snapshot.get("objective")

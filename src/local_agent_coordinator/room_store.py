@@ -112,6 +112,11 @@ class RoomStore:
         # Bumped by every event that is not a call's progress stream; display reads
         # reuse their last answer while a room's count stands (see RoomService._display_read).
         self.structural_versions = {}
+        # Bumped by every committed transaction that changed a row; a reader that
+        # took a snapshot can tell from it that the same snapshot still holds.
+        self.write_generation = 0
+        # The highest event each room's search for held messages has covered.
+        self._held_scanned = {}
         self._timelines_lock = threading.Lock()
         self._kind_events = OrderedDict()
         if not Path(path).is_absolute():
@@ -363,7 +368,10 @@ class RoomStore:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
             if write:
+                changed = db.total_changes
                 db.commit()
+                if changed:
+                    self.write_generation += 1
         except sqlite3.Error:
             if db is not None and db.in_transaction:
                 db.rollback()
@@ -4898,10 +4906,16 @@ class RoomStore:
                 return []
             marker = db.execute("SELECT max(seq) FROM events WHERE room_id=? "
                                 "AND json_extract(value_json,'$.kind')='held_messages_delivered'", (room_id,)).fetchone()[0] or 0
+            # Called every two seconds for every room. Events are only ever added,
+            # so messages already searched are not parsed again: a room that had
+            # never held one re-read every message it holds on each call.
+            top = db.execute("SELECT COALESCE(max(seq),0) FROM events WHERE room_id=?", (room_id,)).fetchone()[0]
             held = [(row["seq"], json.loads(row["value_json"])) for row in db.execute(
                 "SELECT seq,value_json FROM events WHERE room_id=? AND seq>? AND json_extract(value_json,'$.kind')='message' "
-                "AND json_extract(value_json,'$.held')=1 ORDER BY seq", (room_id, marker))]
+                "AND json_extract(value_json,'$.held')=1 ORDER BY seq",
+                (room_id, max(marker, self._held_scanned.get(room_id, 0))))]
             if not held:
+                self._held_scanned[room_id] = top
                 return []
             continuation = json.loads(objective["continuation_json"] or "{}")
             continuation["user_messages_while_stopped"] = (continuation.get("user_messages_while_stopped") or []) + [
@@ -6535,8 +6549,10 @@ class RoomStore:
             sessions = db.execute("SELECT COUNT(*) FROM members WHERE provider=? AND session_id IS NOT NULL",
                                   (provider,)).fetchone()[0]
             activity = db.execute(
-                "SELECT value_json FROM events WHERE json_extract(value_json,'$.sender')=? ORDER BY seq DESC LIMIT 1",
-                (provider,)).fetchone()
+                # max(seq) is read from the sender index alone; ORDER BY seq here
+                # sorted every event the partner ever sent, on each poll.
+                "SELECT value_json FROM events WHERE seq=(SELECT max(seq) FROM events "
+                "WHERE json_extract(value_json,'$.sender')=?)", (provider,)).fetchone()
             usage = db.execute(
                 "SELECT value_json FROM events WHERE json_extract(value_json,'$.sender')=? "
                 "AND json_extract(value_json,'$.kind')='usage' ORDER BY seq DESC LIMIT 1", (provider,)).fetchone()
