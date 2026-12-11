@@ -146,7 +146,29 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         now[0] += 29
         await self.service.read_room(room_id)
         self.assertEqual(len(self.audits), 1)
+        # Catches: an unmoved room audited again at every 30-second expiry,
+        # which with a 90,000-file tree kept the service near a fifth of a
+        # core while its window was open (real room, 2026-12-11). Since then
+        # an unchanged key keeps the outcome up to the five-minute maximum.
         now[0] += 2
+        await self.service.read_room(room_id)
+        self.assertEqual(len(self.audits), 1)
+        now[0] += 268
+        await self.service.read_room(room_id)
+        self.assertEqual(len(self.audits), 1)
+        now[0] += 2
+        await self.service.read_room(room_id)
+        self.assertEqual(len(self.audits), 2)
+
+    async def test_an_edit_seen_at_the_expiry_audits_again(self):
+        # Catches: the unmoved-room shortcut keeping an outcome although a
+        # private file changed since the audit behind it.
+        room_id = await self.stopped_room()
+        now = [self.service.clock()]
+        self.service.clock = lambda: now[0]
+        await self.service.read_room(room_id)
+        self.bystander_file(room_id, "lib/extra.py").write_text("EXTRA = 2222\n")
+        now[0] += 31
         await self.service.read_room(room_id)
         self.assertEqual(len(self.audits), 2)
 
@@ -169,6 +191,11 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             await self.service.read_room(room_id)
             self.assertEqual(len(self.audits), 1)
             now[0] += 2
+            await self.service.read_room(room_id)
+            await self.refreshed()
+            # Unmoved at its expiry: the trees are stat()ed, not audited again.
+            self.assertEqual(len(self.audits), 1)
+            now[0] += 240
             await self.service.read_room(room_id)
             await self.refreshed()
             self.assertEqual(len(self.audits), 2)
@@ -204,7 +231,7 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(first["can_recover_native"], True)
             self.assertEqual(threads, [threading.current_thread()])
             answers[0] = "native_recovery_unpublished_changes"
-            now[0] += 61
+            now[0] += 301   # Past the maximum an unmoved room's outcome is kept.
             stale = (await self.service.read_room(room_id))["current_run"]
             self.assertIs(stale["can_recover_native"], True, "the read answered before the new audit")
             await self.refreshed()

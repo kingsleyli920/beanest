@@ -2993,9 +2993,13 @@ class RoomService(RoomPromptMixin):
         afresh, off the loop, before it acts, so nothing here releases work.
 
         A poll (reuse=True) reuses an outcome while the key and the expiry
-        both hold. Changes the key cannot see (a new file inside an unlisted
-        folder, evidence stored where the key does not look) show within the
-        expiry. Where the last audit took seconds (a large project), a poll
+        both hold. At the expiry the key is taken again (records, and a stat
+        of every file each partner holds); while it is unchanged the outcome
+        stands without another audit, for _RECOVERY_DISPLAY_MAX_SECONDS from
+        the audit that produced it. Re-auditing an unmoved large room at every
+        expiry kept the service at a fifth of a core while its window was open.
+        Changes the key cannot see (a new file inside an unlisted folder,
+        evidence stored where the key does not look) show within that maximum. Where the last audit took seconds (a large project), a poll
         never runs the next one itself: it answers with the last outcome and
         the audit runs on a thread, so reading one room cannot hold every
         other request for those seconds.
@@ -3022,11 +3026,15 @@ class RoomService(RoomPromptMixin):
             outcome = self._recovery_outcome(audit, snapshot)
             # Dated from when the audit ended: a large room's audit alone can
             # outlast the window, and the action's next read comes right after.
+            audited = self.clock()
             self._recovery_displays[room_id] = (
-                key, self.clock(), outcome, self._recovery_display_key(snapshot, requirements, kind, trees=False), walk,
-                self._recovery_display_expiry(time.perf_counter() - started))
+                key, audited, outcome, self._recovery_display_key(snapshot, requirements, kind, trees=False), walk,
+                self._recovery_display_expiry(time.perf_counter() - started), audited)
             return outcome
-        fresh = cached is not None and cached[1] <= now < cached[1] + cached[5]
+        # An unmoved room's outcome is renewed at each expiry, never past the
+        # maximum counted from the audit that produced it.
+        fresh = (cached is not None and cached[1] <= now < cached[1] + cached[5]
+                 and now < cached[6] + _RECOVERY_DISPLAY_MAX_SECONDS)
         # The room's own records are compared on every poll. The key also walks
         # every file each partner holds; where that walk was itself slow (a
         # large project), it is repeated only with the audit, and a change
@@ -3040,7 +3048,10 @@ class RoomService(RoomPromptMixin):
             key = self._recovery_display_key(snapshot, requirements, kind)
             walk = time.perf_counter() - started
             if fresh and cached[0] == key:
-                self._recovery_displays[room_id] = (key, cached[1], cached[2], records, walk, cached[5])
+                self._recovery_displays[room_id] = (key, cached[1], cached[2], records, walk, cached[5], cached[6])
+                return cached[2]
+            if self._recovery_unmoved(cached, key, now):
+                self._recovery_displays[room_id] = (key, now, cached[2], records, walk, cached[5], cached[6])
                 return cached[2]
         if slow:
             if room_id not in self._recovery_refreshing:
@@ -3051,8 +3062,15 @@ class RoomService(RoomPromptMixin):
             return cached[2]
         outcome = self._recovery_outcome(audit, snapshot)
         self._recovery_displays[room_id] = (key, now, outcome, records, walk,
-                                            self._recovery_display_expiry(time.perf_counter() - started))
+                                            self._recovery_display_expiry(time.perf_counter() - started), now)
         return outcome
+
+    @staticmethod
+    def _recovery_unmoved(cached, key, now):
+        """Past its expiry, yet nothing the key reads has moved since the audit
+        behind it, and that audit is not older than the maximum."""
+        return (cached is not None and cached[0] == key
+                and cached[6] <= now < cached[6] + _RECOVERY_DISPLAY_MAX_SECONDS)
 
     @staticmethod
     def _recovery_outcome(audit, snapshot):
@@ -3074,10 +3092,14 @@ class RoomService(RoomPromptMixin):
             started = time.perf_counter()
             key = self._recovery_display_key(view, requirements, kind)
             walk = time.perf_counter() - started
+            if self._recovery_unmoved(replaced, key, now):
+                if self._recovery_displays.get(room_id) is replaced:
+                    self._recovery_displays[room_id] = (key, now, replaced[2], records, walk, replaced[5], replaced[6])
+                return
             outcome = self._recovery_outcome(audit, view)
             if self._recovery_displays.get(room_id) is replaced:  # An action's own audit since then is newer.
                 self._recovery_displays[room_id] = (key, now, outcome, records, walk,
-                                                    self._recovery_display_expiry(time.perf_counter() - started))
+                                                    self._recovery_display_expiry(time.perf_counter() - started), now)
         except Exception:
             # The room moved under the audit (or it failed some other way):
             # drop what is shown so the next read audits in place.
