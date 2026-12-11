@@ -5243,6 +5243,15 @@ class RoomStore:
                              "JOIN rooms a ON a.id=h.room_id JOIN team_runs r ON r.room_id=h.room_id "
                              "WHERE h.room_id=? AND a.mode='native_project' ORDER BY r.number LIMIT 1",
                              (room_id,)).fetchone()
+        # A room continued a hundred times has a chain a hundred long, and every
+        # poll walks it: the room's runs and objectives are read once, not
+        # three queries a link.
+        runs, first_run = {}, {}
+        for row in db.execute("SELECT id,objective_id,number FROM team_runs WHERE room_id=?", (room_id,)):
+            runs[row["id"]] = row
+            if row["objective_id"] not in first_run or row["number"] < first_run[row["objective_id"]]:
+                first_run[row["objective_id"]] = row["number"]
+        objectives = {row["id"]: row for row in db.execute("SELECT * FROM objectives WHERE room_id=?", (room_id,))}
         while objective["continuation_json"]:
             try:
                 continuation = json.loads(objective["continuation_json"])
@@ -5265,17 +5274,16 @@ class RoomStore:
                 # The registered initial native handoff is a boundary, not a
                 # license to inherit another room. Its source may be deleted.
                 return sources
-            source = db.execute("SELECT r.objective_id,r.number,r.room_id,o.room_id AS objective_room "
-                                "FROM team_runs r JOIN objectives o ON o.id=r.objective_id WHERE r.id=?",
-                                (source_run,)).fetchone()
-            first = db.execute("SELECT min(number) FROM team_runs WHERE room_id=? AND objective_id=?",
-                               (room_id, objective["id"])).fetchone()[0]
-            if (source is None or source["room_id"] != room_id or source["objective_room"] != room_id
+            # A run of another room, or one whose objective is another room's,
+            # is in neither map.
+            source = runs.get(source_run)
+            first = first_run.get(objective["id"])
+            if (source is None or source["objective_id"] not in objectives
                     or source["objective_id"] in seen or first is None or source["number"] >= first):
                 return own
             seen.add(source["objective_id"])
             sources.append((source["objective_id"], source["number"]))
-            objective = db.execute("SELECT * FROM objectives WHERE id=?", (source["objective_id"],)).fetchone()
+            objective = objectives[source["objective_id"]]
         return sources
 
     def objective_deliveries(self, room_id):
@@ -5289,11 +5297,19 @@ class RoomStore:
             files = {}
             # Strictly decreasing source-run cutoffs make this oldest-first.
             # Keep SQL depth independent of the number of explicit recoveries.
+            # One read for the whole chain, in the order each objective's own query gave.
+            delivered = {}
+            for task in db.execute("SELECT s.*,r.artifact_revision AS run_revision,r.artifact_digest AS run_digest,"
+                                   "r.objective_id AS run_objective,r.number AS run_number "
+                                   "FROM shared_tasks s JOIN team_runs r ON r.id=s.run_id "
+                                   "WHERE s.room_id=? AND r.room_id=? "
+                                   "AND s.status IN ('accepted','self_checked') AND s.inherited_from_run IS NULL "
+                                   "ORDER BY r.number,s.rowid", (room_id, room_id)):
+                delivered.setdefault(task["run_objective"], []).append(task)
             for objective_id, cutoff in reversed(sources):
-                for task in db.execute("SELECT s.*,r.artifact_revision AS run_revision,r.artifact_digest AS run_digest FROM shared_tasks s JOIN team_runs r ON r.id=s.run_id "
-                                       "WHERE s.room_id=? AND r.room_id=? AND r.objective_id=? AND r.number<=? "
-                                       "AND s.status IN ('accepted','self_checked') AND s.inherited_from_run IS NULL "
-                                       "ORDER BY r.number,s.rowid", (room_id, room_id, objective_id, cutoff)):
+                for task in delivered.get(objective_id, ()):
+                    if task["run_number"] > cutoff:
+                        continue
                     for file in json.loads(task["result_files_json"] or "[]"):
                         files[file["path"]] = {"path": file["path"], "sha256": file["sha256"],
                                                 "run_id": task["run_id"], "task_id": task["id"],
