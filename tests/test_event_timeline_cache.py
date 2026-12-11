@@ -92,5 +92,24 @@ class EventTimelineCacheTests(unittest.TestCase):
             self.assertIn(rooms[0], self.store._timelines)
         self.assertEqual(self.texts(self.store.snapshot(rooms[1])), ["event"])
 
+    def test_a_display_read_shares_the_decoded_events_and_any_other_read_copies_them(self):
+        # Catches: every rebuild of what the window shows copying each event of
+        # a long room (156,000 dicts in one real room, a fifth of a second and
+        # the collection after it); and the opposite, an action handed the
+        # cached events themselves, where changing one would corrupt the cache.
+        for index in range(3):
+            self.note(f"event {index}")
+        shown = self.store.snapshot(self.room, shared_events=True)["events"]
+        again = self.store.snapshot(self.room, shared_events=True)["events"]
+        self.assertEqual(self.texts({"events": shown}), ["event 0", "event 1", "event 2"])
+        self.assertTrue(all(first is second for first, second in zip(shown, again)))
+        self.assertIsNot(shown, again, "each reader still gets its own list")
+        acted = self.store.snapshot(self.room)["events"]
+        self.assertEqual(acted, shown)
+        self.assertFalse(any(first is second for first, second in zip(acted, shown)))
+        acted[0]["text"] = "changed by an action"
+        self.assertEqual(self.texts(self.store.snapshot(self.room))[0], "event 0")
+
+
 if __name__ == "__main__":
     unittest.main()

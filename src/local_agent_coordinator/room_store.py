@@ -5395,14 +5395,25 @@ class RoomStore:
         team = self._team.team(db, room_id)
         if team is None:
             return False
-        claimed = {json.loads(row[0])["job_id"] for row in db.execute(
-            "SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed'", (room_id,))}
-        clean = {json.loads(row[0])["job_id"]: json.loads(row[0]).get("cleanup_confirmed") is True
-                 for row in db.execute("SELECT value_json FROM events WHERE room_id=? "
-                                       "AND json_extract(value_json,'$.kind')='job_cleanup' ORDER BY seq", (room_id,))}
-        return all(job["status"] not in {"queued", "working"} and (job["id"] not in claimed or clean.get(job["id"]) is True)
-                   for job in db.execute("SELECT j.id,j.status FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE t.run_id=?",
-                                         (team["current_run_id"],)))
+        # Only the current run's jobs are judged, so only their events are read
+        # (by the job index). Decoding every claim and cleanup the room ever
+        # recorded cost a long room a tenth of a second, three times a read.
+        for job in db.execute("SELECT j.id,j.status FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE t.run_id=?",
+                              (team["current_run_id"],)).fetchall():
+            if job["status"] in {"queued", "working"}:
+                return False
+            claimed, clean = False, None
+            for row in db.execute("SELECT value_json FROM events WHERE json_extract(value_json,'$.job_id')=? "
+                                  "AND room_id=? AND json_extract(value_json,'$.kind') IN ('job_claimed','job_cleanup') "
+                                  "ORDER BY seq", (job["id"], room_id)):
+                event = json.loads(row[0])
+                if event.get("kind") == "job_claimed":
+                    claimed = True
+                elif event.get("kind") == "job_cleanup":
+                    clean = event.get("cleanup_confirmed") is True
+            if claimed and clean is not True:
+                return False
+        return True
 
     def finish_quota_job(self, job_id, code="subscription_limit_reached", *, peer_required=False, message=""):
         """Record a precise provider refusal; retire only after cleanup proof.
@@ -6588,9 +6599,15 @@ class RoomStore:
         events = ({"seq": row["seq"], **json.loads(row["value_json"])} for row in rows)
         return [event for event in events if event.get("kind") in kinds]
 
-    def _timeline(self, db, room_id):
+    def _timeline(self, db, room_id, *, shared=False):
         """This transaction's events for a room, decoding only rows newer than
-        the cached ones. Each caller gets its own list of shallow copies."""
+        the cached ones. Each caller gets its own list of shallow copies.
+
+        shared=True is for a display read that only looks: it gets its own
+        list of the cached events themselves, and must change none of them.
+        Copying every event of a long room (156,000 in one real room) for each
+        rebuild of what the window shows cost a fifth of a second and the
+        garbage collection that follows."""
         through = db.execute("SELECT MAX(seq) FROM events WHERE room_id=?", (room_id,)).fetchone()[0] or 0
         # The service only appends events. A rewrite by anything else (a
         # migration, a manual repair, a test forging history) bumps this
@@ -6633,11 +6650,12 @@ class RoomStore:
                 "SELECT seq,value_json FROM events WHERE room_id=? AND seq<=? ORDER BY seq", (room_id, through))]
             if decoded != visible:
                 raise AssertionError("cached room events differ from the stored events")
-        return [dict(event) for event in visible]
+        return visible if shared else [dict(event) for event in visible]
 
-    def snapshot(self, room_id, *, events=True):
+    def snapshot(self, room_id, *, events=True, shared_events=False):
         """events=False leaves out the timeline, the bulk of a long room's
-        snapshot, for readers such as the room list that never look at it."""
+        snapshot, for readers such as the room list that never look at it.
+        shared_events=True: see _timeline; display reads only."""
         with self._connection() as db:
             row = self._room(db, room_id)
             room = {key: row[key] for key in ("id", "goal", "status", "created_at", "updated_at", "mode", "project_id", "work_mode", "lifecycle_state")}
@@ -6667,7 +6685,7 @@ class RoomStore:
             members, parallel_sessions = self._describe_parallel_work(db, row["id"], members)
             timeline = None
             if events:
-                timeline = self._timeline(db, row["id"])
+                timeline = self._timeline(db, row["id"], shared=shared_events)
                 partner_inspections = {event["job_id"] for event in timeline if event["kind"] == "partner_handoff_inspection"}
             else:
                 partner_inspections = {item[0] for item in db.execute(

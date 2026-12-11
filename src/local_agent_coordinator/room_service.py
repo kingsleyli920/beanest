@@ -1656,7 +1656,8 @@ class RoomService(RoomPromptMixin):
     def _snapshot(self, room_id, *, list_view=False, poll=False, metadata_only=False):
         """poll=True only for display reads: can_recover_native may then come
         from _recovery_display's cached audit. Every action keeps poll=False."""
-        snapshot = self.store.snapshot(room_id, events=not list_view)
+        # A display read only looks at the events, so it shares the decoded ones.
+        snapshot = self.store.snapshot(room_id, events=not list_view, shared_events=poll and metadata_only)
         for workspace in snapshot["native_workspaces"]:
             workspace["workspace_id"] = workspace["provider"]
         snapshot["member_invitation"] = self._member_invitation(snapshot)
