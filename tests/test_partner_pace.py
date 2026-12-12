@@ -82,6 +82,7 @@ class PaceInPartnerCalls(unittest.IsolatedAsyncioTestCase):
     state = pool.PoolService.state
     finished = pool.PoolService.finished
     handler = pool.PoolService.handler
+    other_planners_done = pool.PoolService.other_planners_done
 
     async def asyncSetUp(self):
         await pool.PoolService.asyncSetUp(self)

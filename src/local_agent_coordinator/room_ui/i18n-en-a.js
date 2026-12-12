@@ -654,7 +654,7 @@ Object.assign(window.BeanestI18nEnglish, {
   "先核对停止原因和现有交付；未确认结果不会自动重跑。": "Check the stop reason and existing deliveries. Unconfirmed results will not be rerun automatically.",
   "共享任务 {p0}/{p1} 已交付并检查": "Shared tasks: {p0}/{p1} delivered and checked",
   "准备好后继续；总目标的截止时间不会重置。": "Continue when ready. The overall goal's deadline will not reset.",
-  "还有任务没有伙伴能领取，或分工一直没确认；请查看任务清单里的依赖、伙伴能力和角色。": "Some tasks have no partner who can take them, or the plan was never confirmed. Check dependencies, partner abilities and roles on the task board.",
+  "还有任务没有伙伴能领取，或任务清单一直没写出来；请查看任务清单里的依赖、伙伴能力和角色。": "Some tasks have no partner who can take them, or the task list was never written. Check dependencies, partner abilities and roles on the task board.",
   "剩余调用不足以完成修复和重新互审，协作已停止。": "Too few calls remain for repair and another peer review. Collaboration has stopped.",
   "包含伙伴自检，不能当作独立互审；组合结果仍需实际验收。": "Includes self-checking, which is not independent peer review. The combined result still needs verification.",
   "协作因异常停止，未完成项仍保留。": "Collaboration stopped due to an error. Unfinished work is preserved.",

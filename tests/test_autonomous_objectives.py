@@ -89,6 +89,9 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertEqual(task["review_kind"], "independent_review")
             return reply(context, commands=[{"type": "review", "task_id": task["id"], "verdict": "accept", "reason": "Checked exact saved file."}])
+        if phase == "user":
+            # Asked about a task blocked for the team: nothing to add on the board.
+            return reply(context, message="Nothing new to add; the owner should try another approach.")
         self.fail("unexpected phase " + phase)
 
     async def create(self, **kwargs):

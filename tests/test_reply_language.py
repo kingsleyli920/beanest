@@ -74,7 +74,8 @@ class EveryCallLanguageTests(unittest.IsolatedAsyncioTestCase):
         await revisions.CheckpointRevisionTests.create(self)
         await self.settle()
         phases = {call["context"]["job"]["job_phase"] for call in self.fake.calls}
-        self.assertTrue({"plan", "coordinate", "review", "checkpoint", "checkpoint_review"} <= phases, phases)
+        # No confirmation call exists any more: work starts on the author's list.
+        self.assertTrue({"plan", "review", "checkpoint", "checkpoint_review"} <= phases, phases)
         for call in self.fake.calls:
             self.assertEqual(call["prompt"].count(RULE), 1, call["context"]["job"]["job_phase"])
             self.assertNotIn("user_language", call)  # An English goal keeps the general rule.

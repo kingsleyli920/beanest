@@ -105,6 +105,17 @@ class WorkQuotaFixture(OutcomeFixture):
         code, value = self.request('POST', '/api/partners/kimi/runtime/refresh', {})
         assert code == 200, value
 
+    def t4_waits_quietly(self):
+        """T4 is blocked for good for now: no partner is being asked about it and none will be until
+        another task is settled (a coordination block goes back to its owner once first)."""
+        state = self.service.store.snapshot(self.room_id)
+        if not any(t['id'] == 'T4' and t['status'] == 'blocked' for t in state['team']['tasks']):
+            return False
+        if any(job['kind'] == 'team_user' and job['status'] in {'queued', 'working'} for job in state['jobs']):
+            return False
+        return self.block_cause != 'coordination_required' or any(
+            event['kind'] == 'internal_replan_released' and event.get('task_id') == 'T4' for event in state['events'])
+
     def close(self):
         if hasattr(self, "release_inspection"):
             self.release_inspection.set()
@@ -131,8 +142,7 @@ class WorkQuotaFixture(OutcomeFixture):
         if selected:
             while not any(t['id'] == 'T1' and t['status'] == 'accepted' for t in self.service.store.snapshot(self.room_id)['team']['tasks']):
                 await asyncio.sleep(.005)
-            while self.coordination_block and not any(t['id'] == 'T4' and t['status'] == 'blocked'
-                                                      for t in self.service.store.snapshot(self.room_id)['team']['tasks']):
+            while self.coordination_block and not self.t4_waits_quietly():
                 await asyncio.sleep(.005)
             self.failed_work = {'job_id': context['job']['id'], 'cwd': str(cwd), 'context': context}
             self.native_case = 'work_quota' if self.quota else 'work_rate'
@@ -195,6 +205,12 @@ class WorkQuotaFixture(OutcomeFixture):
 
     def reply(self, agent, context, cwd):
         phase, task = context['job']['job_phase'], context.get('task')
+        if (phase == 'user' and self.coordination_block
+                and any(t['id'] == 'T4' and t['status'] == 'blocked' for t in context['team']['tasks'])
+                and not any(t['id'] == 'T4F' for t in context['team']['tasks'])):
+            # The partner asked about the re-split answers it as a real planner would, but only once
+            # Kimi has run out: until then it has nothing to add, so the block is still there.
+            return native_reply(context, [] if self.failed_work is None else [proposal('T4F', paths=['side-owner.md'])])
         if phase in {'plan', 'coordinate'}:
             commands = []
             if agent == 'kimi' and not context['team']['tasks']:
@@ -217,10 +233,9 @@ class WorkQuotaFixture(OutcomeFixture):
             second = Path(cwd) / 'second.md'
             self.inspections.append({'agent': agent, 'bytes': second.read_bytes() if second.exists() else None, 'context': context})
             return native_reply(context, [{'type': 'complete', 'task_id': task['id'], 'result': 'Read retained bytes without editing or replay.'}])
-        if phase == 'work' and task['id'] == 'T4' and not any(t['id'] == 'T4' and t['status'] == 'blocked' for t in context['team']['tasks']) \
-                and not getattr(self, 't4_blocked', False):
-            # A partner asks the team to re-split file ownership; the room replans by itself.
-            self.t4_blocked = True
+        if phase == 'work' and task['id'] == 'T4' and self.failed_work is None:
+            # A partner asks the team to re-split file ownership (again, if the task came back to it
+            # before Kimi ran out); one partner is asked about it and the rest of the board runs.
             return native_reply(context, [{'type': 'block', 'task_id': 'T4', 'cause': self.block_cause,
                                            'reason': 'Needs ownership of a file no task holds.' if self.block_cause == 'coordination_required'
                                            else 'Which of two fictional layouts should the side page use?'}])

@@ -69,15 +69,45 @@ def native_reply(context, commands=(), *, unchanged=(), resolved=()):
             "unchanged_paths": list(unchanged), "resolved_conflicts": list(resolved)}
 
 
-def planned_owners(target):
+def planned_owners(target, *, after_the_author=False):
     """For a test about something else: a claim made while planning keeps its task for that partner.
 
     The product ignores such claims and hands tasks out from the pool; this
     applies them the way a claim answering the user pins a task, so a test
-    still knows who holds what. target is a RoomService or a RoomStore.
+    still knows who holds what. The product also starts work on the author's
+    list at once; this holds the pool until every planning call is in, so a
+    later planner's claim is not beaten by the pool. With after_the_author
+    (a RoomService only; a store test orders its calls itself) the other
+    planners' calls also go out only once the author's list is in, so their
+    claims can name its tasks. target is a RoomService or a RoomStore.
     """
-    team = getattr(target, "store", target)._team
+    store = getattr(target, "store", target)
+    team = store._team
     finish = team.finish
+    take = team._take_from_pool
+    if after_the_author:
+        claim = store.claim
+
+        def claim_after_the_author(room_id, provider):
+            with store._connection() as db:
+                if db.execute(
+                        "SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id JOIN teams m ON m.room_id=j.room_id "
+                        "WHERE j.room_id=? AND j.provider=? AND j.status='queued' AND t.phase='plan' AND m.plan_author<>? "
+                        "AND EXISTS (SELECT 1 FROM jobs a JOIN team_jobs p ON p.job_id=a.id WHERE a.room_id=j.room_id "
+                        "AND a.provider=m.plan_author AND p.phase='plan' AND a.status IN ('queued','working')) "
+                        "AND j.rowid=(SELECT min(rowid) FROM jobs WHERE room_id=j.room_id AND provider=j.provider AND status='queued')",
+                        (room_id, provider, provider)).fetchone():
+                    return None
+            return claim(room_id, provider)
+        store.claim = claim_after_the_author
+
+    def take_after_planning(db, room_id, members):
+        if db.execute("SELECT 1 FROM team_jobs t JOIN jobs j ON j.id=t.job_id WHERE t.room_id=? "
+                      "AND t.phase IN ('plan','coordinate') AND j.status IN ('queued','working') LIMIT 1",
+                      (room_id,)).fetchone():
+            return False
+        return take(db, room_id, members)
+    team._take_from_pool = take_after_planning
 
     def finish_and_pin(db, job, commands, **options):
         context = team.job_context(db, job["id"])
@@ -197,6 +227,9 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         if phase == "checkpoint_review":
             return native_reply(context, [{"type": "checkpoint_review", "verdict": "accept", "reason": "Goal and delivery match.",
                 "proposal_digest": context["objective"]["checkpoint_proposal"]["proposal_digest"]}])
+        if phase == "user":
+            # Asked about a task blocked for the team: nothing to add on the board.
+            return native_reply(context)
         self.fail(phase)
 
     # What each audited recovery writes when it runs; the generic restart writes none of them.
@@ -2308,7 +2341,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.format_review_transfer(legacy=False)
 
     async def format_review_transfer(self, *, legacy):
-        planned_owners(self.service)  # codex holds T3 from planning, so its quota transfer is what is tested
+        planned_owners(self.service, after_the_author=True)  # codex holds T3 from planning, so its quota transfer is what is tested
         reviews = 0
         work = []
         quota_exhausted = False

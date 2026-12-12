@@ -57,8 +57,8 @@ class ContinuousObjectiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_exact_repeated_help_goes_back_to_the_team_and_new_help_does_not_spend_a_total_cap(self):
         # Catches: three identical help requests stopped the objective as objective_no_progress and
         # left it for the user. Now the partners are told it is the same request again, and the third
-        # one hands the task to the team to replan (nobody proposes here, so the plan stalls and the
-        # host continues it by itself).
+        # one hands the task to the team: one partner is asked about it (it adds nothing here), the
+        # board never goes back to planning, and the host continues the room by itself.
         original = self.handler
         work_calls = 0
         contexts = []
@@ -80,9 +80,12 @@ class ContinuousObjectiveTests(unittest.IsolatedAsyncioTestCase):
         result = await self.service.read_room(created['room']['id'])
         self.assertEqual(work_calls, 3)
         self.assertEqual((result['objective']['status'], result['objective']['stop_reason'], result['stop_kind']),
-                         ('stopped', 'team_plan_stalled', 'auto'))
+                         ('needs_user', 'objective_decision_required', 'auto'))
         self.assertEqual([event['reason'] for event in result['events'] if event['kind'] == 'internal_replan_requested'],
                          ['repeated_result'])
+        self.assertEqual(len([event for event in result['events'] if event['kind'] == 'blocked_tasks_offered']), 1)
+        self.assertFalse(any(call['context']['job']['job_phase'] == 'coordinate' for call in self.fake.calls))
+        self.assertFalse(any(event.get('code') == 'team_plan_stalled' for event in result['events']))
         self.assertFalse(any(event.get('code') == 'objective_no_progress' for event in result['events']))
         self.assertNotIn('repeated_results', contexts[1]['objective'])
         self.assertEqual(contexts[2]['objective'].get('repeated_results'),
@@ -92,8 +95,8 @@ class ContinuousObjectiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_restart_carries_exact_unfinished_board_without_replanning_or_replaying_accepted_work(self):
         original = self.handler
-        # Stop after planning/claim, before any task delivery.
-        created = await self.create({'mode':'autonomous','max_calls':3,'max_seconds':7200})
+        # Stop after planning, before any task delivery.
+        created = await self.create({'mode':'autonomous','max_calls':2,'max_seconds':7200})
         await self.settle()
         before = await self.service.read_room(created['room']['id'])
         old_id = before['current_run']['id']
@@ -113,8 +116,10 @@ class ContinuousObjectiveTests(unittest.IsolatedAsyncioTestCase):
         task = result['team']['tasks'][0]
         for key in ('id','title','write_paths','dependencies'):
             self.assertEqual(task[key], old_task[key])
-        # Nobody had started it, so it waited in the pool and the restarted round handed it out.
-        self.assertIsNone(old_task['owner'])
+        # Work started on the author's list at once, but the cap stopped the round before that call ran:
+        # the task went back unowned, and the restarted round handed it out again.
+        self.assertEqual((old_task['owner'], old_task['blocked_reason'], old_task['result_version']),
+                         (None, 'objective_calls_exhausted', 0))
         self.assertEqual(task['owner'], 'claude')
         self.assertGreater(task['assignment_epoch'], old_task['assignment_epoch'])
         self.assertFalse(any(call['context']['job']['job_phase'] in {'plan','coordinate'} for call in self.fake.calls[count:]))
@@ -190,7 +195,8 @@ class ContinuousObjectiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_unchanged_revision_goes_back_to_the_team_even_when_review_chat_wording_changes(self):
         # Catches: three change requests against unchanged bytes stopped the objective as
         # objective_no_progress and left it for the user. Now the owner and the reviewer are told
-        # it is the same result again, and the third rejection hands the task to the team to replan.
+        # it is the same result again, and the third rejection hands the task to the team: one
+        # partner is asked, the rest of the board is not sent back to planning.
         original = self.handler
         reviews = 0
         contexts = []
@@ -209,7 +215,8 @@ class ContinuousObjectiveTests(unittest.IsolatedAsyncioTestCase):
         result = await self.service.read_room(created['room']['id'])
         self.assertEqual(reviews,3)
         self.assertEqual((result['objective']['status'], result['objective']['stop_reason'], result['stop_kind']),
-                         ('stopped', 'team_plan_stalled', 'auto'))
+                         ('needs_user', 'objective_decision_required', 'auto'))
+        self.assertEqual(len([event for event in result['events'] if event['kind'] == 'blocked_tasks_offered']), 1)
         self.assertFalse(any(event.get('code') == 'objective_no_progress' for event in result['events']))
         task = result['team']['tasks'][0]
         self.assertEqual((task['status'], task['block_cause'], task['blocked_reason']),

@@ -59,8 +59,9 @@ class RuntimeSettingsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first["current_run"]["can_accept"])
         self.assertTrue(observed)
         self.assertTrue(all(value == requested["members"][agent] for agent, value in observed))
+        # No confirmation (coordinate) call: work starts on the author's list.
         self.assertEqual({call["context"]["job"]["job_phase"] for call in self.provider.calls},
-                         {"plan", "coordinate", "work", "review"})
+                         {"plan", "work", "review"})
         self.assertEqual(first["room"]["runtime_settings"], first["current_run"]["runtime_settings"])
         first_run = first["current_run"]
         second_settings = choice(effort="low")

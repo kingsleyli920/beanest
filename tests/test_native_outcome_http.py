@@ -33,6 +33,7 @@ class OutcomeFixture(FencedACPFixture):
         self.peer_started, self.release_peer = threading.Event(), threading.Event()
         self.cancelled = []
         self.occurrences = 0
+        self.claims_after_author = False
         self.peer.handler = self.peer_reply
 
     def close(self):
@@ -46,6 +47,12 @@ class OutcomeFixture(FencedACPFixture):
             try:
                 while not self.release_peer.is_set():
                     await asyncio.sleep(.005)
+                if self.claims_after_author:
+                    # Work starts on the author's list at once and nobody confirms it later, so a
+                    # planner whose claims name the author's tasks answers once that list exists.
+                    while not (tasks := self.service.store.snapshot(self.room_id)['team']['tasks']):
+                        await asyncio.sleep(.005)
+                    context['team']['tasks'] = tasks
             except asyncio.CancelledError:
                 self.cancelled.append(context['job']['id'])
                 raise
@@ -98,6 +105,7 @@ class DependencyFixture(OutcomeFixture):
         super().__init__(case, bad_phase='work', **options)
         self.private_bytes = []
         self.release_peer.set()
+        self.claims_after_author = True
 
     def reply(self, agent, context, cwd):
         phase, task = context['job']['job_phase'], context.get('task')

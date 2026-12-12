@@ -230,6 +230,7 @@ class AllocationService(unittest.IsolatedAsyncioTestCase):
     state = pool.PoolService.state
     statuses = pool.PoolService.statuses
     workers = pool.PoolService.workers
+    other_planners_done = pool.PoolService.other_planners_done
     until_statuses = pool.PoolService.until_statuses
     finished = pool.PoolService.finished
 

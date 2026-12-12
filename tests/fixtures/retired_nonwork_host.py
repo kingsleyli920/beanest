@@ -1,6 +1,7 @@
-"""Small, fictional reproduction of two retired host decisions (protocol v1).
+"""Small, fictional reproduction of retired host decisions (protocol v1).
 
-This fixture models the old hint rejection and forced read-only recovery only.
+This fixture models the old hint rejection, the old wait for every planner
+before any work, and forced read-only recovery only.
 It deliberately delegates current scheduling, receipts and recovery audits to the
 real host; no runtime source snapshot or production module is copied here.
 """
@@ -21,6 +22,21 @@ def reject_nonwork_hints(service):
         return current(job, parsed)
 
     return patch.object(service, '_collect_native_changes', collect)
+
+
+def work_after_every_planner(service):
+    """The retired host started no work while any planning call was still out."""
+    team = service.store._team
+    queue = team._queue
+
+    def wait_for_planners(db, room_id, provider, phase, **options):
+        if phase == 'work' and db.execute(
+                "SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? "
+                "AND t.phase='plan' AND j.status IN ('queued','working') LIMIT 1", (room_id,)).fetchone():
+            return False
+        return queue(db, room_id, provider, phase, **options)
+
+    return patch.object(team, '_queue', wait_for_planners)
 
 
 @contextmanager

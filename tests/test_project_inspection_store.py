@@ -39,9 +39,8 @@ class ProjectInspectionStoreTests(unittest.TestCase):
                     "capability": "text"}
         self.store.finish_job(author["id"], team_commands=[proposal, {"type": "claim", "task_id": "main"},
                                                          {"type": "plan_ready"}])
+        # The author's list starts work at once; nobody confirms it.
         self.store.finish_job(peer["id"], team_commands=[{"type": "plan_ready"}])
-        confirmation = self.store.claim(room_id, "codex")
-        self.store.finish_job(confirmation["id"], team_commands=[{"type": "plan_ready"}])
         return room_id
 
     def context(self, room_id, provider="claude", run_id=None, task_id=None, phase="task"):
@@ -362,7 +361,8 @@ class ProjectInspectionStoreTests(unittest.TestCase):
         self.store.finish_job(job["id"], team_commands=[proposal, {"type": "claim", "task_id": "long"}])
         task = self.store.snapshot(room_id)["team"]["tasks"][0]
         self.assertEqual(task["write_paths"], [path])
-        self.assertIsNone(task["owner"], "a planning claim reserves nothing; the task waits in the pool")
+        self.assertEqual((task["owner"], task["status"]), ("claude", "assigned"),
+                         "work starts on the author's list at once; the free author takes it from the pool")
         legacy, _ = self.store.create_room("Legacy task", "claude", str(uuid4()), collaboration=True)
         legacy_job = self.store.claim(legacy, "claude")
         with self.assertRaises(RoomError) as failure:

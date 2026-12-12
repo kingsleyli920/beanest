@@ -21,7 +21,8 @@ class NativeHelpRepairHTTPTests(unittest.TestCase):
 
     def setUp(self):
         http.LongTeamResultHTTPTests.setUp(self)
-        native.planned_owners(self.service)
+        # Codex's claims name the author's tasks, so its planning call goes out once they exist.
+        native.planned_owners(self.service, after_the_author=True)
 
     def handler(self, agent, context, cwd):
         async def reply():
@@ -189,10 +190,14 @@ class NativeHelpRepairHTTPTests(unittest.TestCase):
     def test_new_repair_ids_and_reason_wording_do_not_reset_same_file_evidence_protection(self):
         # Catches: new repair task ids or reworded requests resetting the record of unchanged file
         # evidence; and the old outcome, the objective stopping as objective_no_progress for the
-        # user. The third identical request now hands the task to the team to replan.
+        # user. The third identical request now hands the task to one partner (it adds nothing
+        # here); the board never goes back to planning and the host continues the room by itself.
         self.repeat_requests, self.repeated_requests = True, 0
         final = self.create()
-        self.assertEqual(final["objective"]["stop_reason"], "team_plan_stalled", final["objective"])
+        self.assertEqual((final["objective"]["status"], final["objective"]["stop_reason"], final["stop_kind"]),
+                         ("needs_user", "objective_decision_required", "auto"), final["objective"])
+        self.assertEqual(len([event for event in final["events"] if event["kind"] == "blocked_tasks_offered"]), 1)
+        self.assertFalse(any(phase == "coordinate" for phase, *_ in self.phases))
         self.assertEqual(final["objective"].get("repeated_results"),
                          [{"what": "the same repair request was sent again and the named files are unchanged",
                            "task_id": "M3", "times": 3}])

@@ -85,8 +85,6 @@ class NativeCacheMissStoreTests(unittest.TestCase):
         self.store.finish_job(author["id"], session_id=SESSION, usage=usage(read=0, written=790000),
                               team_commands=[proposal, {"type": "claim", "task_id": "main"}, {"type": "plan_ready"}])
         self.store.finish_job(peer["id"], session_id=OTHER_SESSION, team_commands=[{"type": "plan_ready"}])
-        confirmation = self.store.claim(self.room, "codex")
-        self.store.finish_job(confirmation["id"], session_id=OTHER_SESSION, team_commands=[{"type": "plan_ready"}])
         self.now += 35
         work = self.store.claim(self.room, "claude")
         self.assertEqual(work["team"]["job_phase"], "work")

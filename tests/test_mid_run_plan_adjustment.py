@@ -290,11 +290,11 @@ class BlockedWhileOthersWork(MidRunStore):
     def offers(self):
         return [(event["provider"], event["settled"]) for event in self.snapshot()["events"] if event["kind"] == "blocked_tasks_offered"]
 
-    def test_a_free_partner_is_asked_at_once_and_the_owner_again_when_the_board_has_moved(self):
+    def test_a_free_partner_is_asked_at_once_and_its_new_task_becomes_the_prerequisite(self):
         # Catches the real room where two tasks stayed blocked for over an hour: the replan waits until no
         # call runs, a long work call was always running, and three free partners were never asked. Also
         # catches asking the partner that just reported the block, asking twice for the same board, and
-        # the owner being unable to resume once what it waited for exists.
+        # the blocked task not waiting for what the asked partner added.
         self.finish(self.user_reply_job("claude"), [adjust("D1", [], ["docs.md"])])
         d1 = self.store.claim(self.room_id, "claude")
         self.assertEqual((d1["kind"], d1["team"]["task_id"]), ("team_work", "D1"))
@@ -309,28 +309,22 @@ class BlockedWhileOthersWork(MidRunStore):
         self.store.reconcile_team(self.room_id)
         self.assertEqual(self.offers(), [("codex", 0)], "the same board is not asked about twice")
         self.assertEqual(self.snapshot()["team"]["phase"], "working")
-        self.finish(d1, [{"type": "complete", "task_id": "D1", "result": "Docs written."}])
-        review = self.store.claim(self.room_id, "kimi")
-        self.assertEqual(review["kind"], "team_review")
-        self.finish(review, [{"type": "review", "task_id": "D1", "verdict": "accept", "reason": "Read it."}])
-        self.assertEqual(self.offers(), [("codex", 0), ("kimi", 1)])
-        again = self.store.claim(self.room_id, "kimi")
-        self.assertEqual(again["kind"], "team_user")
-        self.finish(again, [{"type": "claim", "task_id": "L1"}])
-        self.assertEqual((self.tasks()["L1"]["status"], self.tasks()["L1"]["owner"]), ("assigned", "kimi"))
-        resumed = self.store.claim(self.room_id, "kimi")
-        self.assertEqual((resumed["kind"], resumed["team"]["task_id"]), ("team_work", "L1"))
+        l1 = self.tasks()["L1"]
+        self.assertEqual((l1["status"], l1["owner"], l1["dependencies"]), ("assigned", "kimi", ["X1"]))
+        x1 = self.tasks()["X1"]
+        self.assertEqual((x1["status"], x1["owner"]), ("assigned", "codex"))
+        self.assertEqual(self.queued(), [("claude", "team_work"), ("codex", "team_work")])
         self.assertEqual([event for event in self.snapshot()["events"] if event["kind"] == "internal_replan_started"], [])
 
-    def test_nobody_is_asked_while_only_a_short_call_runs(self):
-        # Catches an extra call being spent just before a replan that starts anyway once a review ends.
+    def test_a_block_is_offered_at_once_even_while_a_review_runs(self):
+        # Catches a free partner sitting idle next to a block because some other call is still running.
         self.finish(self.user_reply_job("claude"), [adjust("D1", [], ["docs.md"])])
         self.finish(self.store.claim(self.room_id, "claude"), [{"type": "complete", "task_id": "D1", "result": "Docs written."}])
         self.assertEqual(self.queued(), [("codex", "team_review"), ("kimi", "team_work")])
         self.finish(self.l1_work, [{"type": "block", "task_id": "L1", "cause": "coordination_required",
                                     "reason": "Needs a loader format nobody owns."}])
-        self.assertEqual(self.queued(), [("codex", "team_review")])
-        self.assertEqual(self.offers(), [])
+        self.assertEqual(self.queued(), [("claude", "team_user"), ("codex", "team_review")])
+        self.assertEqual(self.offers(), [("claude", 0)])
 
 
 class MidRunSchema(unittest.TestCase):
@@ -353,6 +347,7 @@ class MidRunService(unittest.IsolatedAsyncioTestCase):
     state = pool.PoolService.state
     statuses = pool.PoolService.statuses
     workers = pool.PoolService.workers
+    other_planners_done = pool.PoolService.other_planners_done
 
     async def handler(self, agent, context, cwd):
         if context["job"]["job_phase"] != "user":

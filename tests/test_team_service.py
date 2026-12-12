@@ -280,8 +280,12 @@ class TeamServiceTests(unittest.IsolatedAsyncioTestCase):
         self.release_events.append(release)
         seen = set()
         async def work(agent, context, attempt):
-            expected = {"alpha.txt": "claude", "beta.txt": "codex"}
-            self.assertEqual({item["path"]: item["owner"] for item in context["project"]["files"]}, expected)
+            # Work starts on the author's list at once: the first work call fixes the initial owners, and a
+            # file whose task the pool hands out after that still reads as the importer's (claude) until
+            # its exact grant at apply. The delivered owners are checked below.
+            owners = {item["path"]: item["owner"] for item in context["project"]["files"]}
+            mine = "alpha.txt" if agent == "claude" else "beta.txt"
+            self.assertIn(owners[mine], {agent, "claude"})
             seen.add(agent)
             if len(seen) == 2:
                 arrived.set()

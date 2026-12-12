@@ -18,6 +18,7 @@ from local_agent_coordinator import adapters, native_adapters
 from test_kimi_native_setup import configuration
 from test_kimi_setup_http import SetupFixture
 from test_native_room_service import NativeTransport, native_reply, planned_owners
+from fixtures.retired_nonwork_host import work_after_every_planner
 from test_team_runs_http import TeamRunHTTPTests as _Helpers
 from test_team_store import proposal
 from wait_support import poll
@@ -44,7 +45,6 @@ class DirectedFollowupHTTPTests(unittest.TestCase):
         self.service.native_invoke = self.native
         self.initial_run_id = None
         self.room_id = None
-        self.stop_original = False
         self.hold_original = False
         self.old_work_started = threading.Event()
         self.release_original = threading.Event()
@@ -106,14 +106,17 @@ class DirectedFollowupHTTPTests(unittest.TestCase):
         return value
 
     def bootstrap_stopped(self):
-        # A completed native plan reply fails the real JSON publication gate and
-        # repeats it after the host's correction, so the room stops. Its private
-        # tree is unchanged and its native identity/cleanup are known.
-        self.stop_original = True
+        # The user stops the room while the original work runs. (A planning reply the host refused
+        # twice used to stop it; work no longer waits for any planner, so such a reply stops
+        # nothing.) The board stays as it was and the native identities/cleanup are known.
+        self.hold_original = True
         self.create()
-        stopped = self.wait(lambda value: value["team"]["phase"] == "stopped" and self.quiescent(value))
-        self.assertEqual(stopped["team"]["stop_reason"], "native_json_files_forbidden")
-        self.assertEqual(stopped["objective"]["status"], "stopped")
+        self.wait(lambda _: self.old_work_started.is_set())
+        code, value = self.request("POST", f"/api/rooms/{self.room_id}/cancel", {})
+        self.assertEqual(code, 200, {"error": value.get("error")})
+        stopped = self.wait(lambda value: value["objective"]["status"] == "stopped" and self.quiescent(value))
+        self.assertEqual(stopped["team"]["stop_reason"], "cancel_requested")
+        self.assertEqual(len(self.cancelled_calls), 1)
         self.assertFalse(any(member["identity_uncertain"] for member in stopped["members"]))
         self.assert_old_board(stopped)
         return stopped
@@ -176,8 +179,10 @@ print(json.dumps({{'type': 'synthetic_future_event', 'subtype': 'synthetic_futur
 
         self.service.native_invoke = original_transport
         try:
+            # Work starts on the author's list at once; here it waits until every planning call is
+            # in, so the original board is still unstarted when the unknown call stops the room.
             with patch.object(adapters, "find_claude", return_value=str(executable)), \
-                    patch.object(adapters, "_run", new=_FAKE_CLI_RUN):
+                    patch.object(adapters, "_run", new=_FAKE_CLI_RUN), work_after_every_planner(self.service):
                 self.create(["codex", "claude", "kimi"])
                 planning = self.wait(lambda value: started.exists()
                                      and any(task["id"] == "OLD2" and task["owner"] == "codex" for task in value["team"]["tasks"]))
@@ -271,14 +276,6 @@ print(json.dumps({{'type': 'synthetic_future_event', 'subtype': 'synthetic_futur
         commands = []
         if original and self.hold_protocol_peer and agent == "codex" and phase == "user":
             await self.hold_owned_protocol_peer(context)
-        if original and self.stop_original and agent == "claude" and phase == "plan":
-            while self.room_id is None or not any(task["id"] == "OLD2" and task["owner"] == "codex"
-                    for task in self.service.store.snapshot(self.room_id)["team"]["tasks"]):
-                await asyncio.sleep(.005)
-            reply = native_reply(context, [{"type": "plan_ready"}])
-            reply["files"] = [{"path": "forbidden.md", "previous_sha256": None,
-                               "content": "A JSON-only publication that the host must reject.\n"}]
-            return reply
         if phase in {"plan", "coordinate"}:
             if not tasks and agent == context["team"]["plan_author"]:
                 if original:

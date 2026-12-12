@@ -47,14 +47,14 @@ class InternalReplanFixture(HelpScopeFixture):
     def reply(self, agent, context, cwd):
         phase, task = context['job']['job_phase'], context.get('task')
         board = context['team']['tasks']
-        if phase in {'plan', 'coordinate'} and self.t3_calls:
-            # The new permission comes only from ordinary author proposal,
-            # member claim, and exact-revision confirmation, never this block.
+        if phase == 'user' and self.t3_calls:
+            # The block goes to one partner; the new permission comes only from its ordinary
+            # proposal, which becomes the blocked task's prerequisite, never from the block.
             self.replan_prompts.append(context['job']['text'])
             commands = []
-            if agent == 'kimi' and not any(item['id'] == 'T4' for item in board):
-                commands = [proposal('T4', paths=['README.md']), {'type': 'claim', 'task_id': 'T4'}]
-            return native_reply(context, commands + [{'type': 'plan_ready'}])
+            if not any(item['id'] == 'T4' for item in board):
+                commands = [proposal('T4', paths=['README.md'])]
+            return native_reply(context, commands)
         if phase == 'work' and task['id'] == 'T3':
             self.work_tasks.append('T3')
             destination = Path(cwd) / 'final.md'
@@ -86,14 +86,13 @@ class OverlappingPrerequisiteFixture(InternalReplanFixture):
 
     def reply(self, agent, context, cwd):
         board = context['team']['tasks']
-        if (context['job']['job_phase'] in {'plan', 'coordinate'} and self.t3_calls and agent == 'kimi'
+        if (context['job']['job_phase'] == 'user' and self.t3_calls
                 and not any(item['id'] == 'T4' for item in board)
                 and (self.repeat_overlap or 'neither depends on the other' not in context['job']['text'])):
             self.overlaps += 1
             self.replan_prompts.append(context['job']['text'])
             # peer.md belongs to accepted T2; the new task neither depends on it nor it on T4.
-            return native_reply(context, [proposal('T4', paths=['peer.md']), {'type': 'claim', 'task_id': 'T4'},
-                                          {'type': 'plan_ready'}])
+            return native_reply(context, [proposal('T4', paths=['peer.md'])])
         return super().reply(agent, context, cwd)
 
 
@@ -160,75 +159,34 @@ class InternalReplanHTTPTests(unittest.TestCase):
         self.assertEqual(tasks['T2']['write_paths'], ['peer.md'])
         self.assertTrue(all(task['status'] == 'accepted' for task in tasks.values()))
 
-    def test_prerequisite_repeating_the_overlap_stops_instead_of_hanging(self):
-        # Catches: after its one correction was refused as repeated evidence,
-        # the replanning author was left needing the user with nothing queued.
+    def paused_on_a_repeated_overlap(self):
+        """The asked partner's prerequisite overlaps T2's path twice; the room pauses, it never stops."""
         fixture = OverlappingPrerequisiteFixture(repeat_overlap=True)
         self.addCleanup(fixture.close)
         fixture.create()
-        final = fixture.settled()
-        self.assertEqual(final['team']['phase'], 'stopped', final['team'])
-        self.assertEqual(final['team']['stop_reason'], 'team_write_path_conflict')
-        # The stop still offers a way forward: the user can continue the objective.
-        self.assertTrue(final['current_run']['can_restart_objective'], final['current_run'].get('restart_objective_reason'))
+        paused = fixture.settled()
+        self.assertEqual((paused['objective']['status'], paused['objective']['stop_reason'], paused['stop_kind']),
+                         ('needs_user', 'objective_decision_required', 'auto'), paused['team'])
+        self.assertEqual(paused['team']['phase'], 'working')
+        return fixture, paused
+
+    def test_prerequisite_repeating_the_overlap_pauses_for_the_host_instead_of_hanging_or_stopping(self):
+        # Catches: after its one correction was refused as repeated evidence, the asked partner
+        # was left with nothing queued, or the refusal stopped the whole room.
+        fixture, paused = self.paused_on_a_repeated_overlap()
         self.assertEqual(fixture.overlaps, 2)
-        self.assertFalse(any(job['status'] in {'queued', 'working'} for job in final['jobs']))
-        self.assertFalse(any(task['id'] == 'T4' for task in final['team']['tasks']))
+        self.assertFalse(any(job['status'] in {'queued', 'working'} for job in paused['jobs']))
+        self.assertFalse(any(task['id'] == 'T4' for task in paused['team']['tasks']))
+        self.assertEqual([(job['kind'], job['error']) for job in paused['jobs'] if job['error']],
+                         [('team_user', 'team_write_path_conflict'), ('team_user', 'team_write_path_conflict')])
+        self.assertFalse(any(event['kind'] == 'objective_stopped' for event in paused['events']))
 
-    def test_continuing_after_a_stopped_replan_replans_again_instead_of_asking_the_user(self):
-        # Catches: the carried coordination task kept the old run's planning
-        # revision, so the new run never replanned and asked the user instead.
-        fixture = OverlappingPrerequisiteFixture(repeat_overlap=True)
-        self.addCleanup(fixture.close)
-        fixture.create()
-        stopped = fixture.settled()
-        self.assertEqual(stopped['team']['stop_reason'], 'team_write_path_conflict')
+    def test_answering_a_paused_block_offers_it_again_and_the_room_finishes(self):
+        # Catches: a room paused on a block the partners resolve staying stuck once answered,
+        # or the answer sending the board back to planning.
+        fixture, paused = self.paused_on_a_repeated_overlap()
         fixture.repeat_overlap = False
-        code, response = fixture.request('POST', f'/api/rooms/{fixture.room_id}/messages', {
-            'text': '继续', 'target': 'all', 'request_id': str(uuid4()),
-            'intent': 'continue', 'binding': stopped['continuation']['binding']})
-        self.assertEqual(code, 200, response)
-        final = fixture.wait(lambda snapshot: snapshot['current_run']['id'] != stopped['current_run']['id']
-                             and snapshot['objective']['status'] != 'running'
-                             and not any(job['status'] in {'queued', 'working'} for job in snapshot['jobs']))
-        self.assertEqual(final['objective']['status'], 'complete', (final['objective'], final['team']))
-        run = final['current_run']['id']
-        self.assertFalse(any(event['kind'] == 'objective_decision_required' and event.get('run_id') == run
-                             for event in final['events']))
-        self.assertTrue(any(event['kind'] == 'internal_replan_started' and event.get('run_id') == run
-                            for event in final['events']))
-        tasks = {task['id']: task for task in final['team']['tasks']}
-        self.assertEqual(tasks['T4']['write_paths'], ['README.md'])
-        self.assertIn('T4', tasks['T3']['dependencies'])
-        self.assertTrue(all(task['status'] == 'accepted' for task in tasks.values()))
-
-    def test_answering_a_coordination_question_replans_the_carried_board(self):
-        # Catches: a room an older release left asking the user about a
-        # coordination block restarted planning from an empty board on reply.
-        fixture = OverlappingPrerequisiteFixture(repeat_overlap=True)
-        self.addCleanup(fixture.close)
-        fixture.create()
-        stopped = fixture.settled()
-        carry = TeamStore.carry_unfinished
-
-        def legacy_carry(team, db, room_id, source_run_id, target_run_id, **options):
-            # The older release copied the source run's planning revision as is.
-            carry(team, db, room_id, source_run_id, target_run_id, **options)
-            db.execute("UPDATE shared_tasks SET internal_replan_revision=(SELECT internal_replan_revision "
-                       "FROM shared_tasks old WHERE old.room_id=shared_tasks.room_id AND old.run_id=? "
-                       "AND old.id=shared_tasks.id) WHERE room_id=? AND run_id=?",
-                       (source_run_id, room_id, target_run_id))
-        with patch.object(TeamStore, 'carry_unfinished', legacy_carry):
-            code, response = fixture.request('POST', f'/api/rooms/{fixture.room_id}/messages', {
-                'text': '继续', 'target': 'all', 'request_id': str(uuid4()),
-                'intent': 'continue', 'binding': stopped['continuation']['binding']})
-            self.assertEqual(code, 200, response)
-            asked = fixture.wait(lambda snapshot: snapshot['objective']['status'] == 'needs_user'
-                                 and snapshot['current_run']['id'] != stopped['current_run']['id'])
-        self.assertEqual(asked['objective']['stop_reason'], 'objective_decision_required')
-        board_run = asked['current_run']['id']
-        fixture.repeat_overlap = False
-        objective = asked['objective']
+        objective = paused['objective']
         code, response = fixture.request('POST', f'/api/rooms/{fixture.room_id}/answer', {
             **objective['next_step']['binding'], 'request_id': str(uuid4()),
             'objective_id': objective['id'], 'text': '继续'})
@@ -236,14 +194,49 @@ class InternalReplanHTTPTests(unittest.TestCase):
         final = fixture.wait(lambda snapshot: snapshot['objective']['status'] != 'running'
                              and not any(job['status'] in {'queued', 'working'} for job in snapshot['jobs']))
         self.assertEqual(final['objective']['status'], 'complete', (final['objective'], final['team']))
-        self.assertEqual(final['current_run']['id'], board_run)
-        self.assertTrue(any(event['kind'] == 'internal_replan_started' and event.get('run_id') == board_run
-                            for event in final['events']))
+        self.assertEqual(final['current_run']['id'], paused['current_run']['id'])
+        self.assertEqual(len([event for event in final['events'] if event['kind'] == 'blocked_tasks_offered']), 2)
+        self.assertFalse(any(event['kind'] == 'internal_replan_started' for event in final['events']))
         tasks = {task['id']: task for task in final['team']['tasks']}
         self.assertEqual(tasks['T4']['write_paths'], ['README.md'])
+        self.assertIn('T4', tasks['T3']['dependencies'])
         self.assertTrue(all(task['status'] == 'accepted' for task in tasks.values()))
         self.assertEqual(fixture.work_tasks.count('T1'), 1)
         self.assertEqual(fixture.work_tasks.count('T2'), 1)
+
+    def test_a_block_carried_with_an_old_whole_team_replan_revision_is_offered_in_the_new_run(self):
+        # Catches: a carried block still bound to a whole-team replan revision an older release
+        # recorded; the new run never offered it and the room waited for nothing.
+        fixture, paused = self.paused_on_a_repeated_overlap()
+        code, cancelled = fixture.request('POST', f'/api/rooms/{fixture.room_id}/cancel', {})
+        self.assertEqual(code, 200, cancelled)
+        stopped = fixture.settled()
+        carry = TeamStore.carry_unfinished
+
+        def legacy_carry(team, db, room_id, source_run_id, target_run_id, **options):
+            # The older release left the planning revision of its whole-team replan on the task.
+            carry(team, db, room_id, source_run_id, target_run_id, **options)
+            db.execute("UPDATE shared_tasks SET internal_replan_revision=0 WHERE room_id=? AND run_id=? AND status='blocked'",
+                       (room_id, target_run_id))
+        fixture.repeat_overlap = False
+        with patch.object(TeamStore, 'carry_unfinished', legacy_carry):
+            code, response = fixture.request('POST', f'/api/rooms/{fixture.room_id}/messages', {
+                'text': '继续', 'target': 'all', 'request_id': str(uuid4()),
+                'intent': 'continue', 'binding': stopped['continuation']['binding']})
+            self.assertEqual(code, 200, response)
+            final = fixture.wait(lambda snapshot: snapshot['current_run']['id'] != stopped['current_run']['id']
+                                 and snapshot['objective']['status'] != 'running'
+                                 and not any(job['status'] in {'queued', 'working'} for job in snapshot['jobs']))
+        self.assertEqual(final['objective']['status'], 'complete', (final['objective'], final['team']))
+        run = final['current_run']['id']
+        self.assertTrue(any(event['kind'] == 'blocked_tasks_offered' and event.get('run_id') == run
+                            for event in final['events']))
+        self.assertFalse(any(event['kind'] == 'objective_decision_required' and event.get('run_id') == run
+                             for event in final['events']))
+        tasks = {task['id']: task for task in final['team']['tasks']}
+        self.assertEqual(tasks['T4']['write_paths'], ['README.md'])
+        self.assertIn('T4', tasks['T3']['dependencies'])
+        self.assertTrue(all(task['status'] == 'accepted' for task in tasks.values()))
 
     def test_real_permission_and_user_decision_are_not_relabelled_by_reason_text(self):
         for cause in ('permission_required', 'user_decision'):

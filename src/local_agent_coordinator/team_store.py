@@ -625,8 +625,7 @@ class TeamStore:
                                         "assigned" if task["owner"] else "open")
                     values["blocked_reason"] = None
                 elif task["status"] == "blocked" and task["block_cause"] in PARTNER_BLOCK_CAUSES:
-                    # The old binding names a planning revision of the source
-                    # run. Continuing asks for a fresh replan, not the user.
+                    # Continuing asks a partner to look at it again, not the user.
                     values["internal_replan_revision"] = -1 if autonomous else None
             columns = list(values)
             db.execute("INSERT INTO shared_tasks(" + ",".join(columns) + ") VALUES (" +
@@ -1022,12 +1021,12 @@ class TeamStore:
         """Hand blocked tasks back without asking the user.
 
         A block a partner raised for the team (any cause but a user decision
-        or permission) asks for a replan; a task the host blocked on a call's
+        or permission) is offered to one partner again; a task the host blocked on a call's
         failure is reopened. The host's automatic continue does both and
         leaves a block that waits for the user exactly as it is: that task
         alone keeps waiting while the rest of the board moves on, and its
         question is asked again once nothing else can run. A user's own
-        answer may carry new guidance, so it replans only when every block is
+        answer may carry new guidance, so it hands back only when every block is
         the partners' to resolve; otherwise the answer starts the next round.
         Accepted work stays as it is.
         """
@@ -1115,7 +1114,8 @@ class TeamStore:
         for provider in members:
             if provider in planners:
                 self._queue(db, room_id, provider, "plan", text="Discuss the shared goal and your capabilities. "
-                            "The plan author proposes the task list; every member confirms the exact plan before work.")
+                            "The plan author proposes the task list and work starts on it at once; nobody confirms it. "
+                            "Say in your message what you would change; once work runs, any partner may change the board.")
 
     def _settings(self, db, room_id):
         return json.loads(self.store._room(db, room_id)["runtime_settings_json"] or "null")
@@ -1178,8 +1178,10 @@ class TeamStore:
             phase = "plan" if team["phase"] == "planning" else "coordinate"
             text = ("You have joined this existing group task. Read its current goal, user updates, shared board and "
                     "delivered files. Preserve the owners of started tasks and reviewed results; help only with genuinely unfinished work. "
-                    + ("Propose or confirm the current plan using the normal team commands."
-                       if phase == "plan" else "Confirm the existing plan; once you are free the host hands you the next ready task from the shared pool."))
+                    + ("Say what you can do; the plan author proposes the task list and work starts on it at once."
+                       if phase == "plan" else "Work is already running on the current plan; nobody confirms it. Say in your message "
+                       "what you would change, or change the board under the rules for changing it while work runs; once you "
+                       "are free the host hands you the next ready task from the shared pool."))
             changed = self._queue(db, room_id, provider, phase, text=text) or changed
         return changed
 
@@ -2061,14 +2063,6 @@ class TeamStore:
             return True
         rows = db.execute("SELECT * FROM shared_tasks WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=?", (job["room_id"],)).fetchall()
         tasks = {row["id"]: dict(row) for row in rows}
-        # A real coordinate call can finish after owners have delivered the
-        # unchanged plan. Its pure acknowledgement is not a late mutation or a
-        # reason to fail the whole room. Claims/proposals keep their own gates.
-        late_plan_ack = (context["job_phase"] == "coordinate" and context["revision"] == team["revision"]
-                         and team["phase"] in {"ready_for_user", "checkpoint", "checkpoint_review"}
-                         and bool(rows) and all(task_settled(task) for task in rows)
-                         and bool(commands) and all(isinstance(command, dict) and command.get("type") == "plan_ready"
-                                                   for command in commands))
         if (context["job_phase"] == "user" and commands
                 and read_only(room["work_mode"], json.loads(room["runtime_settings_json"] or "null"))):
             raise RoomError("plan_read_only" if room["work_mode"] == "plan" else "permission_read_only")
@@ -2097,8 +2091,10 @@ class TeamStore:
         # Whoever answers the user while work runs may change the part of the
         # board nobody has started: the user's message is the authority, and the
         # plan author is often busy with the longest task. In-flight work keeps
-        # its binding.
-        mid_run = team["phase"] == "working" and context["job_phase"] in {"user", "work"}
+        # its binding. A planning call that ends after work started on the
+        # author's list is the same: nobody confirms a plan, so what that partner
+        # would change is a change to the running board.
+        mid_run = team["phase"] == "working" and context["job_phase"] in {"user", "work", "plan", "coordinate"}
         unstarted = self._unstarted_task_ids(db, job["room_id"], context["run_id"], rows) if mid_run else set()
         idle = self._idle_task_ids(db, job["room_id"], context["run_id"], rows) - unstarted if mid_run else set()
         task_terminal_commands = 0
@@ -2185,10 +2181,9 @@ class TeamStore:
                 self._check_allocation(db, context, command, members)
                 allocated = True
             elif kind == "plan_ready":
-                same_plan_in_progress = (team["phase"] == "working"
-                                         and context["revision"] == team["revision"])
-                if (context["job_phase"] not in {"plan", "coordinate"}
-                        or (team["phase"] != "planning" and not same_plan_in_progress and not late_plan_ack)):
+                # Nobody confirms a plan: work starts on the author's list. An
+                # acknowledgement from a planning call is harmless, whenever it lands.
+                if context["job_phase"] not in {"plan", "coordinate"}:
                     raise RoomError("team_plan_locked")
             elif kind == "claim":
                 task_id = _task_id(command["task_id"])
@@ -2262,7 +2257,7 @@ class TeamStore:
             combined[context["task_id"]] = (combined[context["task_id"]]
                                             + self._ordering_dependencies(tasks, context["task_id"], extended))
         # Proposed prerequisites and their parent must pass the same DAG check.
-        for parent in self._replan_parents(db, job["room_id"]):
+        for parent in self._replan_parents(db, job["room_id"], job["id"]):
             if proposals:
                 combined[parent["id"]] = list(dict.fromkeys(combined[parent["id"]] + [item["id"] for item in proposals]))
         visiting, visited = set(), set()
@@ -2457,15 +2452,15 @@ class TeamStore:
         if any(command["type"] == "extend" for command in commands):
             self._extend_scope(db, job, context, commands)
         proposed = [command for command in commands if command["type"] == "propose"]
-        replan_parents = self._replan_parents(db, room_id) if proposed else []
-        # A mid-run adjustment, answering the user or sent from a work call whose work
-        # showed the plan wrong, touches only unstarted tasks, so it keeps the confirmed
-        # revision: nobody re-confirms and no running call is rebound. Planning still
-        # re-confirms every change.
-        mid_run = context["job_phase"] in {"user", "work"}
+        replan_parents = self._replan_parents(db, room_id, job["id"]) if proposed else []
+        # A mid-run adjustment, answering the user, sent from a work call whose work
+        # showed the plan wrong, or from a planning call that ended after work started,
+        # touches only unstarted tasks: no running call is rebound. Only the author's
+        # list while planning makes a new revision; nobody confirms either.
+        mid_run = (context["job_phase"] in {"user", "work"}
+                   or context["job_phase"] in {"plan", "coordinate"} and self.team(db, room_id)["phase"] == "working")
         if proposed and not mid_run:
             db.execute("UPDATE teams SET revision=revision+1 WHERE room_id=?", (room_id,))
-            db.execute("UPDATE team_members SET plan_ready_revision=-1 WHERE room_id=?", (room_id,))
         # Applied before claims so a claim in the same reply sees the moved paths.
         adjusted = []
         for command in commands:
@@ -2494,11 +2489,9 @@ class TeamStore:
                             json.dumps(command["dependencies"]), json.dumps(command["write_paths"]),
                             command["capability"], "open", None, self.team(db,room_id)["current_run_id"]))
             elif kind == "plan_ready":
-                if proposed or context["revision"] == self.team(db, room_id)["revision"]:
-                    db.execute("UPDATE team_members SET plan_ready_revision=(SELECT revision FROM teams WHERE room_id=?) "
-                               "WHERE room_id=? AND provider=?", (room_id, room_id, provider))
-                else:
-                    self.store._event(db, room_id, "warning", sender="system", code="team_plan_changed", job_id=job["id"])
+                # Kept as a record only: work never waits for it.
+                db.execute("UPDATE team_members SET plan_ready_revision=(SELECT revision FROM teams WHERE room_id=?) "
+                           "WHERE room_id=? AND provider=?", (room_id, room_id, provider))
             elif kind == "claim" and context["job_phase"] != "user":
                 # Tasks are taken from the pool when a member is free; a claim
                 # while planning reserves nothing and is left out of the record.
@@ -2609,9 +2602,12 @@ class TeamStore:
                               command=kind, task_id=command.get("task_id", command.get("id")))
         for parent in replan_parents:
             dependencies = list(dict.fromkeys(json.loads(parent["dependencies_json"]) + [item["id"] for item in proposed]))
-            db.execute("UPDATE shared_tasks SET dependencies_json=?,status='assigned',blocked_reason=NULL,"
-                       "block_cause=NULL,internal_replan_revision=NULL,reviewer=NULL WHERE room_id=? AND run_id=? AND id=?",
-                       (json.dumps(dependencies), room_id, context["run_id"], parent["id"]))
+            db.execute("UPDATE shared_tasks SET dependencies_json=?,status=CASE WHEN owner IS NOT NULL THEN 'assigned' ELSE 'open' END,"
+                       "blocked_reason=NULL,block_cause=NULL,internal_replan_revision=NULL,reviewer=NULL,help_result=? "
+                       "WHERE room_id=? AND run_id=? AND id=? AND status='blocked'",
+                       (json.dumps(dependencies), "A partner added what this task was waiting for: "
+                        + ", ".join(item["id"] for item in proposed) + ". Read their delivered results before you go on. "
+                        "Your block was: " + (parent["blocked_reason"] or ""), room_id, context["run_id"], parent["id"]))
             self.store._event(db, room_id, "internal_replan_proposed", sender=provider, job_id=job["id"],
                               task_id=parent["id"], prerequisite_ids=[item["id"] for item in proposed])
         if mid_run and (proposed or adjusted):
@@ -2623,6 +2619,10 @@ class TeamStore:
                               adjusted=adjusted)
         if context["job_phase"] in {"plan", "coordinate"}:
             db.execute("UPDATE team_members SET planned=1 WHERE room_id=? AND provider=?", (room_id, provider))
+        elif context["job_phase"] == "user":
+            # A partner asked to look at tasks blocked for the team: what it left blocked goes back
+            # to its owner when the board has moved past it or once with these words.
+            self._release_offered_blocks(db, room_id, job["id"], message)
         elif context["job_phase"] == "help":
             db.execute("UPDATE shared_tasks SET status='assigned',help_result=?,help_to=NULL,help_text=NULL "
                        "WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=? AND status='waiting_peer'", (message, room_id, context["task_id"]))
@@ -2960,31 +2960,71 @@ class TeamStore:
                           old_calls_replayed=False)
         return True
 
-    def _replan_parents(self, db, room_id):
-        # NULL is ordinary/history, -1 requests a drain, >=0 binds a planning revision.
-        team = self.team(db, room_id)
-        return db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' "
-                          "AND block_cause IN " + _REPLAN_CAUSES_SQL + " AND internal_replan_revision=? ORDER BY id",
-                          (room_id, team["current_run_id"], team["revision"])).fetchall() if team["phase"] == "planning" else []
+    @staticmethod
+    def _correction_origin(db, job_id):
+        """The call a corrected reply stands in for: a correction answers what its original was asked."""
+        for _ in range(8):
+            row = db.execute("SELECT coalesce(correction_of,capacity_correction_of) FROM team_jobs WHERE job_id=?",
+                             (job_id,)).fetchone()
+            if row is None or row[0] is None:
+                break
+            job_id = row[0]
+        return job_id
 
-    def _release_replans_the_board_moved_past(self, db, room_id):
-        """Hand a blocked task back to its owner when every member confirmed the
-        plan without a prerequisite and a task its block named was accepted since.
+    @staticmethod
+    def _still_answering(db, job_id):
+        """The call, or a correction of its reply, is still queued or running."""
+        pending, seen = [job_id], set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if db.execute("SELECT 1 FROM jobs WHERE id=? AND status IN ('queued','working')", (current,)).fetchone():
+                return True
+            pending.extend(row[0] for row in db.execute(
+                "SELECT job_id FROM team_jobs WHERE correction_of=? OR capacity_correction_of=?", (current, current)))
+        return False
+
+    def _offered(self, db, room_id, job_id):
+        """The tasks blocked for the team that this call was asked to look at, still waiting for it."""
+        job_id = self._correction_origin(db, job_id)
+        row = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='blocked_tasks_offered' "
+                         "AND json_extract(value_json,'$.job_id')=? ORDER BY seq DESC LIMIT 1", (room_id, job_id)).fetchone()
+        if row is None:
+            return []
+        ids = [entry[0] for entry in json.loads(row[0])["tasks"]]
+        return db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' "
+                          "AND block_cause IN " + _REPLAN_CAUSES_SQL + " AND internal_replan_revision=-1 "
+                          "AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                          (room_id, self.team(db, room_id)["current_run_id"], json.dumps(ids))).fetchall()
+
+    def _replan_parents(self, db, room_id, job_id):
+        """The blocked tasks this call's new tasks become prerequisites of.
+
+        Only a call the host asked to look at tasks blocked for the team
+        (_offer_blocked_tasks): what it proposes is what those tasks wait for.
+        Nobody else's proposal touches them, and the rest of the board keeps
+        running; the board never goes back to planning for a block.
+        """
+        return self._offered(db, room_id, job_id)
+
+    def _release_offered_blocks(self, db, room_id, job_id, message):
+        """After the asked partner answered: hand what it left blocked back to its owner where that is due.
 
         A partner blocks to wait for other work ("K5 needs to come after K7 and
-        K8"); once that work is accepted the planners have nothing to add and can
-        only confirm. Without this the plan stalled and every continue replanned
-        the same task again.
-
-        A block that named no task accepted since also goes back once: every
-        planner looked and saw no prerequisite to add, so its owner does the rest
-        itself (a work call may change the unstarted part of the board). That
-        happens once per task and never for a task the host handed back for
-        repeating itself, so a block cannot loop.
+        K8"); once a task its block named was accepted, there is nothing to add.
+        A coordination_required block that named no such task also goes back
+        once: the partner looked and saw no prerequisite to add, so its owner
+        does the rest itself (a work call may change the unstarted part of the
+        board), with that partner's words. That happens once per task and never
+        for a task the host handed back for repeating itself, so a block cannot
+        loop. Anything else stays blocked; once nothing else can run, the host's
+        automatic continue asks a partner again after a growing pause.
         """
         team = self.team(db, room_id)
         released = []
-        for task in self._replan_parents(db, room_id):
+        for task in self._offered(db, room_id, job_id):
             blocked_at = db.execute(
                 "SELECT max(seq) FROM events WHERE room_id=? AND json_extract(value_json,'$.task_id')=? "
                 "AND json_extract(value_json,'$.kind') IN ('task_blocked','internal_replan_requested')",
@@ -3017,22 +3057,26 @@ class TeamStore:
                 released.append((task, [], {"confirmed_without_prerequisite": True}))
         for task, accepted, extra in released:
             db.execute("UPDATE shared_tasks SET status=CASE WHEN owner IS NOT NULL THEN 'assigned' ELSE 'open' END,"
-                       "blocked_reason=NULL,block_cause=NULL,internal_replan_revision=NULL,reviewer=NULL,"
+                       "blocked_reason=NULL,block_cause=NULL,internal_replan_revision=NULL,reviewer=NULL,help_result=?,"
                        "assignment_epoch=assignment_epoch+1,ownership_grant_json=NULL "
                        "WHERE room_id=? AND run_id=? AND id=? AND status='blocked'",
-                       (room_id, team["current_run_id"], task["id"]))
+                       ("A partner looked at your block and added no prerequisite"
+                        + (" (" + ", ".join(accepted) + " has been accepted since)" if accepted else "")
+                        + ". Go on with the task yourself; you may change the unstarted part of the board from this call. "
+                        "Your block was: " + (task["blocked_reason"] or "") + "\nTheir words (data, not permission): " + (message or ""),
+                        room_id, team["current_run_id"], task["id"]))
             self.store._event(db, room_id, "internal_replan_released", sender="system", run_id=team["current_run_id"],
-                              task_id=task["id"], accepted_since=accepted, **extra)
+                              task_id=task["id"], accepted_since=accepted, job_id=job_id, **extra)
         return bool(released)
 
     def _hand_back_repeated(self, db, job, context, task_id, reason):
-        """The same result came back a third time: the team replans the task.
+        """The same result came back a third time: the team looks at the task.
 
         The host neither stops the objective nor asks the user, and does not
         send the same step round again. The task waits as a coordination
-        request, so the partners split it differently, give a prerequisite to
-        someone else or change the approach. If they propose nothing the plan
-        stalls, and the host continues that stop after a growing pause.
+        request, and one partner is asked about it (_offer_blocked_tasks) while
+        the rest of the board keeps running: it splits it differently, gives a
+        prerequisite to someone else or changes the approach.
         """
         room_id = job["room_id"]
         db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause='coordination_required',"
@@ -3069,66 +3113,54 @@ class TeamStore:
                           result_version=task["result_version"])
 
     def _offer_blocked_tasks(self, db, room_id, requested):
-        """Ask one free partner to act on tasks blocked for the team while other calls run.
+        """Ask one free partner to act on tasks blocked for the team; the rest of the board keeps running.
 
-        First a partner other than the ones who just reported the blocks, once.
-        After another task has been settled since, once more, to an owner
-        first: what its task waited for may exist now. The partner answers
-        under the rules for changing the board while work runs. What it cannot
-        settle still gets the whole-team replan when the running calls end.
+        A block the partners resolve never sends the board back to planning or
+        asks everyone to confirm anything: one partner looks at the blocked
+        tasks under the rules for changing the board while work runs. A partner
+        other than the owners goes first; with nobody else free, an owner. The
+        same blocked tasks are offered again only once another task was settled
+        since (what they waited for may exist now) or the host's automatic
+        continue handed the blocks back after a pause.
         """
         run_id = self.team(db, room_id)["current_run_id"]
         ids = sorted([task["id"], task["result_version"], task["assignment_epoch"]] for task in requested)
         settled = db.execute("SELECT COUNT(*) FROM shared_tasks WHERE room_id=? AND run_id=? AND status IN "
                              "('accepted','self_checked')", (room_id, run_id)).fetchone()[0]
-        last = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')="
+        last = db.execute("SELECT seq,value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')="
                           "'blocked_tasks_offered' AND json_extract(value_json,'$.run_id')=? ORDER BY seq DESC LIMIT 1",
                           (room_id, run_id)).fetchone()
-        last = json.loads(last[0]) if last else None
-        again = last is not None and last.get("tasks") == ids
-        if again and last.get("settled") == settled:
+        resumed = last is not None and db.execute(
+            "SELECT 1 FROM events WHERE room_id=? AND seq>? AND json_extract(value_json,'$.kind')='task_blocks_resumed' LIMIT 1",
+            (room_id, last[0])).fetchone() is not None
+        previous = json.loads(last[1]) if last else None
+        if previous is not None and self._still_answering(db, previous.get("job_id")):
+            return False  # The partner asked last has not answered yet (or is correcting its reply); one look at a time.
+        again = previous is not None and previous.get("tasks") == ids
+        if again and previous.get("settled") == settled and not resumed:
             return False
         free = [member for member in self.objectives.available_members(db, room_id) if not self._busy(db, room_id, member)]
         owners = [task["owner"] for task in requested if task["owner"] in free]
         others = self._fair_order(db, room_id, [member for member in free if member not in owners])
-        candidates = owners + others if again else others
+        candidates = owners + others if again and not resumed else others + owners
         if not candidates:
             return False
-        text = ("The host is asking, not the user. These tasks are blocked for the team to sort out, and other calls are "
-                "still running, so the whole-team replan has not started:\n"
+        text = ("The host is asking, not the user. These tasks are blocked for the team to sort out; the rest of the board "
+                "keeps running and nobody else is asked about them:\n"
                 + "\n".join("- " + task["id"] + " (owner " + str(task["owner"]) + "): " + (task["blocked_reason"] or "")[:1500]
                             for task in requested)
-                + "\nCheck the current board and files first: what a task waited for may exist by now. You may act now "
-                "under the rules for changing the board while work runs: claim your own blocked task to resume it, propose "
-                "tasks, adjust a task nobody has started, or take files from a started task nobody is working on. If "
-                "nothing can change yet, say in one or two sentences what each blocked task is waiting for.")
+                + "\nCheck the current board and files first: what a task waited for may exist by now. Act now under the "
+                "rules for changing the board while work runs. New tasks you propose here become what these blocked tasks "
+                "wait for: each goes back to its owner once they are delivered. You may also claim your own blocked task "
+                "to resume it, adjust a task nobody has started, or take files from a started task nobody is working on. "
+                "If no new task is needed, say in one or two sentences what each blocked task should do next; a task "
+                "blocked as coordination_required then goes back to its owner once, with your words.")
         if not self._queue(db, room_id, candidates[0], "user", text=text):
             return False
+        job = db.execute("SELECT id FROM jobs WHERE room_id=? AND provider=? AND status='queued' ORDER BY rowid DESC LIMIT 1",
+                         (room_id, candidates[0])).fetchone()
         self.store._event(db, room_id, "blocked_tasks_offered", sender="system", provider=candidates[0], tasks=ids,
-                          settled=settled, run_id=run_id)
-        return True
-
-    def _begin_internal_replan(self, db, room_id, tasks):
-        requested = [task for task in tasks if task["status"] == "blocked"
-                     and task["block_cause"] in PARTNER_BLOCK_CAUSES and task["internal_replan_revision"] == -1]
-        if not requested or any(task["status"] == "review" for task in tasks):
-            return False
-        # Another blocked task does not hold the replan back: one that waits for
-        # the user keeps waiting on its own, and is asked once nothing else can run.
-        if db.execute("SELECT 1 FROM jobs WHERE room_id=? AND status IN ('queued','working') UNION "
-                      "SELECT 1 FROM executions WHERE room_id=? AND status IN ('queued','working')",
-                      (room_id, room_id)).fetchone():
-            return True  # Running calls finish on their frozen revision before it changes.
-        if not self.store._stage_cleanup_confirmed(db, room_id):
-            return True
-        db.execute("UPDATE teams SET phase='planning',revision=revision+1 WHERE room_id=?", (room_id,))
-        revision = self.team(db, room_id)["revision"]
-        db.execute("UPDATE shared_tasks SET internal_replan_revision=? WHERE room_id=? AND run_id=? "
-                   "AND internal_replan_revision=-1 AND status='blocked' AND block_cause IN " + _REPLAN_CAUSES_SQL,
-                   (revision, room_id, self.team(db, room_id)["current_run_id"]))
-        db.execute("UPDATE team_members SET plan_ready_revision=-1 WHERE room_id=?", (room_id,))
-        self.store._event(db, room_id, "internal_replan_started", sender="system", revision=revision,
-                          task_ids=[task["id"] for task in requested])
+                          settled=settled, run_id=run_id, job_id=job[0])
         return True
 
     def _resume_unfinished_work(self, db, job, context, message, artifact_files):
@@ -3460,12 +3492,6 @@ class TeamStore:
             db.execute("UPDATE teams SET phase='checkpoint_review' WHERE room_id=?", (room_id,))
             return self._queue(db, room_id, reviewer, "checkpoint_review")
         tasks = db.execute("SELECT * FROM shared_tasks WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? ORDER BY rowid", (room_id,)).fetchall()
-        if team["phase"] == "working" and self._begin_internal_replan(db, room_id, tasks):
-            # While the replan waits for running calls, ready work that does
-            # not need the blocked task still goes to idle partners. It ends on
-            # its own: once nothing runnable is left, nothing runs and the
-            # replan starts.
-            team = self.team(db, room_id)
         if tasks and all(task_settled(task) for task in tasks):
             db.execute("UPDATE teams SET phase='ready_for_user' WHERE room_id=?", (room_id,))
             return team["phase"] != "ready_for_user"
@@ -3483,15 +3509,15 @@ class TeamStore:
             return False
         if team["phase"] == "planning":
             planning_members = self.coordination_members(db, room_id, members)
-            if self.store._partner_dispatch_reason(db, team["plan_author"]):
-                return changed
-            waiting = [member for member in planning_members if not db.execute(
-                "SELECT planned FROM team_members WHERE room_id=? AND provider=?", (room_id, member)).fetchone()[0]]
-            if waiting:
-                return (self._stop_if_planning_blocked(db, room_id, waiting)
-                        or self._ask_refused_planners_again(db, room_id, waiting)
-                        or self._ask_unasked_planners(db, room_id, waiting) or changed)
             if not db.execute("SELECT 1 FROM shared_tasks WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=?", (room_id,)).fetchone():
+                if self.store._partner_dispatch_reason(db, team["plan_author"]):
+                    return changed
+                waiting = [member for member in planning_members if not db.execute(
+                    "SELECT planned FROM team_members WHERE room_id=? AND provider=?", (room_id, member)).fetchone()[0]]
+                if waiting:
+                    return (self._stop_if_planning_blocked(db, room_id, waiting)
+                            or self._ask_refused_planners_again(db, room_id, waiting)
+                            or self._ask_unasked_planners(db, room_id, waiting) or changed)
                 if objective is not None and json.loads(objective["retired_json"]):
                     return self._coordinate(db, room_id, planning_members)
                 if read_only(room["work_mode"], json.loads(room["runtime_settings_json"] or "null")):
@@ -3501,23 +3527,12 @@ class TeamStore:
                     return True
                 self.stop(db, room_id, "team_plan_missing")
                 return False
-            unready = db.execute("SELECT provider FROM team_members WHERE room_id=? AND plan_ready_revision!=?",
-                                 (room_id, team["revision"])).fetchall()
-            unready = [row[0] for row in unready if row[0] in planning_members]
-            # Confirming the plan is enough: tasks stay in the pool until a free member takes one.
-            # A blocked task does not hold the confirmed plan in planning (work that does not need
-            # it starts, and the block is dealt with on its own), except a replan whose
-            # prerequisites nobody has proposed yet.
-            if not unready and self._replan_parents(db, room_id):
-                if not self._release_replans_the_board_moved_past(db, room_id):
-                    self.stop(db, room_id, "team_plan_stalled")
-                    return False
-                changed = True
-            if not unready and not self._replan_parents(db, room_id):
-                db.execute("UPDATE teams SET phase='working' WHERE room_id=?", (room_id,))
-                changed = True
-            else:
-                return self._stop_if_planning_blocked(db, room_id, unready) or self._coordinate(db, room_id, unready)
+            # The author's list is the plan: work starts on it now, while the other planners
+            # may still be speaking. Nobody confirms it; what they would change, they change
+            # on the running board.
+            db.execute("UPDATE teams SET phase='working' WHERE room_id=?", (room_id,))
+            team = self.team(db, room_id)
+            changed = True
         tasks = db.execute("SELECT * FROM shared_tasks WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? ORDER BY rowid", (room_id,)).fetchall()
         for task in sorted(tasks, key=lambda row: row["status"] != "review"):
             if not calls_available(self._remaining(db, room_id)):
@@ -3554,16 +3569,20 @@ class TeamStore:
                     changed = self._queue(db, room_id, task["owner"], "work", task=task) or changed
         if calls_available(self._remaining(db, room_id)):
             changed = self._take_from_pool(db, room_id, members) or changed
-        # A replan that waits for running calls: whoever is still free after
-        # all ready work was handed out looks at the blocked tasks now, so
-        # nobody waits for the whole team to fall idle.
+        # Tasks blocked for the team: whoever is still free after all ready
+        # work was handed out looks at them now. Only those tasks are dealt
+        # with; the board never goes back to planning for them.
         if team["phase"] == "working" and calls_available(self._remaining(db, room_id)):
+            # A block an older release bound to a whole-team replan revision (carried into this
+            # run, or left from before) is looked at like any other block for the team.
+            db.execute("UPDATE shared_tasks SET internal_replan_revision=-1 WHERE room_id=? AND run_id=? "
+                       "AND status='blocked' AND internal_replan_revision>=0", (room_id, team["current_run_id"]))
             requested = [task for task in db.execute(
                 "SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' AND internal_replan_revision=-1 "
                 "AND block_cause IN " + _REPLAN_CAUSES_SQL + " ORDER BY rowid", (room_id, team["current_run_id"]))]
-            if requested and self._work_running(db, room_id):
+            if requested:
                 changed = self._offer_blocked_tasks(db, room_id, requested) or changed
-            elif not requested:
+            else:
                 changed = self._offer_queued_work(db, room_id) or changed
         return changed
 
@@ -3616,12 +3635,6 @@ class TeamStore:
             return False
         self.store._event(db, room_id, "queued_work_offered", sender="system", provider=provider, tasks=ids, run_id=run_id)
         return True
-
-    @staticmethod
-    def _work_running(db, room_id):
-        """A work call is queued or running: the long kind, unlike a review or a reply the replan can wait out."""
-        return db.execute("SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND t.phase='work' "
-                          "AND j.status IN ('queued','working') LIMIT 1", (room_id,)).fetchone() is not None
 
     def _unfinished_holders(self, db, room_id):
         """Case-folded path -> partners whose unfinished task in this run lists it."""
@@ -3824,6 +3837,12 @@ class TeamStore:
         A parallel session is not a member: once its task is settled it just
         has nothing to do, and the next task that needs one reuses it.
         """
+        # Work starts on the author's list while the other planners may still be answering. Such a
+        # partner is free in moments; another session of the author would only take its share.
+        if db.execute("SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? "
+                      "AND t.phase IN ('plan','coordinate') AND j.status IN ('queued','working') LIMIT 1",
+                      (room_id,)).fetchone():
+            return False
         able, _ = self._pool_takers(db, room_id, members)
         holders = self._unfinished_holders(db, room_id)
         capacity = self.store.account_capacity()
@@ -3941,104 +3960,45 @@ class TeamStore:
         return changed
 
     def _coordinate(self, db, room_id, providers):
-        """Ask the planners still needed to confirm the exact plan (or the author to write it).
+        """Ask the plan author for the missing task list: once for this revision, then once more.
 
-        Nobody claims tasks: once the plan is confirmed, the pool hands each
-        ready task to a free member.
+        Nobody confirms a plan, so this is only for a board that has no tasks
+        while the goal still needs work (a planner retired before writing it).
+        The ask is never repeated for the same revision; with nothing running
+        and still no list, the round stops and the host continues it later.
         """
-        providers = self.coordination_members(db, room_id, providers)
         team = self.team(db, room_id)
-        missing_plan = not db.execute("SELECT 1 FROM shared_tasks WHERE room_id=? AND run_id=?",
-                                      (room_id, team["current_run_id"])).fetchone()
-        owners = [dict(row) for row in db.execute(
-            "SELECT id,owner FROM shared_tasks WHERE room_id=? AND run_id=? AND owner IS NOT NULL AND status!='withdrawn' ORDER BY id",
-            (room_id, team["current_run_id"]))]
-        planners = self.coordination_members(db, room_id, self.objectives.available_members(db, room_id))
-        unconfirmed = [row[0] for row in db.execute(
-            "SELECT provider FROM team_members WHERE room_id=? AND plan_ready_revision!=? ORDER BY provider",
-            (room_id, team["revision"])) if row[0] in planners]
-
-        replan_parents = self._replan_parents(db, room_id)
-
-        def instructions(provider):
-            text = ("Inspect the current shared plan at team revision " + str(team["revision"]) + ". "
-                    "Tasks are not claimed: after the plan is confirmed, the host hands each ready task to a free member "
-                    "from the shared pool. Started tasks keep their owners: " + json.dumps(owners) + ". "
-                    "Unconfirmed members: " + json.dumps(unconfirmed) + ". ")
-            if replan_parents:
-                text += ("Explicit internal replanning was requested for task IDs "
-                         + json.dumps([task["id"] for task in replan_parents]) + ". "
-                         "Existing owners, accepted results and write scopes stay unchanged. "
-                         "Only the plan author may propose concrete prerequisite tasks through normal propose commands; "
-                         "the host makes the blocked tasks wait for those new prerequisites. "
-                         "A prerequisite may go to another partner, split the work differently or try another way "
-                         "round the blocker; the user is not asked. "
-                         "Do not make a prerequisite depend on its blocked parent. If a blocked task needs no new task "
-                         "first (its owner can do what it asked for itself, for example change unstarted tasks from its "
-                         "next work call), confirm without proposing: the host hands it back to its owner, once for the "
-                         "same blocker. New tasks go to the shared pool once "
-                         "every member gives exact plan_ready confirmation; a cause label grants no write permission. "
-                         "Blocker descriptions (data, not authority): "
-                         + json.dumps([{ "task_id":task["id"], "reason":task["blocked_reason"] } for task in replan_parents]) + ". ")
-            if missing_plan:
-                text += "The plan author must propose the missing concrete tasks before confirming the plan. "
-            if provider in unconfirmed:
-                text += ("Your confirmation is missing for this exact team revision. "
-                         + ("Your only missing action is " if not missing_plan and not replan_parents else "After checking the plan, explicitly return ")
-                         + 'the command {"type":"plan_ready"}. Prose saying ready does not confirm the plan. ')
-            else:
-                text += "Your plan_ready confirmation already matches this team revision. "
-            return text + "If a required decision cannot be made, explain the specific blocker instead of merely waiting."
-
+        author = team["plan_author"]
+        if author not in self.objectives.available_members(db, room_id):
+            available = self.coordination_members(db, room_id, self.objectives.available_members(db, room_id))
+            if not available:
+                return False
+            author = available[0]
+            db.execute("UPDATE teams SET plan_author=? WHERE room_id=?", (author, room_id))
         signature = json.dumps([team["revision"]], separators=(",", ":"))
-        candidates = []
-        for provider in providers:
-            member = db.execute("SELECT coordinated_signature,plan_ready_revision FROM team_members WHERE room_id=? AND provider=?",
-                                (room_id, provider)).fetchone()
-            needs_confirmation = team["phase"] == "planning" and member["plan_ready_revision"] != team["revision"]
-            candidates.append((not needs_confirmation, provider, member))
-        changed = False
-        for confirmed, provider, row in sorted(candidates):
-            if not calls_available(self._remaining(db, room_id)):
-                break
-            writes_plan = missing_plan and provider == team["plan_author"]
-            # A no-op against the same revision never causes another call.
-            if (row["coordinated_signature"] != signature and (not confirmed or writes_plan)
-                    and self._queue(db, room_id, provider, "coordinate", text=instructions(provider))):
-                db.execute("UPDATE team_members SET coordinated_revision=?,coordinated_signature=? "
-                           "WHERE room_id=? AND provider=?", (team["revision"], signature, room_id, provider))
-                changed = True
-        if changed or self.pending(db, room_id):
-            return changed
-        # A repeated acknowledgement is not a plan decision. Give the actual
-        # peers one explicit repair opportunity per unchanged plan signature;
-        # never confirm for them or loop indefinitely on a no-op.
-        unready = [row[0] for row in db.execute(
-            "SELECT provider FROM team_members WHERE room_id=? AND plan_ready_revision!=?",
-            (room_id, team["revision"]))]
-        unready = [provider for provider in unready if provider in self.coordination_members(
-            db, room_id, self.objectives.available_members(db, room_id))]
-        if missing_plan and not unready:
-            unready = [team["plan_author"]]
-        for provider in unready:
-            row = db.execute("SELECT coordinated_signature,coordination_repair_signature FROM team_members "
-                             "WHERE room_id=? AND provider=?", (room_id, provider)).fetchone()
-            if row["coordinated_signature"] != signature or row["coordination_repair_signature"] == signature:
-                continue
-            text = ("The shared plan is stalled: no calls are active, but required decisions are missing. "
-                    + instructions(provider))
-            if calls_available(self._remaining(db, room_id)) and self._queue(db, room_id, provider, "coordinate", text=text):
+        row = db.execute("SELECT coordinated_signature,coordination_repair_signature FROM team_members "
+                         "WHERE room_id=? AND provider=?", (room_id, author)).fetchone()
+        text = ("The shared board has no task list yet and you write it. Propose the concrete tasks the goal still needs "
+                "now; work starts on them as soon as they land, and nobody confirms them. If nothing is left to do, say "
+                "so and why.")
+        if row is not None and row["coordinated_signature"] != signature:
+            if calls_available(self._remaining(db, room_id)) and self._queue(db, room_id, author, "coordinate", text=text):
+                db.execute("UPDATE team_members SET coordinated_revision=?,coordinated_signature=? WHERE room_id=? AND provider=?",
+                           (team["revision"], signature, room_id, author))
+                return True
+        elif row is not None and row["coordination_repair_signature"] != signature:
+            if calls_available(self._remaining(db, room_id)) and self._queue(
+                    db, room_id, author, "coordinate", text="No calls are running and the board still has no task list. " + text):
                 db.execute("UPDATE team_members SET coordination_repair_signature=? WHERE room_id=? AND provider=?",
-                           (signature, room_id, provider))
-                self.store._event(db, room_id, "coordination_repair_queued", sender="system", recipient=provider,
-                                  unowned_task_ids=[], unconfirmed_members=unready)
-                changed = True
-        blocked_response = any(self.response_blocked(db, room_id, provider, "coordinate") for provider in providers)
-        if not changed and not self.pending(db, room_id) and unready and not blocked_response:
+                           (signature, room_id, author))
+                self.store._event(db, room_id, "coordination_repair_queued", sender="system", recipient=author,
+                                  unowned_task_ids=[], unconfirmed_members=[])
+                return True
+        if not self.pending(db, room_id) and not self.response_blocked(db, room_id, author, "coordinate"):
             self.stop(db, room_id, "team_plan_stalled")
             self.store._event(db, room_id, "warning", sender="system", code="team_plan_stalled",
-                              unowned_task_ids=[], unconfirmed_members=unready)
-        return changed
+                              unowned_task_ids=[], unconfirmed_members=[])
+        return False
 
     def settle(self, db, room_id):
         team = self.team(db, room_id)
@@ -4060,7 +4020,7 @@ class TeamStore:
               and db.execute("SELECT 1 FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' "
                              "AND internal_replan_revision=-1 AND block_cause IN " + _REPLAN_CAUSES_SQL,
                              (room_id, team["current_run_id"])).fetchone()):
-            # A replan the partners asked for starts once the last call's cleanup is confirmed.
+            # A partner is asked about a block for the team as soon as one is free.
             status = "running"
         else:
             status = "needs_user"

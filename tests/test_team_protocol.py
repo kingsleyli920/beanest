@@ -421,8 +421,6 @@ class TeamProtocolArtifactBoundaryTests(unittest.IsolatedAsyncioTestCase):
         author, peer = store.claim(room_id, "claude"), store.claim(room_id, "codex")
         store.finish_job(author["id"], team_commands=[proposal(), {"type": "claim", "task_id": "main"}, {"type": "plan_ready"}])
         store.finish_job(peer["id"], team_commands=[])
-        confirmation = store.claim(room_id, "codex")
-        store.finish_job(confirmation["id"], team_commands=[{"type": "plan_ready"}])
         job = store.claim(room_id, "claude")
         self.service._prompt(job)
         return job
