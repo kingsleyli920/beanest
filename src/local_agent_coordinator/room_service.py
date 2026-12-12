@@ -126,6 +126,13 @@ _AUTO_CONTINUE_BACKOFF_SECONDS = (60, 300, 900, 1800, 3600)
 # An attempt that could not start (the continue was refused just then) is
 # tried again no sooner than this.
 _AUTO_CONTINUE_RETRY_SECONDS = 60
+# A kept scene (a call whose outcome is unknown) is recovered by the host this
+# many times since the user last spoke, each after the growing pause above;
+# then the room waits for the user and says why. Each recovery is a new run:
+# one read-only scene check by the partner whose call ended, then its work. At
+# worst that is 3 recoveries in about 6 minutes (15 s, 60 s, 300 s), about six
+# calls, per stuck scene until the user speaks, instead of one run an hour for ever.
+_KEPT_SCENE_RECOVERIES = 3
 
 
 # Reasons a blocked quota handoff resolves by itself once quota or a partner is back.
@@ -1908,6 +1915,9 @@ class RoomService(RoomPromptMixin):
                 snapshot["continuation"]["recipients"][member["id"]] = {
                     key: recipient[key] for key in ("can_send", "reason")}
         snapshot["stop_kind"] = self._stop_kind(snapshot, continuation)
+        # A kept scene the host has recovered as often as it will: the page says why it waits.
+        recovery = snapshot.pop("kept_scene_recovery", None)
+        snapshot["auto_recovery"] = recovery if (recovery or {}).get("spent") else None
         if snapshot["stop_kind"] == "auto":
             # How often this same stop has already been continued, and when the next attempt is due.
             scheduled = self._auto_continues.get(snapshot["room"]["id"])
@@ -2027,7 +2037,21 @@ class RoomService(RoomPromptMixin):
                 and (continuation is None or not continuation["can_send"]
                      or continuation["action"] not in self._auto_continue_actions(snapshot["team"].get("stop_reason")))):
             return None
+        if (self._kept_scene_recovery(snapshot) or {}).get("spent"):
+            return None
         return kind
+
+    def _kept_scene_recovery(self, snapshot):
+        """How often the host recovered this kept scene, and whether that is all it will do.
+
+        Judged once per snapshot; None when the stop is not a kept scene."""
+        if "kept_scene_recovery" not in snapshot:
+            code = (snapshot.get("team") or {}).get("stop_reason")
+            scene = self.store.kept_scene(snapshot["room"]["id"]) if continues_after_recovery_audit(code) else None
+            snapshot["kept_scene_recovery"] = scene and {
+                "code": code, "attempts": scene["attempts"], "limit": _KEPT_SCENE_RECOVERIES,
+                "spent": scene["attempts"] >= _KEPT_SCENE_RECOVERIES}
+        return snapshot["kept_scene_recovery"]
 
     @staticmethod
     def _auto_continue_actions(code):
@@ -3308,12 +3332,49 @@ class RoomService(RoomPromptMixin):
             # owners' own unfinished task paths; those stay for the owner.
             attestation = {"recovery_kind": "native_unconfirmed_restart", "candidate": requirements["unconfirmed_restart"],
                            "retained_owner_work": board_retained, "unowned_private_changes": unowned,
+                           # Nobody has looked when the host continues by itself: the owner of
+                           # each ended call does, read-only, first. A user who continues has seen the stop.
+                           "scene_checks": self._scene_checks(snapshot, requirements["unconfirmed_restart"], states)
+                                           if _BY_HOST.get() else [],
                            "current_binding": {"run_id": snapshot["current_run"]["id"], "revision": snapshot["current_run"]["revision"],
                                                "digest": snapshot["current_run"]["digest"]},
                            "old_commands_accepted": False}
             checked.append({"unconfirmed_restart": attestation})
         return (hashlib.sha256(json.dumps([checked, metadata_correction, partial_works], sort_keys=True).encode()).hexdigest(),
                 attestation, metadata_correction, partial_works)
+
+    def _scene_checks(self, snapshot, restart, states):
+        """What each work call that ended on its own task left in its owner's tree.
+
+        The restart abandons those calls; before working again, each owner
+        looks at exactly this scene read-only (see inspect_native_partial_after_recovery).
+        Changes the tree already held outside the task's paths are recorded as
+        found, so the check is held only to not adding to them. A tree that
+        cannot be read gets no check: its owner is told in previous_stop instead.
+        """
+        tasks = {task["id"]: task for task in snapshot["team"]["tasks"]}
+        checks = []
+        for ended in restart.get("ended_work", []):
+            task, state = tasks.get(ended["task_id"]), states.get(ended["provider"])
+            if task is None or state is None or task["owner"] != ended["provider"]:
+                continue
+            try:
+                changes = native_workspace.collect_changes(state["project"], state, task["write_paths"], resolved_conflicts=[])
+            except (native_workspace.NativeWorkspaceError, OSError, ValueError):
+                continue
+            observation = self._native_metadata_observation(state, changes, task["write_paths"], [])
+            observation.update(scene_check={"source_job_id": ended["job_id"], "error": ended["error"],
+                                            "stop_reason": restart["stop_reason"]},
+                               found_outside_task={item["path"]: self._private_digest(state, item["path"])
+                                                   for item in changes["blocked"]})
+            checks.append({**ended, "observation": observation})
+        return checks
+
+    def _unexpected_outside(self, changes, expected, state):
+        """Changes outside the task's paths that a scene check did not find there, byte for byte, already."""
+        found = (expected or {}).get("found_outside_task") or {}
+        return [item for item in changes["blocked"]
+                if item["path"] not in found or self._private_digest(state, item["path"]) != found[item["path"]]]
 
     def _audit_native_quota_checkpoint(self, snapshot, candidate):
         state = self.store.native_workspace(snapshot["room"]["id"], candidate["provider"])
@@ -6073,7 +6134,15 @@ class RoomService(RoomPromptMixin):
             self._auto_continues[room_id] = {"key": key, "at": self.clock(), "task": None, "delay": None, "refused": None}
             return
         if state["delay"] is None:
-            state["delay"] = _auto_continue_delay(self.store.auto_continue_state(room_id)[1])
+            if continues_after_recovery_audit(code):
+                # Counted per scene, not per board state: each recovery starts a new run.
+                scene = self.store.kept_scene(room_id)
+                if scene is None or scene["attempts"] >= _KEPT_SCENE_RECOVERIES:
+                    self._auto_continues.pop(room_id, None)
+                    return
+                state["delay"] = _auto_continue_delay(scene["attempts"])
+            else:
+                state["delay"] = _auto_continue_delay(self.store.auto_continue_state(room_id)[1])
         if state["task"] is not None:
             if state["task"].done():
                 # It ended without moving the room on (the continue was
@@ -6100,6 +6169,9 @@ class RoomService(RoomPromptMixin):
         if (snapshot["current_run"]["id"] != run_id or not continuation or not continuation["can_send"]
                 or continuation["action"] not in self._auto_continue_actions(code)):
             return
+        scene = self.store.kept_scene(room_id) if continues_after_recovery_audit(code) else None
+        if scene is not None and scene["attempts"] >= _KEPT_SCENE_RECOVERIES:
+            return
         token = _BY_HOST.set(True)
         try:
             await self._send_natural_action(snapshot, continuation["action"], None, "auto-continue-" + str(uuid4()),
@@ -6111,6 +6183,8 @@ class RoomService(RoomPromptMixin):
             return
         finally:
             _BY_HOST.reset(token)
+        if scene is not None:
+            self.store.note_auto_attempt(room_id, scene["scopes"], "scene_recovery", code)
         self.store.note_auto_continued(room_id, fingerprint, code, run_id)
         self.store.deliver_held_messages(room_id)
 
@@ -6607,7 +6681,7 @@ class RoomService(RoomPromptMixin):
                          task["write_paths"] if task else [])
                 changes = self._audited_native_changes(job, state, paths, correction.get("resolved_conflicts", []))
                 observed = self._native_metadata_observation(state, changes, paths, [])
-                if changes["blocked"] or observed["files"] != correction["files"]:
+                if self._unexpected_outside(changes, correction, state) or observed["files"] != correction["files"]:
                     raise RoomError("native_recovery_unpublished_changes")
             self.store.save_native_workspace(job["room_id"], job["provider"], state)
             return state
@@ -6921,7 +6995,7 @@ class RoomService(RoomPromptMixin):
         state = self.store.native_workspace(job["room_id"], job["provider"])
         changes = native_workspace.collect_changes(state["project"], state, task["write_paths"], resolved_conflicts=[])
         actual = self._native_metadata_observation(state, changes, task["write_paths"], [])
-        if changes["blocked"] or actual["files"] != expected["files"]:
+        if self._unexpected_outside(changes, expected, state) or actual["files"] != expected["files"]:
             raise RoomError("native_recovery_unpublished_changes")
         self.store.finish_job(job["id"], session_id=identity, message=parsed["message"], usage=usage,
                               team_commands=commands, native_partial_inspection=expected)

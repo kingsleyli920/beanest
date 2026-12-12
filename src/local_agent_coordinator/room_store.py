@@ -1329,6 +1329,43 @@ class RoomStore:
                 current = source
             return False
 
+    def _auto_attempts(self, db, room_id, scope, kinds=None):
+        """The host's own attempts on one scope since the user last spoke, oldest first.
+
+        A scope is what an attempt was for, "task:<id>" or "stop:<code>". The
+        board around it may change between attempts (a new run, new epochs);
+        the count does not start over for that, only for the user's own word.
+        """
+        rows = db.execute("SELECT value_json FROM events WHERE room_id=? AND seq>? "
+                          "AND json_extract(value_json,'$.kind')='auto_attempt' AND json_extract(value_json,'$.scope')=? "
+                          "ORDER BY seq", (room_id, self._latest_direct_user_seq(db, room_id), scope)).fetchall()
+        attempts = [json.loads(row[0]) for row in rows]
+        return [attempt for attempt in attempts if kinds is None or attempt.get("action") in kinds]
+
+    def note_auto_attempt(self, room_id, scopes, action, code):
+        with self._connection(write=True) as db:
+            run_id = (self._team.team(db, room_id) or {"current_run_id": None})["current_run_id"]
+            for scope in scopes:
+                self._event(db, room_id, "auto_attempt", sender="system", scope=scope, action=action, code=code, run_id=run_id)
+
+    def kept_scene(self, room_id):
+        """The scene a kept-scene stop left, and how often the host already recovered it.
+
+        Its scopes are the tasks whose calls ended (or the stop itself when no
+        task was involved); the count is the highest over them.
+        """
+        with self._connection() as db:
+            team = self._team.team(db, room_id)
+            if team is None or not team["stop_reason"]:
+                return None
+            tasks = sorted({row[0] for row in db.execute(
+                "SELECT DISTINCT t.task_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
+                "AND t.task_id IS NOT NULL AND j.status IN ('unknown','failed','interrupted')",
+                (room_id, team["current_run_id"]))})
+            scopes = ["task:" + task for task in tasks] or ["stop:" + team["stop_reason"]]
+            attempts = max(len(self._auto_attempts(db, room_id, scope, {"scene_recovery"})) for scope in scopes)
+            return {"code": team["stop_reason"], "scopes": scopes, "attempts": attempts}
+
     def note_auto_continued(self, room_id, fingerprint, code, source_run_id):
         with self._connection(write=True) as db:
             self._event(db, room_id, "objective_auto_continued", sender="system", fingerprint=fingerprint,
@@ -3561,7 +3598,7 @@ class RoomStore:
                             or not self._native_continuation_requires_recovery(db, room_id)
                             or not self._stage_cleanup_confirmed(db, room_id)):
             return None
-        jobs = db.execute("SELECT j.* FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
+        jobs = db.execute("SELECT j.*,t.phase AS team_phase,t.task_id AS team_task_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
                           "WHERE t.run_id=? ORDER BY j.rowid", (team["current_run_id"],)).fetchall()
         if not generic and any(job["error"] in _NEVER_ABANDONED for job in jobs):
             return None
@@ -3598,10 +3635,14 @@ class RoomStore:
                     or not confined and native.get("side_effects_possible") is not False):
                 unverified.append(job["id"])
         codes = {job["error"] for job in unsettled if job["error"]} | ({team["stop_reason"]} if team["stop_reason"] else set())
+        # A work call that ended on its own task: its owner checks that scene first, read-only.
+        ended_work = [{"job_id": job["id"], "provider": job["provider"], "task_id": job["team_task_id"], "error": job["error"]}
+                      for job in unsettled if job["team_phase"] == "work" and job["team_task_id"]
+                      and job["status"] in {"unknown", "failed"}]
         return {"run_id": team["current_run_id"], "stop_reason": team["stop_reason"],
                 "paths": {owner: sorted(values) for owner, values in paths.items()},
                 "job_ids": [job["id"] for job in unsettled], "unverified_job_ids": unverified,
-                "errors": sorted(codes),
+                "errors": sorted(codes), "ended_work": ended_work,
                 **({"generic": True, "possibly_running_job_ids": running,
                     "shared_commit_unconfirmed": "project_commit_unconfirmed" in codes} if generic else {})}
 
@@ -4035,6 +4076,11 @@ class RoomStore:
                             or any(job["id"] in running or not self.native_job_identity_confirmed(db, job, member["session_id"])
                                    for job in ended)):
                         fresh.append(member["provider"])
+            scene_checks = (legacy_attestation or {}).get("scene_checks") or [] if unconfirmed_restart else []
+            if fresh is not None:
+                # The partner whose call ended looks at that scene in a new session:
+                # the old one may hold a half-finished turn it would pick up again.
+                fresh = sorted(set(fresh) | {check["provider"] for check in scene_checks})
             new_id = self._team.start_next(db, room_id, previous["original_goal"], team["plan_author"], **binding,
                 retry=True, source=recovery_source, execution_policy=json.loads(previous["policy_json"]), assessment=True,
                 verified_restart=True, fresh_native_recovery=fresh is None, fresh_providers=fresh)
@@ -4086,6 +4132,25 @@ class RoomStore:
                     "shared_commit_unconfirmed": unconfirmed_restart.get("shared_commit_unconfirmed", False),
                     "unowned_private_changes": legacy_attestation.get("unowned_private_changes") or []}
                 db.execute("UPDATE objectives SET continuation_json=? WHERE id=?", (json.dumps(continuation), objective["id"]))
+                # Each owner of an ended work call looks at what it left, read-only, before
+                # anything else runs; it decides whether to carry on or redo. Nothing is replayed.
+                inspections = []
+                for check in scene_checks:
+                    task = self._team.task(db, room_id, check["task_id"])
+                    if (task is None or task["owner"] != check["provider"] or task["status"] != "assigned"
+                            or check["provider"] in quota_blocked):
+                        continue
+                    observation = {**check["observation"], "scene_check": {
+                        **check["observation"]["scene_check"], "may_have_acted_outside_private_tree":
+                            check["job_id"] in set(unconfirmed_restart["unverified_job_ids"]),
+                        "process_may_still_be_running": check["job_id"] in running,
+                        "shared_commit_unconfirmed": unconfirmed_restart.get("shared_commit_unconfirmed", False)}}
+                    inspections.append(self._team.inspect_native_partial_after_recovery(
+                        db, room_id, {"job_id": check["job_id"], "task_id": check["task_id"], "provider": check["provider"]},
+                        observation))
+                if inspections:
+                    self._event(db, room_id, "native_partial_inspection_group", sender="system", run_id=new_id,
+                                inspection_job_ids=inspections, canonical_imported=False, scene_check=True)
             if context_limit:
                 objective = self._team.objectives.current(db, room_id)
                 continuation = json.loads(objective["continuation_json"] or "{}")

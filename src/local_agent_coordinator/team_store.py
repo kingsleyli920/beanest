@@ -1851,6 +1851,22 @@ class TeamStore:
                      "bytes only. Inspect the current files against their published baseline and the available historical "
                      "evidence; do not assume an earlier completion or test still describes them. Report exact gaps honestly. "
                      "A later work call must submit its own current result; the host will not accept an old command.")
+        scene = observation.get("scene_check")
+        if scene:
+            text += (" Your previous call on this task ended before the host could confirm its outcome ("
+                     + str(scene.get("error") or scene.get("stop_reason")) + "). Nothing from it was accepted and it will "
+                     "not be replayed. It may already have done part of the task. Check read-only what it left: the files "
+                     "in your working copy" + (", and anything it may have done outside this project (commits, pushes, "
+                     "files elsewhere)" if scene.get("may_have_acted_outside_private_tree") else "")
+                     + (", and whether a process it started is still running" if scene.get("process_may_still_be_running") else "")
+                     + (". The last publish to the shared files may or may not have landed: read them as they are now"
+                        if scene.get("shared_commit_unconfirmed") else "") + ". "
+                     "Your complete note must say whether the next work call should continue from what is there or redo "
+                     "the task, and what it found. Block only if you cannot go on; use cause user_decision only when "
+                     "the user must decide (for example whether to keep an effect outside this project).")
+            if observation.get("found_outside_task"):
+                text += (" These changed files outside this task were already in your working copy: "
+                         + ", ".join(sorted(observation["found_outside_task"])[:20]) + ". Leave them as they are for now.")
         if observation.get("help_repair_source_job_id"):
             text += (" These retained edits were proposed by another helper. They are not your previous accepted result. "
                      "Inspect only this task's canonical-owner paths against S, the original engineering request and the current D. "

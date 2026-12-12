@@ -16,12 +16,16 @@ class Store:
     def __init__(self, repeated=False, recovery_reason=None):
         self.repeated = repeated
         self.recovery_reason = recovery_reason
+        self.scene_recoveries = 0
 
     def native_recovery_reason(self, room_id):
         return self.recovery_reason
 
     def auto_continue_state(self, room_id):
         return "fingerprint", self.repeated
+
+    def kept_scene(self, room_id):
+        return {"code": "native_side_effects_unconfirmed", "scopes": ["task:T1"], "attempts": self.scene_recoveries}
 
 
 def service(repeated=False):
@@ -114,6 +118,12 @@ class QuotaBlockedRecoveryTests(unittest.TestCase):
         self.assertEqual(service()._stop_kind(self.kept(None), self.RECOVER), "auto")
         ordinary = snapshot(reason="service_shutdown"); ordinary["current_run"] = {"id": "run", "native_recovery_reason": "agent_quota_exhausted"}
         self.assertEqual(service()._stop_kind(ordinary, RESTART), "auto", "only a kept scene waits on the recovery")
+
+    def test_a_kept_scene_the_host_recovered_three_times_waits_for_the_user(self):
+        # Catches a kept scene that keeps reading "continues by itself" after the host's last try.
+        for attempts, expected in ((0, "auto"), (2, "auto"), (3, None), (7, None)):
+            value = service(); value.store.scene_recoveries = attempts
+            self.assertEqual(value._stop_kind(self.kept(None), self.RECOVER), expected, attempts)
 
     def test_the_list_reads_the_same_quota_wait_for_a_scheduled_continue(self):
         for recovery_reason, expected in (("agent_quota_exhausted", "quota_wait"), (None, "auto")):

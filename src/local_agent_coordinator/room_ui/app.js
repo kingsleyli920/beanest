@@ -595,6 +595,14 @@ function nowSummary(snapshot) {
   if (!namedStop && (outcome === 'unknown' || status === 'unknown' || room.status === 'unknown')) return { tone: 'bad', label: label(t("结果待确认")),
     title: t("上一步的结果还没确认"), text: t("执行结果还没核对清楚，豆窝不会自动重跑。可以先看看讨论里的记录。") };
   const stopped = ['stopped', 'interrupted'].includes(status) || outcome === 'stopped' || closedStatuses.has(room.status);
+  // room_service._KEPT_SCENE_RECOVERIES: the host recovered this same scene as often as it will.
+  const recovery = snapshot.auto_recovery;
+  if (stopped && recovery?.spent === true && Number(recovery.attempts) > 0) {
+    const reason = typeof recovery.code === 'string' ? recovery.code : stopReason;
+    return { tone: 'stop', label: label(t("等你看一下"), room.updated_at), title: t("同一处自动接着做了 {p0} 次，还是停下", { p0: recovery.attempts }),
+      text: [reason ? stoppedReasonMessage(snapshot, reason) : '',
+        t("豆窝不会再自动重试。看看讨论里伙伴查到了什么，点“继续推进”再试一次，或在下面说换个做法。"), doneNote].filter(Boolean).join(' ') };
+  }
   if (stopped) {
     const reason = typeof objective?.stop_reason === 'string' ? objective.stop_reason : '';
     const restarted = ['service_restarted', 'service_restarted_no_retry', 'service_shutdown'].includes(reason);
