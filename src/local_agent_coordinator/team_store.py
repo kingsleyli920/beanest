@@ -25,6 +25,9 @@ _QUEUED_WORK_AFTER_SECONDS = 300
 # The run stopped with nothing left but tasks waiting for something outside the room.
 OUTSIDE_WAIT = "external_dependency_waiting"
 _OUTSIDE_WAIT_REPORT_CHARACTERS = 4000
+# How long a task waiting outside the room is left alone after its owner's first, second, ... look
+# that found nothing; the last value repeats. Each look is a whole work call in the owner's session.
+_OUTSIDE_RECHECK_SECONDS = (300, 900, 1800, 3600, 7200)
 _OUTSIDE_WAIT_NOTE = ("Host: this task was waiting for a condition outside this room. Before anything else, check whether "
                       "that condition holds now. If it does, carry on with the task. If it does not, block again with cause "
                       "external_dependency and say only what is still missing; do not repeat work already done. "
@@ -636,10 +639,13 @@ class TeamStore:
                     # What the task waits for lies outside the room: no plan the partners write brings it
                     # about, and only looking tells whether it is there now. Its owner looks; the planners
                     # are not asked again for a prerequisite they already said they cannot add.
-                    values.update(status="assigned" if task["owner"] else "open", blocked_reason=None, block_cause=None,
-                                  internal_replan_revision=None,
-                                  help_result=_OUTSIDE_WAIT_NOTE + (task["blocked_reason"] or "")[:_OUTSIDE_WAIT_REPORT_CHARACTERS])
-                    looked_again.append(task["id"])
+                    values["internal_replan_revision"] = None
+                    # Each look is a whole work call. The room may be continued for other reasons
+                    # many times an hour; the task is looked at on its own, growing interval.
+                    if self._outside_recheck_due(db, room_id, task["id"]):
+                        values.update(status="assigned" if task["owner"] else "open", blocked_reason=None, block_cause=None,
+                                      help_result=_OUTSIDE_WAIT_NOTE + (task["blocked_reason"] or "")[:_OUTSIDE_WAIT_REPORT_CHARACTERS])
+                        looked_again.append(task["id"])
                 elif task["status"] == "blocked" and task["block_cause"] in PARTNER_BLOCK_CAUSES:
                     # The old binding names a planning revision of the source
                     # run. Continuing asks for a fresh replan, not the user.
@@ -2983,6 +2989,20 @@ class TeamStore:
                           previous_run_id=previous_run_id, handoff_seq=row["seq"], context_tokens=recorded["context_tokens"],
                           old_calls_replayed=False)
         return True
+
+    def _outside_recheck_due(self, db, room_id, task_id):
+        """Whether the owner of a task waiting outside the room should look again now.
+
+        Counted since the user last spoke: their word may have changed what the task waits for.
+        """
+        looks = [json.loads(row[0]) for row in db.execute(
+            "SELECT value_json FROM events WHERE room_id=? AND seq>? AND json_extract(value_json,'$.kind')="
+            "'outside_wait_rechecked' ORDER BY seq", (room_id, self.store._latest_direct_user_seq(db, room_id)))]
+        looks = [look for look in looks if task_id in look["task_ids"]]
+        if not looks:
+            return True
+        pause = _OUTSIDE_RECHECK_SECONDS[min(len(looks), len(_OUTSIDE_RECHECK_SECONDS)) - 1]
+        return self.store.clock() - looks[-1]["created_at"] >= pause
 
     def _rechecked_outside_waits(self, db, room_id):
         """Tasks this run handed back to their owners to look at an outside condition again."""

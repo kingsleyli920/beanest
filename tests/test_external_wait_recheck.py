@@ -5,7 +5,7 @@ Real SQLite task boards and the real native room service; provider transport is 
 import unittest
 from unittest.mock import patch
 
-from local_agent_coordinator import room_service
+from local_agent_coordinator import room_service, team_store
 from tests import test_native_room_service as native
 
 
@@ -30,10 +30,14 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
             return original(agent, context, cwd)
         return handler
 
-    async def retry(self, room, rounds=1):
-        """Let the host's automatic continue fire `rounds` times, with no waiting."""
+    async def retry(self, room, rounds=1, *, recheck_after=(0,)):
+        """Let the host's automatic continue fire `rounds` times, with no waiting.
+
+        recheck_after: how long a task waiting outside the room is left alone after each look.
+        """
         with patch.object(room_service, "_AUTO_CONTINUE_DELAY_SECONDS", 0), \
-                patch.object(room_service, "_AUTO_CONTINUE_BACKOFF_SECONDS", (0,)):
+                patch.object(room_service, "_AUTO_CONTINUE_BACKOFF_SECONDS", (0,)), \
+                patch.object(team_store, "_OUTSIDE_RECHECK_SECONDS", recheck_after):
             for _ in range(rounds):
                 before = len([e for e in (await self.service.read_room(room))["events"] if e["kind"] == "objective_auto_continued"])
                 for _ in range(20):
@@ -211,6 +215,47 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(state["calls"]), [("review", "T1"), ("review", "T2"), ("work", "T1"), ("work", "T2")])
         self.assertEqual((done["objective"]["status"], {task["id"]: task["status"] for task in done["team"]["tasks"]}),
                          ("complete", {"T1": "accepted", "T2": "accepted"}))
+
+    async def test_a_retry_that_comes_before_the_tasks_own_interval_leaves_it_alone(self):
+        # Catches the night of 2026-12-12: the art room also had a task stalled for another reason,
+        # so the host retried every few minutes, and every retry sent all three waiting tasks back to
+        # their owners. Thirty-six full work calls that only said "still not there" used a quarter of
+        # the week's Codex quota. A task now waits out its own growing interval, whatever the room does.
+        room, state = await self.start()
+        await self.retry(room, recheck_after=(300, 900))  # never looked before: looks at once
+        self.assertEqual(state["checks"], 2)
+        state["calls"].clear()
+        await self.retry(room, rounds=3, recheck_after=(300, 900))
+        waiting = await self.service.read_room(room)
+        self.assertEqual(state["calls"], [])
+        self.assertEqual(state["checks"], 2)
+        task = waiting["team"]["tasks"][0]
+        self.assertEqual((task["status"], task["block_cause"], task["blocked_reason"]),
+                         ("blocked", "external_dependency", "Check 2: another room still holds the exclusive lease."))
+        self.assertEqual((waiting["objective"]["status"], waiting["objective"]["stop_reason"], waiting["stop_kind"]),
+                         ("stopped", "external_dependency_waiting", "auto"))
+        self.assertEqual(len(self.events(waiting, "internal_replan_started")), 1)
+        # The interval is the task's own: another task nobody has looked at yet is due at once.
+        with patch.object(team_store, "_OUTSIDE_RECHECK_SECONDS", (300, 900)), self.service.store._connection() as db:
+            team = self.service.store._team
+            self.assertEqual((team._outside_recheck_due(db, room, "T1"), team._outside_recheck_due(db, room, "T9")), (False, True))
+        # Its interval over, it is looked at again.
+        with self.service.store._connection(write=True) as db:
+            db.execute("UPDATE events SET value_json=json_set(value_json,'$.created_at',json_extract(value_json,'$.created_at')-301) "
+                       "WHERE room_id=? AND json_extract(value_json,'$.kind')='outside_wait_rechecked'", (room,))
+        await self.retry(room, recheck_after=(300, 900))
+        self.assertEqual(state["checks"], 3)
+        # The second interval is the longer one.
+        with self.service.store._connection(write=True) as db:
+            db.execute("UPDATE events SET value_json=json_set(value_json,'$.created_at',json_extract(value_json,'$.created_at')-301) "
+                       "WHERE room_id=? AND json_extract(value_json,'$.kind')='outside_wait_rechecked'", (room,))
+        await self.retry(room, recheck_after=(300, 900))
+        self.assertEqual(state["checks"], 3)
+        with self.service.store._connection(write=True) as db:
+            db.execute("UPDATE events SET value_json=json_set(value_json,'$.created_at',json_extract(value_json,'$.created_at')-600) "
+                       "WHERE room_id=? AND json_extract(value_json,'$.kind')='outside_wait_rechecked'", (room,))
+        await self.retry(room, recheck_after=(300, 900))
+        self.assertEqual(state["checks"], 4)
 
 if __name__ == "__main__":
     unittest.main()
