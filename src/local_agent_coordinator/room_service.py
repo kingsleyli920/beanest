@@ -7211,7 +7211,9 @@ class RoomService(RoomPromptMixin):
                             await self._wait_for_connection(job, outages)
                             timeout = seconds_available(job["deadline"], self.clock())
                             job["session_id"] = result["session_id"]
-                            if outages == 1:
+                            if self._retry_in_full(job, result):
+                                prompt = CONNECTION_RESTORED_NOTICE + job.pop("prompt_in_full")
+                            elif outages == 1:
                                 prompt = CONNECTION_RESTORED_NOTICE + prompt
                             self.store.record_call_retry(job["id"], outages, "connection_restored")
                             continue
@@ -7222,6 +7224,8 @@ class RoomService(RoomPromptMixin):
                         if died or limited:
                             attempts += 1
                             invoked, cleanup_confirmed = False, True
+                            if self._retry_in_full(job, result):
+                                prompt = job.pop("prompt_in_full")
                             if native and limited:
                                 # Only so a room purge can find the session the refused call opened.
                                 self._retain_native_session_identity(job, result["native_execution"], result.get("session_id"))
@@ -7544,6 +7548,7 @@ class RoomService(RoomPromptMixin):
         return {"revision": current["revision"], "digest": _project_digest(current), "files": files}
 
     def _finish(self, job, result):
+        self._keep_prompt_session(job, result)
         partner_operation = self.store.partner_interruption(job["id"])
         if partner_operation:
             self.store.finish_partner_interruption(job["id"], partner_operation["id"], invoked=True)
@@ -7576,17 +7581,22 @@ class RoomService(RoomPromptMixin):
                                   uncertain=True)
             return
         usage = None
+        values = {}
         if isinstance(result.get("usage"), dict):
             allowed = spec.usage_fields if spec else ()
             values = {key: value for key, value in result["usage"].items()
                       if key in allowed and type(value) is int and value >= 0}
-            if values:
-                usage = {"source": spec.usage_source, "scope": "provider_reported_latest_result",
-                         "job_id": job["id"], "values": values, "observed_at": self.clock()}
-                last = result.get("last_iteration_usage")
-                if isinstance(last, dict):
-                    usage["last_iteration"] = {key: value for key, value in last.items()
-                                               if key in allowed and type(value) is int and value >= 0}
+        # How large the session's context is after this call, read from the tool's own session file.
+        size = result.get("context_tokens") if type(result.get("context_tokens")) is int and result["context_tokens"] >= 0 else None
+        if values or size is not None:
+            usage = {"source": spec.usage_source if spec else None, "scope": "provider_reported_latest_result",
+                     "job_id": job["id"], "values": values, "observed_at": self.clock()}
+            last = result.get("last_iteration_usage")
+            if values and isinstance(last, dict):
+                usage["last_iteration"] = {key: value for key, value in last.items()
+                                           if key in spec.usage_fields and type(value) is int and value >= 0}
+            if size is not None:
+                usage["context_tokens"] = size
         events = result.get("events", [])
         tool_seen = isinstance(events, list) and any(isinstance(event, dict) and event.get("type") == "tool_observed"
                                                    for event in events)

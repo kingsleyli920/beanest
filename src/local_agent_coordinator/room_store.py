@@ -16,7 +16,7 @@ import threading
 import time
 from uuid import UUID, uuid4
 
-from . import job_progress, roles
+from . import job_progress, roles, workload
 from .agent_registry import BEAN_STYLE_IDS, LEGACY_NAMES, default_bean_style, safe_agent_id
 from .parallel_sessions import is_lane, lane_number, partner_of
 from .runtime_settings import normalized_settings, RuntimeSettingsError, read_only, native_permission
@@ -330,6 +330,16 @@ class RoomStore:
                 # no row means the shared local login (all older sessions).
                 db.execute("CREATE TABLE IF NOT EXISTS native_session_homes (room_id TEXT NOT NULL, provider TEXT NOT NULL, "
                            "session_id TEXT NOT NULL, account_home TEXT NOT NULL, PRIMARY KEY(room_id,provider,session_id))")
+                # What a native session holds word for word (rule blocks, list entries), written
+                # only by a call that ended cleanly with no compaction; see prompt_session.
+                db.execute("CREATE TABLE IF NOT EXISTS prompt_sessions (room_id TEXT NOT NULL, provider TEXT NOT NULL, "
+                           "session_id TEXT NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY(room_id,provider,session_id))")
+                # Tokens spent on each task of a round: every call that worked on, reviewed or helped with it.
+                db.execute("CREATE TABLE IF NOT EXISTS task_tokens (room_id TEXT NOT NULL, run_id TEXT NOT NULL, "
+                           "task_id TEXT NOT NULL, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, "
+                           "cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0, "
+                           "calls INTEGER NOT NULL DEFAULT 0, unreported INTEGER NOT NULL DEFAULT 0, "
+                           "PRIMARY KEY(room_id,run_id,task_id))")
                 if "team_run_id" not in {column[1] for column in db.execute("PRAGMA table_info(executions)")}:
                     db.execute("BEGIN IMMEDIATE")
                     try:
@@ -479,6 +489,50 @@ class RoomStore:
             db.execute("UPDATE rooms SET updated_at=? WHERE id=?", (self.clock(), room_id))
         if kind not in STREAM_EVENT_KINDS:
             self.structural_versions[room_id] = self.structural_versions.get(room_id, 0) + 1
+
+    def _call_tokens(self, db, job, adapter, usage, session):
+        """This call's own input, output, cache-read and cache-write tokens, or None when they cannot be told.
+
+        A tool that reports each call gives them directly. One that reports a
+        session's running totals (Codex) is read against the last report of the
+        same session, and a call that opened its session counts from zero. A
+        call that came back on another session than it resumed, or a resumed
+        session with no earlier report here, has no known start. An earlier call
+        of the session that reported nothing is inside this difference: its
+        tokens are counted on this call instead of being lost.
+        """
+        if not workload.SCALES.get(adapter, workload.DEFAULT_SCALE).cumulative_per_session:
+            return workload.token_counts(adapter, usage)
+        claim = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed' "
+                           "AND json_extract(value_json,'$.job_id')=? ORDER BY seq DESC LIMIT 1", (job["room_id"], job["id"])).fetchone()
+        if claim is None:
+            return None
+        resumed = json.loads(claim[0]).get("session_id")
+        if resumed is None:
+            return workload.token_counts(adapter, usage, resumed=False)
+        if session != resumed:
+            return None
+        previous = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='usage' "
+                              "AND json_extract(value_json,'$.sender')=? AND json_extract(value_json,'$.session_id')=? "
+                              "AND json_extract(value_json,'$.usage.values.input_tokens') IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                              (job["room_id"], job["provider"], session)).fetchone()
+        if previous is None:
+            return None
+        return workload.token_counts(adapter, usage, previous=json.loads(previous[0])["usage"], resumed=True)
+
+    def _add_task_tokens(self, db, room_id, team_context, usage):
+        """Add one finished call on a task to what the task has cost; a call that reported nothing is counted apart."""
+        counts = workload.call_tokens(usage.get("call_tokens")) if usage else None
+        db.execute("INSERT INTO task_tokens(room_id,run_id,task_id,input,output,cache_read,cache_write,calls,unreported) "
+                   "VALUES (?,?,?,?,?,?,?,1,?) ON CONFLICT(room_id,run_id,task_id) DO UPDATE SET input=input+excluded.input,"
+                   "output=output+excluded.output,cache_read=cache_read+excluded.cache_read,"
+                   "cache_write=cache_write+excluded.cache_write,calls=calls+1,unreported=unreported+excluded.unreported",
+                   (room_id, team_context["run_id"], team_context["task_id"],
+                    *(counts[kind] if counts else 0 for kind in workload.TOKEN_KINDS), int(counts is None)))
+
+    def _task_tokens(self, db, room_id, run_id):
+        return {row["task_id"]: {key: row[key] for key in (*workload.TOKEN_KINDS, "calls", "unreported")}
+                for row in db.execute("SELECT * FROM task_tokens WHERE room_id=? AND run_id=?", (room_id, run_id))}
 
     def _record_native_cache_miss(self, db, job, session_id, usage, team_context):
         """Note a resumed Claude call that rewrote its whole context with nothing read.
@@ -1548,6 +1602,33 @@ class RoomStore:
             return {row[0]: row[1] for row in db.execute(
                 "SELECT session_id,account_home FROM native_session_homes WHERE room_id=?", (room_id,))}
 
+    def prompt_session(self, room_id, provider, session_id, job_id):
+        """(what this session holds word for word, or None; this call's claim seq).
+
+        The record counts only when the call that wrote it is this partner's
+        call right before the current one. A later call that ended any other
+        way (failed, cancelled, compacted, unknown) wrote nothing, so the
+        record no longer matches and everything goes out in full again.
+        """
+        with self._connection() as db:
+            claims = db.execute("SELECT seq,json_extract(value_json,'$.job_id') FROM events WHERE room_id=? "
+                                "AND json_extract(value_json,'$.sender')=? AND json_extract(value_json,'$.kind')='job_claimed' "
+                                "ORDER BY seq DESC LIMIT 2", (room_id, provider)).fetchall()
+            if not claims or claims[0][1] != job_id:
+                return None, None
+            row = (db.execute("SELECT record_json FROM prompt_sessions WHERE room_id=? AND provider=? AND session_id=?",
+                              (room_id, provider, session_id)).fetchone() if session_id else None)
+            record = json.loads(row[0]) if row is not None else None
+            if record is None or len(claims) < 2 or record.get("claim_seq") != claims[1][0]:
+                record = None
+            return record, claims[0][0]
+
+    def keep_prompt_session(self, room_id, provider, session_id, record):
+        with self._connection(write=True) as db:
+            db.execute("INSERT INTO prompt_sessions(room_id,provider,session_id,record_json) VALUES (?,?,?,?) "
+                       "ON CONFLICT(room_id,provider,session_id) DO UPDATE SET record_json=excluded.record_json",
+                       (room_id, provider, session_id, json.dumps(record, sort_keys=True)))
+
     def provider_working(self, provider):
         with self._connection() as db:
             return db.execute("SELECT 1 FROM jobs WHERE provider=? AND status='working' LIMIT 1", (provider,)).fetchone() is not None
@@ -1657,7 +1738,8 @@ class RoomStore:
         for table in ("partner_load", "partner_phase_load", "project_inspections", "native_executions", "executions", "team_jobs", "shared_tasks", "team_members"):
             db.execute("DELETE FROM " + table + " WHERE room_id=?", (room_id,))
         db.execute("DELETE FROM objective_progress WHERE objective_id IN (SELECT id FROM objectives WHERE room_id=?)", (room_id,))
-        for table in ("native_workspaces", "native_handoffs", "native_handoff_exports", "native_session_history", "native_session_homes", "requests",
+        for table in ("native_workspaces", "native_handoffs", "native_handoff_exports", "native_session_history", "native_session_homes",
+                      "prompt_sessions", "task_tokens", "requests",
                       "events", "jobs", "members", "team_runs", "objectives", "teams", "rooms"):
             db.execute("DELETE FROM " + table + " WHERE " + ("id" if table == "rooms" else "room_id") + "=?", (room_id,))
 
@@ -6112,6 +6194,13 @@ class RoomStore:
             else:
                 status = "completed"
                 member_status = "needs_user" if state == "needs_user" else "idle"
+            confirmed_session = session_id if session_id and error != "session_identity_changed" else None
+            if usage:
+                # What this call itself spent, worked out once for the ledger, its task and the page alike.
+                adapter = member_before["adapter"] if member_before else None
+                if workload.SCALES.get(adapter, workload.DEFAULT_SCALE).cumulative_per_session:
+                    usage["values_scope"] = "session_total"
+                usage["call_tokens"] = self._call_tokens(db, job, adapter, usage, confirmed_session)
             db.execute("UPDATE jobs SET status=?,error=? WHERE id=?", (status, error, job_id))
             db.execute("UPDATE members SET status=?,current_task=NULL,identity_uncertain=?,usage_json=? "
                        "WHERE room_id=? AND provider=?",
@@ -6120,8 +6209,9 @@ class RoomStore:
                         status=status, error=error)
             if is_team:
                 self._team.record_load(db, job, team_context, usage, member_before)
+                if team_context["task_id"] is not None:
+                    self._add_task_tokens(db, room_id, team_context, usage)
             if usage:
-                confirmed_session = session_id if session_id and error != "session_identity_changed" else None
                 self._event(db, room_id, "usage", sender=provider, job_id=job_id, usage=usage,
                             **({"session_id": confirmed_session} if confirmed_session else {}))
                 try:
@@ -6793,6 +6883,7 @@ class RoomStore:
                                             "run_limit":None, "max_calls":None} if runs else None,
                     "executions": executions,
                     "team": self._team.snapshot(db, row["id"]),
+                    "task_tokens": self._task_tokens(db, row["id"], current["id"]) if current else {},
                     "budget": {"used": row["used"], "limit": public_call_limit(row["call_limit"]), "deadline": public_deadline(row["deadline"])},
                     "objective": objective,
                     "native_handoff": {key:handoff[key] for key in ("source_room_id", "source_run_id", "revision", "digest")} if handoff else None,

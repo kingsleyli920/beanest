@@ -10,6 +10,7 @@ import hashlib
 import json
 
 from . import parallel_sessions
+from .agent_registry import bounded_session_id
 from .execution_policy import seconds_available, task_settled
 from .folder_protocol import FOLDER_INSTRUCTION
 from .reply_language import USER_LANGUAGE
@@ -264,6 +265,106 @@ def _prompt_context(context):
 def _excerpt(text: str, maximum: int) -> dict:
     return {"text": text[:maximum], "truncated": len(text) > maximum,
             "omitted_characters": max(0, len(text) - maximum)}
+
+
+class _Rules:
+    """A prompt's rule text in sending order, one part per block.
+
+    Joined, the parts are the full text. A resumed session that already holds
+    a block word for word gets a short reference instead (see _session_rules).
+    A part added with per_call is about this call alone and always written out.
+    """
+
+    def __init__(self, text=""):
+        self.parts = []
+        self += text
+
+    def __iadd__(self, text):
+        if text:
+            self.parts.append((text, False))
+        return self
+
+    def per_call(self, text):
+        if text:
+            self.parts.append((text, True))
+        return self
+
+    def __add__(self, text):
+        joined = _Rules()
+        joined.parts = list(self.parts)
+        return joined.__iadd__(text)
+
+    def __radd__(self, text):
+        # Code that wraps the rules as plain text keeps working: its text becomes a block of its own.
+        joined = _Rules(text)
+        joined.parts += self.parts
+        return joined
+
+    def full(self):
+        return "".join(text for text, _ in self.parts)
+
+    __str__ = full
+
+
+# A block shorter than this goes out whole: its reference would cost nearly as much.
+RULE_REFERENCE_MIN_CHARACTERS = 400
+# Rooms sent 22,000 characters of unchanged rules on every call of a resumed session, and each
+# copy stayed in that session's context, so later calls re-read all of them.
+SAME_RULES_NOTE = (
+    "Rules: the same as given earlier in this session. Each [Same as earlier in this session] mark below "
+    "stands for a block of rules sent there in full, word for word, and that block applies to this call as it "
+    "did then. Text written out below is new or has changed. ")
+EARLIER_ENTRIES_NOTE = (
+    "context.sent_earlier_in_this_session names lists that carry only the entries this session has not "
+    "received yet; each number is how many earlier entries of that list were already sent, unchanged, in "
+    "earlier calls of this session. Read them together as the whole list. ")
+
+
+def rule_mark(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def _session_rules(rules, held):
+    """The rule text for a session that holds the blocks marked in held, and every block mark sent."""
+    text, marks, referenced = [], [], False
+    for part, per_call in rules.parts:
+        if per_call or len(part) < RULE_REFERENCE_MIN_CHARACTERS:
+            text.append(part)
+            continue
+        mark = rule_mark(part)
+        marks.append(mark)
+        if mark in held:
+            opening = " ".join(part.split()[:12])
+            text.append('[Same as earlier in this session: the rules opening "' + opening + '…" (' + mark + ').] ')
+            referenced = True
+        else:
+            text.append(part)
+    return (SAME_RULES_NOTE if referenced else "") + "".join(text), marks
+
+
+# Lists that only grow while a session lives: entry identity, and the record field that keeps it.
+_SESSION_LISTS = (("recent_visible_messages", "messages"), ("native_executions", "executions"),
+                  ("objective_user_requests", "requests"), ("previous_deliveries", "deliveries"))
+_SESSION_LIST_LIMIT = 256
+
+
+def _only_new_entries(context, identities, held):
+    """Leave out of each list what the session already received; returns every identity now in the session."""
+    earlier, record = {}, {}
+    for key, field in _SESSION_LISTS:
+        items, keys = context.get(key), identities.get(key)
+        if not isinstance(items, list) or keys is None:
+            continue
+        seen = set(held.get(field, ())) if held else set()
+        new = [item for item, identity in zip(items, keys) if identity not in seen]
+        if len(new) < len(items):
+            earlier[key] = len(items) - len(new)
+            context[key] = new
+        record[field] = (list(held.get(field, ())) if held else []) + [identity for identity in keys if identity not in seen]
+        record[field] = record[field][-_SESSION_LIST_LIMIT:]
+    if earlier:
+        context["sent_earlier_in_this_session"] = earlier
+    return record
 
 
 ROLE_INSTRUCTION = (
@@ -771,7 +872,7 @@ class RoomPromptMixin:
                                 and execution["snapshot_sha256"] == digest), None)
             context["execution_observation"] = observation
             context["execution_scope"] = "bound_current_version" if observation else "not_run"
-        protocol = _DIRECTED_CONTEXT_INSTRUCTION + (
+        protocol = _Rules(_DIRECTED_CONTEXT_INSTRUCTION + (
             "You are an equal peer in one shared team conversation, not a fixed developer or supervisor. "
             "Use the shared task list to divide the SAME user goal into concrete deliverables, choose useful work, "
             "ask for specific assistance during work, consume that assistance, and independently review results. "
@@ -866,7 +967,7 @@ class RoomPromptMixin:
             "You cannot open another run or accept a delivery for the user. "
             "Do not claim full inspection of excerpted other-task results. " + USER_LANGUAGE + " "
             "Final delivery is coordinator-derived from all task results, reviews, checks and unresolved items; never certify it from prose.\n"
-        )
+        ))
         if job["mode"] == "native_project":
             protocol = self._native_protocol(job, context)
             project_instruction = ""
@@ -1025,14 +1126,17 @@ class RoomPromptMixin:
         if role:
             context["self_role"] = role
             protocol += ROLE_INSTRUCTION
-        prefix = protocol + project_instruction + "\nCONTEXT DATA:\n"
-        prompt = prefix + json.dumps(_prompt_context(context), ensure_ascii=False)
+        protocol += project_instruction
+        # Only a native session can be known to hold earlier rules; see RoomStore.prompt_session.
+        record, claim = (self.store.prompt_session(job["room_id"], job["provider"], job.get("session_id"), job["id"])
+                         if job.get("mode") == "native_project" else (None, None))
+        prompt, held = self._session_prompt(protocol, context, snapshot, record)
         if len(prompt.encode("utf-8")) > COMPACT_PROMPT_BYTES:
             # Old goals are background, not authority for this run. Keep the
             # current goal, bound task and inspected files complete and exact.
             context["previous_runs"] = _previous_runs(snapshot["runs"], job["team"]["run_id"], goal_characters=240)
             context["context_compaction"] = {"previous_run_goal_excerpt_characters": 240}
-            prompt = prefix + json.dumps(_prompt_context(context), ensure_ascii=False)
+            prompt, held = self._session_prompt(protocol, context, snapshot, record)
         if len(prompt.encode("utf-8")) > COMPACT_PROMPT_BYTES:
             if task:
                 context["team"]["tasks"] = [{**item, "result": {"reference": "task.result"}}
@@ -1041,8 +1145,78 @@ class RoomPromptMixin:
                 for event in snapshot["events"] if event["kind"] == "message"][-2:]
             context["context_compaction"].update(duplicate_current_result_reference="task.result" if task else None,
                 recent_message_limit=2, recent_message_excerpt_characters=240)
-            prompt = prefix + json.dumps(_prompt_context(context), ensure_ascii=False)
+            prompt, held = self._session_prompt(protocol, context, snapshot, record)
+            claim = None  # most of the message window was not sent after all: claim nothing for this session
+        if claim is None:
+            job.pop("prompt_session", None)
+        else:
+            # What the session holds once this call ends; the service keeps it only if the call ends cleanly.
+            job["prompt_session"] = {"claim_seq": claim, **held}
+        # A retry inside this call whose earlier attempt may have compacted the session sends this instead.
+        job["prompt_in_full"] = self._session_prompt(protocol, context, snapshot, None)[0] if record else None
         return prompt
+
+    def _session_prompt(self, rules, context, snapshot, record):
+        """(prompt, what the session holds after it) for a session that already holds record.
+
+        A rule block the session holds word for word becomes a short reference,
+        and a list keeps only the entries the session has not received. With no
+        record, every block and every entry goes out in full. context itself is
+        left as it is.
+        """
+        text, marks = _session_rules(rules, set(record["rules"]) if record else set())
+        sent = dict(context)
+        # A message event never changes; any other entry is known by its exact content, so an entry
+        # that changed since goes out again.
+        messages = [event.get("seq") for event in snapshot["events"] if event["kind"] == "message"][-12:]
+        identities = {key: [rule_mark(json.dumps(item, sort_keys=True, ensure_ascii=False, default=str))
+                            for item in context.get(key) or []]
+                      for key in ("native_executions", "objective_user_requests", "previous_deliveries")}
+        if None not in messages and len(messages) == len(context.get("recent_visible_messages") or []):
+            identities["recent_visible_messages"] = messages
+        lists = _only_new_entries(sent, identities, record)
+        if sent.get("sent_earlier_in_this_session"):
+            text += " " + EARLIER_ENTRIES_NOTE
+        held_rules = list(record["rules"]) if record else []
+        held = {**lists, "rules": (held_rules + [mark for mark in marks if mark not in held_rules])[-_SESSION_LIST_LIMIT:]}
+        return text + "\nCONTEXT DATA:\n" + json.dumps(_prompt_context(sent), ensure_ascii=False), held
+
+    @staticmethod
+    def _retry_in_full(job, result):
+        """Whether a retry inside this call must carry the rules in full.
+
+        The attempt that ended may have reached the session and compacted it,
+        so what the prompt refers to as already held may be gone. Unless that
+        attempt said it did not compact, the retry sends the full text, and the
+        call claims nothing for the session afterwards.
+        """
+        job.pop("prompt_session", None)
+        return bool(job.get("prompt_in_full")) and (not isinstance(result, dict) or result.get("context_compacted") is not False)
+
+    def _keep_prompt_session(self, job, result):
+        """Remember what this call's session now holds word for word.
+
+        Only a call that completed in its own session, with its processes
+        cleaned up, and whose partner said its context was not compacted
+        (context_compacted False) counts. Anything else writes nothing, so the
+        session's next call sends everything in full again.
+        """
+        record = job.get("prompt_session")
+        if (record is None or not isinstance(result, dict) or result.get("context_compacted") is not False
+                or result.get("status") != "completed"
+                or (result.get("native_execution") or {}).get("cleanup_confirmed") is not True):
+            return
+        spec = self.registry.get(job["provider"])
+        try:
+            identity = bounded_session_id(spec.normalize_session_id(result.get("session_id"))) if spec else None
+        except Exception:
+            return
+        if identity is None or (job.get("session_id") and identity != job["session_id"]):
+            return
+        try:
+            self.store.keep_prompt_session(job["room_id"], job["provider"], identity, record)
+        except RoomError:
+            pass  # Bookkeeping only: without it the next call sends everything in full.
 
     def _native_protocol(self, job, context):
         state = self.store.native_workspace(job["room_id"], job["provider"])
@@ -1107,7 +1281,8 @@ class RoomPromptMixin:
                 "project changes or publish files. Keep commands, files, edits, resolved_conflicts and unchanged_paths empty. "
                 "Reply naturally in message, distinguishing actual evidence from proposed checks. This discussion does not "
                 "complete an implementation task or objective.\n")
-        return partner_instruction + inspection_instruction + discussion_instruction + (
+        rules = _Rules(partner_instruction + inspection_instruction + discussion_instruction)
+        rules += (
             _DIRECTED_CONTEXT_INSTRUCTION +
             "You are an equal native coding peer in the shared team conversation. Use the private project tree for collaboration. "
             "Its git history is only the host's baseline commit (branch and log are not the user's); for the user's real "
@@ -1193,14 +1368,16 @@ class RoomPromptMixin:
             "Keep chat natural, specific and brief in the user's language. No internal IDs, hashes, quota or tool logs in chat. "
             "Put implementation/check evidence in complete.result; put review findings in review.reason, never result or summary. "
             "A review command is exactly {type,task_id,verdict,reason}; a block fills type/task_id/reason/cause and nulls other allowed fields. "
-            "checkpoint uses summary; checkpoint_review uses reason and proposal_digest. "
-            + self._native_schema_instruction(job) +
+            "checkpoint uses summary; checkpoint_review uses reason and proposal_digest. ")
+        rules.per_call(self._native_schema_instruction(job))
+        rules += (
             "WORK MODE plan/permission read_only is for inspection and discussion, not implementation; propose tasks with empty paths "
             "(capability text, or python for running non-modifying commands). "
             "Non-modifying native commands are permitted where supported by the provider's actual read-only/plan mode. "
             "A provider's plan mode is not a claim of an OS-level sandbox. Do not implement project changes in that mode. "
             "WORK MODE build starts implementation immediately, without requiring the user to accept a plan. "
         )
+        return rules
 
     def _native_schema_instruction(self, job):
         if not self._uses_stable_native_schema(job):

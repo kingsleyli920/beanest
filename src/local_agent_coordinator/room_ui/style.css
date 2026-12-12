@@ -325,7 +325,7 @@ h1 { max-width: 40vw; overflow: hidden; margin: 0; color: var(--ink); font-size:
 .collaboration-task { min-width: 0; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 .collaboration-task-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 5px 12px; font-size: 12px; }
 .task-state { flex-shrink: 0; color: var(--ask); font-size: 10px; }
-.collaboration-task .task-owner, .collaboration-task .task-waiting { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
+.collaboration-task .task-owner, .collaboration-task .task-waiting, .collaboration-task .task-tokens { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
 .collaboration-task .task-result { padding-top: 5px; border-top: 1px dashed var(--line); font-size: 11px; }
 .outcome-card { margin-top: 22px; background: var(--sunken); }
 .outcome-card.compact-outcome { margin: 10px 0 0; padding: 7px 12px; border-color: var(--line); background: var(--sunken); }
@@ -1599,7 +1599,7 @@ h1 { max-width: none; margin-top: 3px; color: var(--ink); font-size: 19px; line-
 .collaboration-task { border-color: var(--line); background: var(--sunken); }
 .collaboration-task-heading { font-size: 13px; }
 .task-state { color: var(--muted); font-size: 11.5px; }
-.collaboration-task .task-owner, .collaboration-task .task-waiting, .collaboration-task .task-result { font-size: 12px; }
+.collaboration-task .task-owner, .collaboration-task .task-waiting, .collaboration-task .task-result, .collaboration-task .task-tokens { font-size: 12px; }
 .outcome-card { background: var(--surface); }
 .outcome-card.outcome-stopped, .outcome-card.outcome-unknown { border-color: var(--stop-line); background: var(--surface); color: var(--ink2); }
 .outcome-card.outcome-needs_user { border-color: var(--ask-line); background: var(--ask-bg); color: var(--ink2); }

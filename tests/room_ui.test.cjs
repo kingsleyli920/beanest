@@ -497,6 +497,47 @@ test('usage stays in member details; real peer requests and MCP identity remain 
   assert.equal(ui.get('member-cards').children.length, 3, 'MCP is a source, not another agent member');
 });
 
+test('a running total is labelled as one and the call\'s own tokens are shown beside it', async () => {
+  // Catches a Codex session's running total read as what its latest call cost.
+  const saved = snapshot();
+  saved.members[1].usage = { source: 'codex_cli', scope: 'provider_reported_latest_result', values_scope: 'session_total',
+    values: { input_tokens: 500000, cached_input_tokens: 250000, output_tokens: 9000 },
+    call_tokens: { input: 1000, output: 100, cache_read: 2000, cache_write: 300 }, job_id: jobId, observed_at: 4 };
+  saved.members[0].usage = { source: 'claude_cli', scope: 'provider_reported_latest_result',
+    values: { input_tokens: 10, output_tokens: 20 }, call_tokens: null, job_id: jobId, observed_at: 4 };
+  const ui = await browser({ rooms: [saved.room], saved });
+  const codex = ui.get('usage-codex').textContent;
+  assert.match(codex, /统计方式整段会话的累计数/);
+  assert.match(codex, /这次调用实耗输入 1,300 · 缓存 2,000 · 输出 100/);
+  assert.match(codex, /输入 Token500000/);
+  assert.match(ui.get('usage-claude').textContent, /这次调用实耗不可用/);
+  const english = await browser({ language: 'en', rooms: [saved.room], saved });
+  assert.match(english.get('usage-codex').textContent, /Running total for the whole session/);
+  assert.match(english.get('usage-codex').textContent, /This call's own tokensinput 1,300 · cache 2,000 · output 100/);
+});
+
+test('each delivered task shows the tokens its calls spent, and says when some calls reported none', async () => {
+  // Catches the cost of a deliverable missing from the board, or a partial sum shown as the whole.
+  const saved = snapshot({ status: 'running' });
+  saved.collaboration = teamCollaboration({ tasks: [
+    { id: 'T1', title: '实现计分规则', owner: 'claude', status: 'accepted', result: '已交付。',
+      tokens: { input: 19000, output: 1300, cache_read: 380000, cache_write: 2000, calls: 2, unreported: 0 } },
+    { id: 'T2', title: '检查边界条件', owner: 'codex', status: 'self_checked', result: '已自查。',
+      tokens: { input: 5000, output: 100, cache_read: 5000, cache_write: 0, calls: 3, unreported: 1 } },
+    { id: 'T3', title: '补充使用说明', owner: 'codex', status: 'working', result: '',
+      tokens: { input: 7000, output: 70, cache_read: 0, cache_write: 0, calls: 1, unreported: 0 } },
+  ] });
+  const ui = await browser({ rooms: [saved.room], saved });
+  const items = ui.get('collaboration-plan').firstChild.children.find((node) => node.tagName === 'OL').children;
+  assert.match(items[0].textContent, /花费 Token：输入 21,000 · 缓存 380,000 · 输出 1,300$/);
+  assert.match(items[1].textContent, /花费 Token：输入 5,000 · 缓存 5,000 · 输出 100（另有 1 次调用没有回报用量）$/);
+  assert.doesNotMatch(items[2].textContent, /Token/, 'a task still in progress has no settled cost');
+  const english = await browser({ language: 'en', rooms: [saved.room], saved });
+  const englishItems = english.get('collaboration-plan').firstChild.children.find((node) => node.tagName === 'OL').children;
+  assert.match(englishItems[0].textContent, /Tokens spent: input 21,000 · cache 380,000 · output 1,300$/);
+  assert.match(englishItems[1].textContent, /\(1 more call reported no usage\)$/);
+});
+
 test('a round handoff and session rotation show one line each and the handoff expands into its labelled parts', async () => {
   // Catches: either timeline line missing, the handoff text unreachable or dumped as raw JSON, or English copy absent.
   const handoff = { goal: '把数值改成二', done: ['main.py 写好了'], decisions: ['备注不动'], unverified: ['没跑引擎'], key_files: ['src/main.py'] };
@@ -530,6 +571,14 @@ test('a round handoff and session rotation show one line each and the handoff ex
   const betweenTasksEnglish = await browser({ language: 'en', rooms: [saved.room], saved });
   assert.match(betweenTasksEnglish.get('events').textContent, /Claude Code wrote a handoff for the next task/);
   assert.match(english.get('events').textContent, /Settled decisions/);
+
+  // Catches a record the host wrote for Codex being shown as if Codex had written it.
+  saved.events.push({ seq: 5, kind: 'task_handoff_recorded', sender: 'codex', provider: 'codex', written_by: 'host', job_id: jobId, run_id: null, task_id: 'T2', handoff, context_tokens: 160000, created_at: 1800000004 });
+  const hostWritten = await browser({ rooms: [saved.room], saved });
+  assert.match(hostWritten.get('events').textContent, /豆窝按任务板替 Codex 写好了交接/);
+  assert.doesNotMatch(hostWritten.get('events').textContent, /Codex 写好了任务交接/);
+  const hostWrittenEnglish = await browser({ language: 'en', rooms: [saved.room], saved });
+  assert.match(hostWrittenEnglish.get('events').textContent, /Beanest wrote a handoff for Codex from the task board/);
 });
 
 test('a message sent again after its reply call died shows one line naming the partner', async () => {

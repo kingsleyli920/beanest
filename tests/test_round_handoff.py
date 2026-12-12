@@ -415,11 +415,15 @@ class TaskHandoffService(unittest.IsolatedAsyncioTestCase):
         self.reject_once = set()                    # tasks whose first review asks for changes
         self.independent = False                    # tasks may run in any order
         self.record_once = set()                    # tasks that leave a record only on their first result
+        # Codex sessions move with a record the host writes (test_host_handoff_rotation); here only Claude's
+        # own record is under test, so Codex reports no size unless a test says so.
+        self.codex_reports_usage = False
         invoke = self.service.native_invoke
         async def with_usage(agent, prompt, cwd, session_id=None, **options):
             result = await invoke(agent, prompt, cwd, session_id=session_id, **options)
             context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
-            result["usage"] = self.usage(context["job"]["job_phase"], (context.get("task") or {}).get("id"))
+            if agent == "claude" or self.codex_reports_usage:
+                result["usage"] = self.usage(context["job"]["job_phase"], (context.get("task") or {}).get("id"))
             return result
         self.service.native_invoke = with_usage
 
@@ -511,12 +515,16 @@ class TaskHandoffService(unittest.IsolatedAsyncioTestCase):
         self.handoff_on = set()
         await native.NativeRoomServiceTests.asyncTearDown(self)
         await self.asyncSetUp()
+        self.codex_reports_usage = True
         await self.run_room()
         large = self.calls("work", "T1")[0]
         self.assertTrue(large["context"]["handoff_requested"])
         self.assertIn("fill handoff", large["prompt"])
+        # A large Codex session is never asked for a record; when it moves, the host writes one for it.
         codex_reviews = self.calls("review", agent="codex")
-        self.assertTrue(codex_reviews and all(call["session_id"] for call in codex_reviews), "a resumed Codex session reported a large context")
+        moved = [call for call in codex_reviews if call["session_id"] is None]
+        self.assertTrue(moved, "a Codex session that reported a large context")
+        self.assertTrue(all(call["context"]["round_handoff"]["unverified"] == [round_handoff.HOST_HANDOFF_NOTE] for call in moved))
         for call in self.fake.calls:
             if call["agent"] != "claude":
                 self.assertNotIn("handoff_requested", call["context"], call["agent"])
