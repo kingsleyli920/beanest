@@ -5882,6 +5882,20 @@ test('a mid-run change to unstarted tasks is named in the chat in both languages
   const changedOnly = await browser({ language: 'en', rooms: [saved.room], saved, executionPolicySupport: true });
   assert.match(changedOnly.get('events').textContent, /Claude Code changed what “对比回归结果” waits for or which files it covers before it started\./);
 });
+test('tasks a wrap-up adds to the same round are named in the chat in both languages', async () => {
+  // Catches the same-round extension staying invisible, losing the task names, or left untranslated.
+  const saved = objectiveSnapshot({ status: 'running' });
+  saved.team = { run_id: saved.current_run.id, phase: 'working', tasks: [
+    { id: 'T1', title: '改主流程', owner: 'claude', status: 'accepted' }, { id: 'T3', title: '补辅助模块', owner: null, status: 'open' }] };
+  saved.jobs = [];
+  const event = { seq: 1, kind: 'objective_round_extended', sender: 'claude', run_id: saved.current_run.id, created_at: 1100,
+    summary: '还差辅助模块。', added: [{ task_id: 'T3', title: '补辅助模块', dependencies: ['T1'], write_paths: ['helper.py'] }] };
+  saved.events = [event];
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  assert.match(ui.get('events').textContent, /Claude Code 收尾时看目标还没达成，在这一轮里加了「补辅助模块」，接着做。/);
+  const english = await browser({ language: 'en', rooms: [saved.room], saved, executionPolicySupport: true });
+  assert.match(english.get('events').textContent, /Claude Code found at wrap-up that the goal is not met yet and added “补辅助模块” to this round\. Work goes on\./);
+});
 test('a partner taking extra files into its own task is named in the chat in both languages', async () => {
   // Catches the scope extension staying invisible, losing the file or task names, a long list flooding the line, or untranslated text.
   const saved = objectiveSnapshot({ status: 'running' });

@@ -1132,6 +1132,8 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "{p0} 新增了{p1}，进行中的工作照常继续。": "{p0} added {p1}. Work in progress carries on.",
   "{p0} 改了还没开始的{p1}的前置任务或修改范围，进行中的工作照常继续。": "{p0} changed what {p1} waits for or which files it covers before it started. Work in progress carries on.",
   "{p0} 调整了还没开始的任务，进行中的工作照常继续。": "{p0} changed work nobody had started. Work in progress carries on.",
+  "{p0} 收尾时看目标还没达成，在这一轮里加了{p1}，接着做。": "{p0} found at wrap-up that the goal is not met yet and added {p1} to this round. Work goes on.",
+  "{p0} 收尾时看目标还没达成，在这一轮里加了任务，接着做。": "{p0} found at wrap-up that the goal is not met yet and added tasks to this round. Work goes on.",
   "{p0} 把 {p1} 加进了{p2}的修改范围，继续工作。": "{p0} added {p1} to the files {p2} may change and kept working.",
   "{p0} 等 {p1} 个文件": "{p0} and others ({p1} {p1:file|files})",
   "你撤掉了 {p0}": "You withdrew {p0}",

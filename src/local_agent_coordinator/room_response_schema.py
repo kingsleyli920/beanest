@@ -26,7 +26,8 @@ _PHASE_COMMANDS = {
     # Any partner answering the user may change the unstarted part of a working
     # board (new tasks, adjust); the service refuses it in any other team phase.
     "user": {"claim", "propose", "adjust", "allocate"},
-    "checkpoint": {"checkpoint", "allocate"},
+    # A wrap-up that finds the goal unmet adds the tasks still needed next to its continue.
+    "checkpoint": {"checkpoint", "allocate", "propose"},
     "checkpoint_review": {"checkpoint_review"},
 }
 PLAN_AUTHOR_COMMANDS = frozenset({"propose", "adjust"})
@@ -35,7 +36,7 @@ PLAN_AUTHOR_COMMANDS = frozenset({"propose", "adjust"})
 ADDED_COMMAND_KINDS = ("adjust", "extend", "allocate")
 # Kinds a phase gained after release, though the kind itself existed elsewhere; a call made by an
 # older release sent that phase's schema without them.
-ADDED_PHASE_KINDS = {"work": ("propose", "adjust")}
+ADDED_PHASE_KINDS = {"work": ("propose", "adjust"), "checkpoint": ("propose",)}
 # Per-phase schemas require these as non-empty strings. A stable schema leaves
 # them nullable, so the service enforces the same rule from the job's phase.
 PHASE_NONEMPTY_TEXT = {
@@ -73,7 +74,7 @@ def command_shape(*, team_phase=None, can_propose=True, has_peers=True, native=F
         raise ValueError("invalid_response_schema_context")
     allowed = set(_COMMAND_FIELDS) if team_phase is None else _PHASE_COMMANDS[team_phase]
     kinds = [kind for kind in _COMMAND_FIELDS if kind in allowed
-             and (kind not in PLAN_AUTHOR_COMMANDS or can_propose or team_phase in {"user", "work"})
+             and (kind not in PLAN_AUTHOR_COMMANDS or can_propose or team_phase in {"user", "work", "checkpoint"})
              and (has_peers or kind not in {"review", "request_help"} or team_phase == "review" and kind == "review")]
     fields = set().union(*(_COMMAND_FIELDS[kind] for kind in kinds)) if native else set().union(*_COMMAND_FIELDS.values())
     return kinds, fields

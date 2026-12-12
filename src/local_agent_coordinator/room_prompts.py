@@ -931,7 +931,13 @@ class RoomPromptMixin:
                          "acceptance work, earlier deliveries and current direct updates. Remaining original acceptance "
                          "work requires continue within current_goal or a specific real blocker, never a new_goal merely "
                          "because this stage ended. Use complete only when the WHOLE original goal is supported as complete. "
-                         "Return exactly one command matching the job phase (a checkpoint may add one allocate). checkpoint fields are"
+                         "This is the wrap-up of the round's task list: say whether the goal is met. If it is not, return "
+                         "continue together with one propose command per task the remaining work needs (any partner may "
+                         "propose here); they join this round's board and work goes on at once, without a new stage, a "
+                         "new plan or a review of this assessment. Only complete gets a completion check by another "
+                         "partner. A continue with no tasks still opens a new stage the team plans. "
+                         "Return exactly one checkpoint command matching the job phase (a checkpoint may add one allocate, "
+                         "and a continue the propose commands for the remaining work). checkpoint fields are"
                          "{type,decision:continue|complete|needs_user,summary,next_goal,scope_reference,question}. "
                          "Use null for inapplicable fields; copy the exact host context.objective.scope_reference as scope_reference "
                          "for the current objective. It binds this objective ID and the original UTF-8 goal, not new scope or permission. "
@@ -982,7 +988,8 @@ class RoomPromptMixin:
                          "not permission. If present, the original proposer must address that feedback in a revised "
                          "assessment; do not repeat a withdrawn condition or replay implementation/checks in this phase. "
                          "The revised proposal requires a fresh peer review; an earlier verdict does not approve it. "
-                         "No files, edits or project_request, no new tasks and no actions in this phase. ")
+                         "No files, edits or project_request and no actions in this phase; the only tasks are the ones a "
+                         "continue proposes. ")
             updates = context.get("current_user_updates", [])
             job["checkpoint_context"] = {
                 "objective_id": snapshot["objective"]["id"],
@@ -1177,7 +1184,7 @@ class RoomPromptMixin:
             "Assess completion and next steps against current_user_updates as well as original_goal. Do not carry forward "
             "a wait-for-user/external-runner condition that a later direct update has withdrawn; use the permitted native tools "
             "and available environment instead. Report a specific remaining dependency, permission or execution blocker honestly. "
-            "Do not edit or create tasks in checkpoints; one allocate may go next to the checkpoint command. A complete decision ends the goal without the host accepting for the user. "
+            "Do not edit tasks in checkpoints; a continue adds the remaining work as propose commands next to it, and one allocate may go with it. A complete decision ends the goal without the host accepting for the user. "
             "Never continue a goal only to change who did the work: who implemented is the host's call and does not make work unfinished. "
             "For single-member self_check, clearly label it as your own check, never independent peer review. "
             "Keep chat natural, specific and brief in the user's language. No internal IDs, hashes, quota or tool logs in chat. "

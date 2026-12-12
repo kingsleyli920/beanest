@@ -243,12 +243,13 @@ class ObjectiveStore:
         return True
 
     @staticmethod
-    def checked_proposal(command):
+    def checked_proposal(command, *, with_tasks=False):
         """The checkpoint's own fields, checked before anything is applied.
 
         A reply that breaks these is a slip the partner can correct: the
         validation step calls this too, so the reply is sent back instead of
-        failing once it is already being applied.
+        failing once it is already being applied. A continue that adds tasks
+        needs no next_goal: the tasks are the next step.
         """
         decision = command.get("decision")
         if not isinstance(decision, str) or decision not in {"continue", "complete", "needs_user"}:
@@ -259,18 +260,19 @@ class ObjectiveStore:
             if value is not None:
                 checked_text(value)
         if (not isinstance(proposal["summary"], str)
-                or decision == "continue" and (not isinstance(proposal["next_goal"], str) or not proposal["next_goal"].strip())
+                or decision == "continue" and not with_tasks
+                and (not isinstance(proposal["next_goal"], str) or not proposal["next_goal"].strip())
                 or decision == "needs_user" and not isinstance(proposal["question"], str)):
             raise RoomError("invalid_objective_checkpoint")
         return proposal
 
-    def propose(self, db, room_id, provider, command):
+    def propose(self, db, room_id, provider, command, *, with_tasks=False):
         objective = self.current(db, room_id)
         checkpoint = json.loads(objective["checkpoint_json"]) if objective and objective["checkpoint_json"] else None
         if (objective is None or checkpoint is None or checkpoint["proposal"] is not None
                 or checkpoint["provider"] != provider or objective["status"] not in {"checkpoint", "paused"}):
             raise RoomError("objective_checkpoint_conflict")
-        proposal = self.checked_proposal(command)
+        proposal = self.checked_proposal(command, with_tasks=with_tasks)
         decision = proposal["decision"]
         reference, original = proposal["scope_reference"], objective["original_goal"]
         same_scope = (reference == objective_scope_reference(objective) if isinstance(reference, str)
@@ -286,6 +288,20 @@ class ObjectiveStore:
         checkpoint["proposal"] = proposal
         checkpoint["proposal_digest"] = hashlib.sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()
         db.execute("UPDATE objectives SET checkpoint_json=? WHERE id=?", (json.dumps(checkpoint), objective["id"]))
+
+    def extend_round(self, db, room_id):
+        """The wrap-up added tasks: the objective runs on in the same round with no checkpoint pending.
+
+        A pause holds; it resumes into the running round. Returns the objective row."""
+        objective = self.current(db, room_id)
+        checkpoint = json.loads(objective["checkpoint_json"] or "{}")
+        kept = {key: checkpoint[key] for key in ("resume_requested",) if key in checkpoint}
+        status = "running"
+        if objective["status"] == "paused":
+            kept["resume_status"], status = "running", "paused"
+        db.execute("UPDATE objectives SET status=?,stop_reason=NULL,checkpoint_json=? WHERE id=?",
+                   (status, json.dumps(kept) if kept else None, objective["id"]))
+        return objective
 
     def finish_checkpoint(self, db, room_id, *, reviewer=None, verdict="accept", reason=""):
         objective = self.current(db, room_id)

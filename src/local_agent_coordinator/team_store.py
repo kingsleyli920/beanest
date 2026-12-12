@@ -1251,7 +1251,7 @@ class TeamStore:
                     "review": "Independently review this exact task result; accept or request specific changes.",
                     "help": "Answer the task owner's help request; your answer will resume their task.",
                     "coordinate": "Inspect the current shared plan and confirm it. Tasks are not claimed: the host hands each ready task to a free member.",
-                    "checkpoint": "Assess the immutable original objective against the delivered evidence. Return exactly one checkpoint command. Continue only unfinished original acceptance work; quote its exact scope_reference. If complete, stop and optionally suggest a separate new goal. Ask a concrete question if a decision is needed.",
+                    "checkpoint": "Assess the immutable original objective against the delivered evidence. Return exactly one checkpoint command. Continue only unfinished original acceptance work, proposing its tasks next to the continue so they join this round's board; quote its exact scope_reference. If complete, stop and optionally suggest a separate new goal. Ask a concrete question if a decision is needed.",
                     "checkpoint_review": "Check the bound checkpoint proposal against the original objective and delivered evidence. Return exactly one checkpoint_review with the exact proposal_digest. Reject scope expansion or an unsupported completion claim."}[phase]
         confined = None
         if task is not None and phase in CONFINED_CALL_PHASES and not correction_of:
@@ -2032,14 +2032,26 @@ class TeamStore:
         if not isinstance(commands, list):
             raise RoomError("invalid_team_commands")
         if context["job_phase"] in {"checkpoint", "checkpoint_review"}:
-            # A checkpoint may also say how the next stretch of work is split.
-            allocations = [command for command in commands if context["job_phase"] == "checkpoint"
-                           and isinstance(command, dict) and command.get("type") == "allocate"]
-            commands = [command for command in commands if not any(command is item for item in allocations)]
+            # A checkpoint may also say how the next stretch of work is split, and a wrap-up
+            # that finds the goal unmet adds the tasks still needed to this round's board.
+            extra = [command for command in commands if context["job_phase"] == "checkpoint"
+                     and isinstance(command, dict) and command.get("type") in {"allocate", "propose"}]
+            allocations = [command for command in extra if command["type"] == "allocate"]
+            added = [command for command in extra if command["type"] == "propose"]
+            commands = [command for command in commands if not any(command is item for item in extra)]
             if len(allocations) > 1 or any(set(command) != _COMMAND_FIELDS["allocate"] for command in allocations):
                 raise RoomError("invalid_team_allocation")
             for command in allocations:
                 self._check_allocation(db, context, command, set(self.objectives.available_members(db, job["room_id"])))
+            if added:
+                rows = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=?",
+                                  (job["room_id"], context["run_id"])).fetchall()
+                board, checked = {row["id"]: dict(row) for row in rows}, []
+                for command in added:
+                    if set(command) != _COMMAND_FIELDS["propose"]:
+                        raise RoomError("invalid_team_commands")
+                    self._check_proposal(db, job, room, board, checked, command)
+                self._check_added_dependencies(board, checked)
             if (len(commands) != 1 or not isinstance(commands[0], dict)
                     or commands[0].get("type") != context["job_phase"]
                     or set(commands[0]) - ({"handoff"} if context["job_phase"] == "checkpoint" else set())
@@ -2052,7 +2064,10 @@ class TeamStore:
             if context["job_phase"] == "checkpoint":
                 if checkpoint["provider"] != job["provider"] or checkpoint["proposal"] is not None:
                     raise RoomError("objective_checkpoint_conflict")
-                self.objectives.checked_proposal(commands[0])
+                # Tasks go only with a goal that is not met yet; a continue without them
+                # still opens a new stage the team plans.
+                if self.objectives.checked_proposal(commands[0], with_tasks=bool(added))["decision"] != "continue" and added:
+                    raise RoomError("invalid_objective_checkpoint")
             elif (checkpoint["reviewer"] != job["provider"] or checkpoint["proposal"] is None
                   or commands[0]["proposal_digest"] != checkpoint["proposal_digest"]
                   or not isinstance(commands[0]["verdict"], str)
@@ -2114,26 +2129,7 @@ class TeamStore:
                 if not mid_run and (team["phase"] != "planning" or context["job_phase"] not in {"plan", "coordinate"}
                                     or job["provider"] != team["plan_author"]):
                     raise RoomError("team_plan_locked")
-                task_id = _task_id(command["id"])
-                if task_id in tasks or task_id in {item["id"] for item in proposals}:
-                    raise RoomError("team_task_conflict")
-                for field in ("title", "description", "acceptance"):
-                    checked_text(command[field])
-                if (not isinstance(command["dependencies"], list)
-                        or len({_task_id(value) for value in command["dependencies"]}) != len(command["dependencies"])
-                        or task_id in command["dependencies"] or not isinstance(command["capability"], str)
-                        or command["capability"] not in {"text", "python", "image"}):
-                    raise RoomError("invalid_team_task")
-                _paths(command["write_paths"], max_length=1024 if room["mode"] in {"project_folder", "native_project"} else 240)
-                if read_only(room["work_mode"], json.loads(room["runtime_settings_json"]) if room["runtime_settings_json"] else None) and (
-                        command["write_paths"] or command["capability"] not in read_only_capabilities(room["mode"])):
-                    raise RoomError("plan_read_only" if room["work_mode"] == "plan" else "permission_read_only")
-                if command["capability"] == "image" and not self.image_members(db, job["room_id"]):
-                    # No member here can produce an image. Recorded, such a task was blocked from
-                    # birth, could never be done and held the whole plan in planning. Refused
-                    # with the usual correction, the author plans around it in the same phase.
-                    raise RoomError("team_capability_unavailable")
-                proposals.append(command)
+                self._check_proposal(db, job, room, tasks, proposals, command)
             elif kind == "adjust":
                 if not mid_run:
                     raise RoomError("team_plan_locked")
@@ -2295,6 +2291,49 @@ class TeamStore:
                 paths.setdefault(path.casefold(), []).append(task_id)
         return True
 
+    def _check_proposal(self, db, job, room, tasks, proposals, command):
+        """One proposed task's own fields; appended to proposals when they hold."""
+        task_id = _task_id(command["id"])
+        if task_id in tasks or task_id in {item["id"] for item in proposals}:
+            raise RoomError("team_task_conflict")
+        for field in ("title", "description", "acceptance"):
+            checked_text(command[field])
+        if (not isinstance(command["dependencies"], list)
+                or len({_task_id(value) for value in command["dependencies"]}) != len(command["dependencies"])
+                or task_id in command["dependencies"] or not isinstance(command["capability"], str)
+                or command["capability"] not in {"text", "python", "image"}):
+            raise RoomError("invalid_team_task")
+        _paths(command["write_paths"], max_length=1024 if room["mode"] in {"project_folder", "native_project"} else 240)
+        if read_only(room["work_mode"], json.loads(room["runtime_settings_json"]) if room["runtime_settings_json"] else None) and (
+                command["write_paths"] or command["capability"] not in read_only_capabilities(room["mode"])):
+            raise RoomError("plan_read_only" if room["work_mode"] == "plan" else "permission_read_only")
+        if command["capability"] == "image" and not self.image_members(db, job["room_id"]):
+            # No member here can produce an image. Recorded, such a task was blocked from
+            # birth, could never be done and held the whole plan in planning. Refused
+            # with the usual correction, the author plans around it in the same phase.
+            raise RoomError("team_capability_unavailable")
+        proposals.append(command)
+
+    @staticmethod
+    def _check_added_dependencies(tasks, proposals):
+        """Tasks a wrap-up adds wait only on tasks that exist, never on each other in a circle."""
+        combined = {key: json.loads(task["dependencies_json"]) for key, task in tasks.items()}
+        combined.update({item["id"]: item["dependencies"] for item in proposals})
+        visiting, visited = set(), set()
+
+        def visit(task_id):
+            if task_id in visiting or task_id not in combined:
+                raise RoomError("invalid_team_dependencies")
+            if task_id not in visited:
+                visiting.add(task_id)
+                for dependency in combined[task_id]:
+                    visit(dependency)
+                visiting.remove(task_id)
+                visited.add(task_id)
+
+        for item in proposals:
+            visit(item["id"])
+
     def schedule_native_repairs(self, db, room_id, parent_id, metadata, text, *, source_job_id):
         """Route explicit existing-file repairs to canonical owners, not helpers."""
         parent = self.task(db, room_id, parent_id)
@@ -2441,8 +2480,12 @@ class TeamStore:
                 self._allocate(db, job, context, command)
         commands = [command for command in commands if command["type"] != "allocate"]
         if context["job_phase"] == "checkpoint":
-            self.objectives.propose(db, room_id, provider, commands[0])
-            self._record_round_handoff(db, job, context, commands[0].get("handoff"), usage)
+            assessment = next(command for command in commands if command["type"] == "checkpoint")
+            added = [command for command in commands if command["type"] == "propose"]
+            self.objectives.propose(db, room_id, provider, assessment, with_tasks=bool(added))
+            self._record_round_handoff(db, job, context, assessment.get("handoff"), usage)
+            if added:
+                self._extend_round(db, job, context, assessment, added)
             return
         if context["job_phase"] == "checkpoint_review":
             self.objectives.finish_checkpoint(db, room_id, reviewer=provider,
@@ -2670,6 +2713,26 @@ class TeamStore:
                           **({"moved_from_untaken_tasks": untaken} if (untaken := [{"task_id": key, "paths": given}
                                                                                for key, given in moves.items()
                                                                                if self._untaken(tasks[key])]) else {}))
+
+    def _extend_round(self, db, job, context, assessment, added):
+        """A wrap-up found the goal unmet and added what it still needs: the same round goes on.
+
+        Nobody reviews this assessment. The added tasks are reviewed as they are
+        delivered, the board is not planned again, and only a wrap-up that says the
+        goal is met gets a completion check."""
+        room_id = job["room_id"]
+        for command in added:
+            db.execute("INSERT INTO shared_tasks(room_id,id,title,description,acceptance,dependencies_json,"
+                       "write_paths_json,capability,status,blocked_reason,run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       (room_id, command["id"], command["title"], command["description"], command["acceptance"],
+                        json.dumps(command["dependencies"]), json.dumps(command["write_paths"]),
+                        command["capability"], "open", None, context["run_id"]))
+        objective = self.objectives.extend_round(db, room_id)
+        db.execute("UPDATE teams SET phase='working' WHERE room_id=?", (room_id,))
+        self.store._event(db, room_id, "objective_round_extended", sender=job["provider"], job_id=job["id"],
+                          run_id=context["run_id"], objective_id=objective["id"], summary=assessment["summary"],
+                          added=[{"task_id": item["id"], "title": item["title"], "dependencies": item["dependencies"],
+                                  "write_paths": item["write_paths"]} for item in added])
 
     def _record_round_handoff(self, db, job, context, value, usage):
         """Keep a Claude checkpoint's handoff. A bad one is noted, never corrected:
