@@ -1,6 +1,7 @@
 """A call's tracker reads the process table without starting ps each time."""
 import asyncio
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -33,6 +34,17 @@ class ProcessWatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(direct[child.pid][:2], (os.getpid(), child.pid))
             self.assertEqual(direct[child.pid][:3], printed[child.pid][:3])
             self.assertEqual(direct[os.getpid()][:3], printed[os.getpid()][:3])
+            # Every user's processes, as ps -a gives them: launchd is root's.
+            self.assertEqual(direct[1][:3], printed[1][:3])
+            self.assertNotIn(0, direct)
+            # A child that exited and was not collected is still there, marked as ps marks it.
+            gone = subprocess.Popen([sys.executable, "-c", "pass"])
+            try:
+                await asyncio.sleep(0.5)
+                self.assertEqual(native._processes_without_ps()[gone.pid][3], "Z")
+                self.assertIn("Z", native._processes()[gone.pid][3])
+            finally:
+                gone.wait()
             owned = {}
             native._remember(child.pid, owned, direct)
             self.assertEqual(owned, {child.pid: printed[child.pid][2]})

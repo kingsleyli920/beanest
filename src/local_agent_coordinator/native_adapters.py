@@ -853,8 +853,6 @@ def _libproc():
         library = ctypes.CDLL(ctypes.util.find_library('proc') or '/usr/lib/libproc.dylib')
         library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
         library.proc_pidinfo.restype = ctypes.c_int
-        library.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        library.proc_listallpids.restype = ctypes.c_int
     except (OSError, AttributeError):
         return None
     return library
@@ -864,7 +862,6 @@ _LIBPROC = _libproc()
 _PROC_PIDTASKINFO, _TASKINFO_SIZE = 4, 96  # struct proc_taskinfo: six uint64 then twelve int32
 
 
-_PROC_PIDTBSDINFO, _BSDINFO_SIZE = 3, 136  # struct proc_bsdinfo
 _DAYS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
 _MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 _WATCH_PS_SECONDS = 2
@@ -872,35 +869,64 @@ _WATCH_LOCK = threading.Lock()
 _WATCH_TRUSTED = None  # Whether the system's own table has been seen to agree with ps.
 
 
+def _libc():
+    if sys.platform != 'darwin':
+        return None
+    import ctypes
+    import ctypes.util
+    try:
+        library = ctypes.CDLL(ctypes.util.find_library('c') or '/usr/lib/libSystem.B.dylib')
+        library.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                                   ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        library.sysctl.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    return library
+
+
+_LIBC = _libc()
+_KINFO_PROC_SIZE = 648  # struct kinfo_proc on 64-bit macOS
+
+
 def _processes_without_ps():
-    """_processes() for this user's processes, asked of the system directly; None where that cannot be done.
+    """_processes() asked of the system directly, in one call; None where that cannot be done.
 
     The same parent, group and start time as ps prints them, so an identity
-    recorded from one table is recognized in the other. Other users' processes
-    and exited ones still waiting to be collected are not in it.
+    recorded from one table is recognized in the other. One call for the whole
+    table: asking process by process took and gave back the interpreter lock
+    tens of thousands of times a second with four calls at work.
     """
-    if _LIBPROC is None:
+    if _LIBC is None:
         return None
     import ctypes
     import struct
     try:
-        count = _LIBPROC.proc_listallpids(None, 0)
-        pids = (ctypes.c_int * (count + 256))()
-        count = _LIBPROC.proc_listallpids(pids, ctypes.sizeof(pids))
+        name = (ctypes.c_int * 3)(1, 14, 0)  # CTL_KERN, KERN_PROC, KERN_PROC_ALL
+        size = ctypes.c_size_t(0)
+        if _LIBC.sysctl(name, 3, None, ctypes.byref(size), None, 0):
+            return None
+        buffer = ctypes.create_string_buffer(size.value + 64 * _KINFO_PROC_SIZE)  # Room for what starts meanwhile.
+        size = ctypes.c_size_t(len(buffer))
+        if _LIBC.sysctl(name, 3, buffer, ctypes.byref(size), None, 0):
+            return None
     except (AttributeError, OSError, ValueError):
         return None
-    if count <= 0:
+    data = buffer.raw[:size.value]
+    if not data or len(data) % _KINFO_PROC_SIZE:
         return None
     # ps reads the system's time zone each time it starts; this process read it when it started.
     time.tzset()
-    buffer, result = ctypes.create_string_buffer(_BSDINFO_SIZE), {}
-    for pid in pids[:count]:
-        if _LIBPROC.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, buffer, _BSDINFO_SIZE) != _BSDINFO_SIZE:
-            continue
-        raw = buffer.raw
-        status, parent = struct.unpack_from('I', raw, 4)[0], struct.unpack_from('I', raw, 16)[0]
-        group, started = struct.unpack_from('I', raw, 100)[0], struct.unpack_from('Q', raw, 120)[0]
-        result[pid] = (parent, group, _started_text(started), 'Z' if status == 5 else 'S')
+    result, texts = {}, {}
+    for offset in range(0, len(data), _KINFO_PROC_SIZE):
+        started = struct.unpack_from('q', data, offset)[0]
+        pid = struct.unpack_from('i', data, offset + 40)[0]
+        parent, group = struct.unpack_from('ii', data, offset + 560)
+        if pid <= 0:
+            continue  # The kernel itself, which ps leaves out.
+        text = texts.get(started)
+        if text is None:
+            text = texts[started] = _started_text(started)
+        result[pid] = (parent, group, text, 'Z' if data[offset + 36] == 5 else 'S')
     return result
 
 
@@ -936,8 +962,7 @@ class _ProcessWatch:
     child before its parent exits. Starting ps each time cost a quarter of a
     core for every call at work (a real machine of 1,100 processes, 2026-12-11).
     Between looks with ps, at the start and every two seconds, it reads the
-    system's own table: this user's processes, which a call's children are.
-    Cleanup always uses ps.
+    system's own table. Cleanup always uses ps.
     """
 
     def __init__(self):
