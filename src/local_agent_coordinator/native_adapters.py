@@ -20,6 +20,7 @@ import sys
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -852,6 +853,8 @@ def _libproc():
         library = ctypes.CDLL(ctypes.util.find_library('proc') or '/usr/lib/libproc.dylib')
         library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
         library.proc_pidinfo.restype = ctypes.c_int
+        library.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        library.proc_listallpids.restype = ctypes.c_int
     except (OSError, AttributeError):
         return None
     return library
@@ -859,6 +862,96 @@ def _libproc():
 
 _LIBPROC = _libproc()
 _PROC_PIDTASKINFO, _TASKINFO_SIZE = 4, 96  # struct proc_taskinfo: six uint64 then twelve int32
+
+
+_PROC_PIDTBSDINFO, _BSDINFO_SIZE = 3, 136  # struct proc_bsdinfo
+_DAYS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+_WATCH_PS_SECONDS = 2
+_WATCH_LOCK = threading.Lock()
+_WATCH_TRUSTED = None  # Whether the system's own table has been seen to agree with ps.
+
+
+def _processes_without_ps():
+    """_processes() for this user's processes, asked of the system directly; None where that cannot be done.
+
+    The same parent, group and start time as ps prints them, so an identity
+    recorded from one table is recognized in the other. Other users' processes
+    and exited ones still waiting to be collected are not in it.
+    """
+    if _LIBPROC is None:
+        return None
+    import ctypes
+    import struct
+    try:
+        count = _LIBPROC.proc_listallpids(None, 0)
+        pids = (ctypes.c_int * (count + 256))()
+        count = _LIBPROC.proc_listallpids(pids, ctypes.sizeof(pids))
+    except (AttributeError, OSError, ValueError):
+        return None
+    if count <= 0:
+        return None
+    # ps reads the system's time zone each time it starts; this process read it when it started.
+    time.tzset()
+    buffer, result = ctypes.create_string_buffer(_BSDINFO_SIZE), {}
+    for pid in pids[:count]:
+        if _LIBPROC.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, buffer, _BSDINFO_SIZE) != _BSDINFO_SIZE:
+            continue
+        raw = buffer.raw
+        status, parent = struct.unpack_from('I', raw, 4)[0], struct.unpack_from('I', raw, 16)[0]
+        group, started = struct.unpack_from('I', raw, 100)[0], struct.unpack_from('Q', raw, 120)[0]
+        result[pid] = (parent, group, _started_text(started), 'Z' if status == 5 else 'S')
+    return result
+
+
+def _started_text(epoch):
+    """A start time as _processes() keeps the one ps prints: 'Mon Jan 5 03:04:05 2026'."""
+    at = time.localtime(epoch)
+    return '%s %s %d %02d:%02d:%02d %d' % (
+        _DAYS[at.tm_wday], _MONTHS[at.tm_mon - 1], at.tm_mday, at.tm_hour, at.tm_min, at.tm_sec, at.tm_year)
+
+
+def _without_ps_agrees():
+    """Compare the direct table with ps once: it is used only where every process in both is the same in both."""
+    global _WATCH_TRUSTED
+    with _WATCH_LOCK:
+        if _WATCH_TRUSTED is None:
+            agreed = False
+            for _attempt in range(2):  # A process that ended between the two reads is not a disagreement.
+                direct, printed = _processes_without_ps(), _processes()
+                if direct is None:
+                    break
+                common = direct.keys() & printed.keys()
+                if os.getpid() in common and all(direct[pid][:3] == printed[pid][:3] for pid in common):
+                    agreed = True
+                    break
+            _WATCH_TRUSTED = agreed
+        return _WATCH_TRUSTED
+
+
+class _ProcessWatch:
+    """The process table for one call's tracker.
+
+    The tracker asks ten times a second for as long as a call runs, to catch a
+    child before its parent exits. Starting ps each time cost a quarter of a
+    core for every call at work (a real machine of 1,100 processes, 2026-12-11).
+    Between looks with ps, at the start and every two seconds, it reads the
+    system's own table: this user's processes, which a call's children are.
+    Cleanup always uses ps.
+    """
+
+    def __init__(self):
+        self._printed = None
+
+    def table(self):
+        now = time.monotonic()
+        if self._printed is not None and now - self._printed < _WATCH_PS_SECONDS and _without_ps_agrees():
+            table = _processes_without_ps()
+            if table is not None:
+                return table
+        table = _processes()
+        self._printed = now
+        return table
 
 
 def _times_run(pid):
@@ -1700,8 +1793,9 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                 process.stdin.close()
 
         async def track():
+            watch = _ProcessWatch()
             while process.returncode is None:
-                _remember(process.pid, owned, await asyncio.to_thread(_processes))
+                _remember(process.pid, owned, await asyncio.to_thread(watch.table))
                 await asyncio.sleep(0.1)
 
         async def watch_tools():

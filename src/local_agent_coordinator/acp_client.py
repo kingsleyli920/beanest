@@ -380,7 +380,7 @@ async def run_turn(hooks, prompt, cwd, session_id, timeout, *, permission, updat
     - ``on_cancelled(error)``: annotate a cancelled call before it is re-raised.
     - ``finish(result)``: add the agent's own fields to a finished result.
     """
-    from .native_adapters import _processes, _remember, _settle_cleanup
+    from .native_adapters import _ProcessWatch, _processes, _remember, _settle_cleanup
     process, connection, owned = None, None, {}
     result = {"session_id": session_id, "text": "", "status": "failed", "usage": None, "events": []}
     started = time.monotonic()
@@ -436,9 +436,10 @@ async def run_turn(hooks, prompt, cwd, session_id, timeout, *, permission, updat
     tracker = None
     try:
         async def track():
+            watch = _ProcessWatch()
             while True:
                 if process is not None:
-                    _remember(process.pid, owned, await asyncio.to_thread(_processes))
+                    _remember(process.pid, owned, await asyncio.to_thread(watch.table))
                 await asyncio.sleep(.2)
         tracker = asyncio.create_task(track())
         if timeout is not None:
