@@ -3352,11 +3352,16 @@ class RoomService(RoomPromptMixin):
         found, so the check is held only to not adding to them. A tree that
         cannot be read gets no check: its owner is told in previous_stop instead.
         """
+        # Only a stop whose outcome is unknown, and only the calls that ended that way:
+        # a call the stop itself cut off (invoke_interrupted) is no mystery to its owner.
+        if not continues_after_recovery_audit(restart.get("stop_reason")):
+            return []
         tasks = {task["id"]: task for task in snapshot["team"]["tasks"]}
         checks = []
         for ended in restart.get("ended_work", []):
             task, state = tasks.get(ended["task_id"]), states.get(ended["provider"])
-            if task is None or state is None or task["owner"] != ended["provider"]:
+            if (task is None or state is None or task["owner"] != ended["provider"]
+                    or ended["error"] in {"invoke_interrupted", "service_shutdown", "service_restarted"}):
                 continue
             try:
                 changes = native_workspace.collect_changes(state["project"], state, task["write_paths"], resolved_conflicts=[])
