@@ -353,7 +353,12 @@ complete必须有具体result，文件任务还要有其声明路径的实际交
 - 用户在调用进行中发来的消息。发给全体就写给每个正在干活的伙伴，发给某个伙伴就只写给它；同一个伙伴同时做几项时，每一项的调用都收到。
 - 别的任务的求助或受阻说明里，点名了这个任务正占着的文件（按任务 `write_paths` 里的完整路径匹配）。被问到的伙伴可能由它另一个会话来答，那个会话只能给建议；能改文件的是正在做这项任务的会话，所以请求直接送到它那里。同一条请求对同一次调用只送一次。
 
-光靠伙伴记得去读不可靠：实测一次两小时的 Claude Code 调用里，收件文件只在开头被读了一次。所以 Claude Code 另有一层：启动设置里带一个 PostToolUse 钩子（`inbox_hook.py`），每次工具调用结束后把收件文件里新增的内容作为额外上下文交给模型，同一条只交一次，没有新内容时什么都不输出，出任何问题都静默退出，不影响那次工具调用。其他工具没有这种钩子，仍靠上面那段说明。
+光靠伙伴记得去读不可靠：实测一次两小时的 Claude Code 调用里，收件文件只在开头被读了一次。所以 Claude Code 另有一层：启动设置里带一个 PostToolUse 钩子（`inbox_hook.py`），每次工具调用结束后把收件文件里新增的内容作为额外上下文交给模型，同一条只交一次，没有新内容时什么都不输出，出任何问题都静默退出，不影响那次工具调用。
+
+Codex 和 Kimi 仍只靠上面那段说明，原因各不相同（2026-12 按本机 Codex CLI 0.144.4、Kimi Code CLI 2.5.2 核对）：
+
+- Codex 有官方的 PostToolUse 钩子，输出格式和 Claude Code 一样（`hookSpecificOutput.additionalContext`），也能用 `-c hooks.PostToolUse=…` 按次加上（app-server 的 `hooks/list` 显示来源为 `sessionFlags`）。但非托管的钩子要先经用户信任才运行，信任按钩子内容的哈希记在用户自己 `config.toml` 的 `hooks.state` 里；同样的信任用 `-c` 按次给不算数。唯一能跳过信任的是 `--dangerously-bypass-hook-trust`，它会把用户没信任过的其他钩子一起放行，比 Codex 自己还松，所以没有接。Codex app-server 的 `turn/steer` 能往进行中的一轮里加话，但豆窝用的是 `codex exec --json`，要换掉整套传输才能用。
+- Kimi 的钩子只能写在用户自己的 `config.toml`（`[[hooks]]`）或本地插件里，没有按次加的入口；它的 PostToolUse 只能整个替换工具输出（`updatedToolOutput`），不能附加上下文。`kimi acp` 在一轮进行中收到新的 `session/prompt` 会回 `turn.agent_busy`，不会并入正在跑的那一轮。
 
 同一份设置里还有两个管语言的钩子（`compact_hook.py`），只在长会话压缩时起作用。压缩前（PreCompact）要求摘要按用户的语言写，并把语言规则原样抄进摘要；压缩后（SessionStart，来源 `compact`）把同一条规则作为额外上下文放在摘要后面。起因：自动压缩出的摘要是英文的，美术房间的伙伴接着连写了 16 条英文进度，而系统提示里一直点名中文。
 
