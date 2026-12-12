@@ -159,7 +159,8 @@ class KimiWire(unittest.TestCase):
     def test_a_replaced_file_is_unknown(self):
         self.write([self.usage(1, 1, 1)])
         before = kimi_acp.wire_offset(self.path)
-        os.unlink(self.path)
+        # Renamed, not deleted: a freed inode may be handed to the new file, which then looks like the old one.
+        os.rename(self.path, str(self.path) + ".old")
         self.write([self.usage(5, 5, 5)])
         self.assertIsNone(kimi_acp.turn_context(self.path, before))
 
