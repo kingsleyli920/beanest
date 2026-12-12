@@ -1289,7 +1289,10 @@ class RoomStore:
                            "FROM shared_tasks WHERE room_id=? AND run_id=? ORDER BY id",
                            (room_id, team["current_run_id"])).fetchall()
         reason = team["stop_reason"] or (objective["stop_reason"] if objective else None)
-        board = [reason, [list(task) for task in tasks]]
+        # What a task waiting for something outside the room reports is reworded on every look;
+        # the wait is the same wait, and the pause before the next look keeps growing.
+        board = [reason, [[None if key == "blocked_reason" and task["block_cause"] == "external_dependency" else task[key]
+                           for key in task.keys()] for task in tasks]]
         if reason in {"service_restarted", "service_shutdown"}:
             # Quitting the app is not a stop the work caused; quitting again
             # before a task finished must still resume.
@@ -5215,7 +5218,8 @@ class RoomStore:
                 return False  # the owners go on with the user's words; a block they keep is asked next time
             tasks = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' ORDER BY rowid",
                                (room_id, binding["run_id"])).fetchall()
-            changed = self._team.objectives.require_task_decision(db, room_id, binding, tasks, native_question=native_question)
+            changed = (native_question is None and self._team.wait_outside(db, room_id, tasks)
+                       or self._team.objectives.require_task_decision(db, room_id, binding, tasks, native_question=native_question))
             if changed:
                 self._settle(db, room_id)
             return changed
