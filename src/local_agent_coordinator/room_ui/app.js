@@ -518,6 +518,12 @@ function nowSummary(snapshot) {
       label: label(t("稍后自动再试")), canAnswer, title: t("又停在同一处，豆窝稍后自动再试"),
       text: retryAt > 0 ? t("已经自动继续过 {p0} 次，下次大约在 {p1}。不用你操作；想换个做法可以直接在下面说。", { p0: retries, p1: timeLabel(retryAt) })
         : t("已经自动继续过 {p0} 次，稍后会再试。不用你操作；想换个做法可以直接在下面说。", { p0: retries }) };
+    // stop_policy.TASK_AUTO_ATTEMPTS: the host tried the blocked tasks as often as it will.
+    const spent = snapshot.auto_recovery;
+    if (next?.origin === 'task_block' && !blocked.length && spent?.spent === true && Number(spent.attempts) > 0) return { tone: 'stop',
+      label: label(t("等你看一下")), canAnswer, title: t("同一处自动接着做了 {p0} 次，还是停下", { p0: spent.attempts }),
+      text: [typeof spent.code === 'string' ? stoppedReasonMessage(snapshot, spent.code) : '',
+        t("豆窝不会再自动重试。看看讨论里伙伴查到了什么，点“继续推进”再试一次，或在下面说换个做法。")].filter(Boolean).join(' ') };
     if (next?.origin === 'task_block' && !blocked.length) return blockAuto
       ? { tone: 'go', autoContinue: true, label: label(t("马上自动继续")), canAnswer,
         title: t("有几项要重新安排，豆窝会自动接着做"), text: t("几秒后自动继续，不用你操作。想补充要求可以直接在下面说。") }
@@ -573,7 +579,8 @@ function nowSummary(snapshot) {
         title: t("伙伴额度都用完了，恢复后自动继续"), text: [doneNote, t("有伙伴额度恢复后豆窝会自己接着做，不用你操作。"),
           ...(hands.names.length ? [t("{p0}的密钥或余额要你处理，换好后点“检查连接”。", { p0: hands.names.join(t("、")) })] : [])].join(' ') };
     }
-    if (kind === 'auto' || kind === 'repeated') {
+    // The host already tried as often as it will (auto_recovery below): no "will try again".
+    if ((kind === 'auto' || kind === 'repeated') && snapshot.auto_recovery?.spent !== true) {
       const restartedStop = ['service_restarted', 'service_restarted_no_retry', 'service_shutdown'].includes(stopReason);
       const repeats = Number(snapshot.auto_continue?.repeats) || 0;
       const nextAt = Number(snapshot.auto_continue?.next_at);
@@ -595,7 +602,8 @@ function nowSummary(snapshot) {
   if (!namedStop && (outcome === 'unknown' || status === 'unknown' || room.status === 'unknown')) return { tone: 'bad', label: label(t("结果待确认")),
     title: t("上一步的结果还没确认"), text: t("执行结果还没核对清楚，豆窝不会自动重跑。可以先看看讨论里的记录。") };
   const stopped = ['stopped', 'interrupted'].includes(status) || outcome === 'stopped' || closedStatuses.has(room.status);
-  // room_service._KEPT_SCENE_RECOVERIES: the host recovered this same scene as often as it will.
+  // room_service._KEPT_SCENE_RECOVERIES / stop_policy.TASK_AUTO_ATTEMPTS: the host recovered
+  // this same scene, or tried this same task, as often as it will.
   const recovery = snapshot.auto_recovery;
   if (stopped && recovery?.spent === true && Number(recovery.attempts) > 0) {
     const reason = typeof recovery.code === 'string' ? recovery.code : stopReason;

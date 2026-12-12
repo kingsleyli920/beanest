@@ -23,7 +23,7 @@ _TERMINAL = {"unknown", "interrupted", "cancelled", "stopped"}
 # How long an owner's call must have been running before a partner with nothing to do is told what waits behind it.
 _QUEUED_WORK_AFTER_SECONDS = 300
 _REPLAN_CAUSES_SQL = "(" + ",".join("'" + cause + "'" for cause in sorted(PARTNER_BLOCK_CAUSES)) + ")"
-from .stop_policy import KEEP_SCENE, OWN_RECOVERY, USER_STOPS, continues_automatically
+from .stop_policy import KEEP_SCENE, OWN_RECOVERY, TASK_AUTO_ATTEMPTS, USER_STOPS, continues_automatically
 from .native_outcome import (CALL_DIED, CONFINED_CALL_LIMIT, CONFINED_CALL_PHASES, FORMAT_ERRORS, NATIVE_METADATA_ERROR,
                              NATIVE_PREFLIGHT_FAILED, REPLY_MISTAKES)
 from . import parallel_sessions, roles, workload
@@ -1041,11 +1041,16 @@ class TeamStore:
             return False
         blocked = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked'",
                              (room_id, team["current_run_id"])).fetchall()
-        replan = [task["id"] for task in blocked if task["block_cause"] in PARTNER_BLOCK_CAUSES]
-        reopen = [task["id"] for task in blocked
-                  if host_blocks and task["block_cause"] is None and not block_waits_for_user(task)]
+        replan, reopen = self.host_resumable_blocks(blocked, host_blocks=host_blocks)
+        if host_blocks:
+            # The host's own hand: a task it already tried as often as it will waits for the user.
+            replan = [task for task in replan if not self.task_attempts_spent(db, room_id, task)]
+            reopen = [task for task in reopen if not self.task_attempts_spent(db, room_id, task)]
         if not replan and not reopen or not host_blocks and len(replan) != len(blocked):
             return False
+        if host_blocks:
+            self.note_task_attempts(db, room_id, replan, "replan", "task_block")
+            self.note_task_attempts(db, room_id, reopen, "reopen", "task_block")
 
         def named(ids):
             return " AND id IN (" + ",".join("?" for _ in ids) + ")"
@@ -1072,6 +1077,28 @@ class TeamStore:
                           **({"waiting_for_user_task_ids": waiting} if waiting else {}))
         self.reconcile(db, room_id)
         return True
+
+    @staticmethod
+    def host_resumable_blocks(blocked, *, host_blocks=True):
+        """Of these blocked tasks, those a continue sends back to the partners to replan, and
+        the host's own blocks it reopens; a block that waits for the user is in neither."""
+        replan = [task["id"] for task in blocked if task["block_cause"] in PARTNER_BLOCK_CAUSES]
+        reopen = [task["id"] for task in blocked
+                  if host_blocks and task["block_cause"] is None and not block_waits_for_user(task)]
+        return replan, reopen
+
+    def task_attempts(self, db, room_id, task_id, kinds=None):
+        """The host's own tries on this task since the user last spoke (stop_policy.TASK_AUTO_ATTEMPTS)."""
+        return len(self.store._auto_attempts(db, room_id, "task:" + task_id, kinds))
+
+    def task_attempts_spent(self, db, room_id, task_id):
+        return self.task_attempts(db, room_id, task_id) >= TASK_AUTO_ATTEMPTS
+
+    def note_task_attempts(self, db, room_id, task_ids, action, code):
+        run_id = (self.team(db, room_id) or {"current_run_id": None})["current_run_id"]
+        for task_id in task_ids:
+            self.store._event(db, room_id, "auto_attempt", sender="system", scope="task:" + task_id,
+                              action=action, code=code, run_id=run_id)
 
     @staticmethod
     def team(db, room_id):
@@ -1784,17 +1811,22 @@ class TeamStore:
             if (task["result_version"] != context["result_version"] or task["status"] != expected_status
                     or task[actor] != job["provider"] or task["assignment_epoch"] != context["assignment_epoch"]):
                 return False
+            if self.task_attempts_spent(db, job["room_id"], task["id"]):
+                return False
         if error == NATIVE_METADATA_ERROR:
             if (room["mode"] != "native_project" or context["job_phase"] != "work" or task is None
                     or native_rejection is None or self.store.completed_native_execution(db, job["id"]) is None):
                 return False
         try:
-            return self._queue_format_correction(db, job, context, task, error, native_rejection,
-                                                 rejection_evidence=rejection_evidence)
+            queued = self._queue_format_correction(db, job, context, task, error, native_rejection,
+                                                   rejection_evidence=rejection_evidence)
         except RoomError as failure:
             if failure.code not in {"budget_exhausted", "deadline_exceeded", "session_identity_unknown"}:
                 raise
             return False
+        if queued and task:
+            self.note_task_attempts(db, job["room_id"], [task["id"]], "correction", error)
+        return queued
 
     def correct_native_metadata_after_recovery(self, db, room_id, candidate, observation):
         """Resume retained bytes via one metadata-only call, never generic work."""
@@ -2390,7 +2422,8 @@ class TeamStore:
         task = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND id=?",
                           (room_id, context["run_id"], context["task_id"])).fetchone()
         if (task is None or task["owner"] != provider or task["status"] != "working"
-                or task["assignment_epoch"] != context["assignment_epoch"]):
+                or task["assignment_epoch"] != context["assignment_epoch"]
+                or self.task_attempts_spent(db, room_id, task["id"])):
             return None
         members = self.objectives.available_members(db, room_id)
         able, _ = self._pool_takers(db, room_id, members)
@@ -2507,6 +2540,8 @@ class TeamStore:
                 task["status"] == "waiting_peer" and task["help_to"] == provider)
         if not held:
             return None
+        if self.task_attempts_spent(db, room_id, context["task_id"]):
+            return "limit"
         return "confined" if len(self._confined_failures(db, room_id, context)) < CONFINED_CALL_LIMIT else "limit"
 
     def _confine_failure(self, db, job, context, error, *, handoff=False):
@@ -2541,10 +2576,12 @@ class TeamStore:
                 self.store._event(db, room_id, "task_taken_over", sender="system", run_id=context["run_id"],
                                   task_id=context["task_id"], previous_owner=job["provider"], owner=recipient,
                                   assignment_epoch=epoch, code=error)
-            else:
-                # A gate held the call: the task stays with its owner, set back as any confined failure.
-                db.execute("UPDATE shared_tasks SET owner=?,assignment_epoch=? WHERE room_id=? AND run_id=? AND id=?",
-                           (job["provider"], context["assignment_epoch"], room_id, context["run_id"], context["task_id"]))
+                self.note_task_attempts(db, room_id, [context["task_id"]], "handoff", error)
+                return
+            # A gate held the call: the task stays with its owner, set back as any confined failure.
+            db.execute("UPDATE shared_tasks SET owner=?,assignment_epoch=? WHERE room_id=? AND run_id=? AND id=?",
+                       (job["provider"], context["assignment_epoch"], room_id, context["run_id"], context["task_id"]))
+        self.note_task_attempts(db, room_id, [context["task_id"]], "confined_retry", error)
 
     def finish(self, db, job, commands, *, message, artifact_revision, artifact_digest, artifact_files, error, uncertain,
                native_repair=None, local_rejection=False, usage=None, confined=False, handoff=False, held_back=False):

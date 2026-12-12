@@ -17,6 +17,7 @@ class Store:
         self.repeated = repeated
         self.recovery_reason = recovery_reason
         self.scene_recoveries = 0
+        self.task_attempts = 0
 
     def native_recovery_reason(self, room_id):
         return self.recovery_reason
@@ -26,6 +27,10 @@ class Store:
 
     def kept_scene(self, room_id):
         return {"code": "native_side_effects_unconfirmed", "scopes": ["task:T1"], "attempts": self.scene_recoveries}
+
+    def task_budget(self, room_id):
+        return {"code": "cli_nonzero_exit", "scopes": ["task:T1"], "attempts": self.task_attempts, "continues": 0,
+                "limit": 6, "spent": self.task_attempts >= 6}
 
 
 def service(repeated=False):
@@ -80,6 +85,17 @@ class StopKindTest(unittest.TestCase):
         for cause in ("user_decision", "permission_required"):
             task = {"status": "blocked", "block_cause": cause, "blocked_reason": "May I delete the old export?"}
             self.assertIsNone(service()._stop_kind(snapshot(**block, tasks=[task]), None), cause)
+
+    def test_a_task_the_host_tried_six_times_waits_for_the_user(self):
+        # Catches a stop or a block that keeps reading "continues by itself" after the host's last
+        # try on its task (stop_policy.TASK_AUTO_ATTEMPTS).
+        block = dict(status="needs_user", phase="working", reason=None, origin="task_block")
+        host = {"status": "blocked", "block_cause": None, "blocked_reason": "cli_nonzero_exit"}
+        for attempts, expected in ((0, "auto"), (5, "auto"), (6, None), (9, None)):
+            value = service(); value.store.task_attempts = attempts
+            self.assertEqual(value._stop_kind(snapshot(reason="cli_nonzero_exit"), RESTART), expected, attempts)
+            value = service(); value.store.task_attempts = attempts
+            self.assertEqual(value._stop_kind(snapshot(**block, tasks=[host]), None), expected, attempts)
 
     def test_a_timed_out_call_and_repeated_results_are_continued_by_the_host(self):
         # Catches: one call running out of time, or the partners repeating themselves, being

@@ -1933,15 +1933,18 @@ class RoomService(RoomPromptMixin):
                 snapshot["continuation"]["recipients"][member["id"]] = {
                     key: recipient[key] for key in ("can_send", "reason")}
         snapshot["stop_kind"] = self._stop_kind(snapshot, continuation)
-        # A kept scene the host has recovered as often as it will: the page says why it waits.
-        recovery = snapshot.pop("kept_scene_recovery", None)
-        snapshot["auto_recovery"] = recovery if (recovery or {}).get("spent") else None
+        # A kept scene the host has recovered, or a task it has tried, as often as it will:
+        # the page says why it waits.
+        recovery, budget = snapshot.pop("kept_scene_recovery", None), snapshot.pop("task_budget", None)
+        snapshot["auto_recovery"] = (recovery if (recovery or {}).get("spent") else
+                                     {key: budget[key] for key in ("code", "attempts", "limit", "spent")}
+                                     if (budget or {}).get("spent") else None)
         if snapshot["stop_kind"] == "auto":
             # How often this same stop has already been continued, and when the next attempt is due.
             scheduled = self._auto_continues.get(snapshot["room"]["id"])
             current = scheduled is not None and scheduled["key"][0] == (snapshot.get("current_run") or {}).get("id")
             snapshot["auto_continue"] = {
-                "repeats": self.store.auto_continue_state(snapshot["room"]["id"])[1],
+                "repeats": max(self.store.auto_continue_state(snapshot["room"]["id"])[1], (budget or {}).get("continues", 0)),
                 "next_at": scheduled["at"] + scheduled["delay"] if current and scheduled["delay"] is not None else None}
         self._stop_kinds[snapshot["room"]["id"]] = (self._stop_kind_key(snapshot), snapshot["stop_kind"])
         snapshot["room"]["work_activity"] = self._room_work_activity(snapshot, self.store.job_roles(snapshot["room"]["id"]))
@@ -2055,9 +2058,17 @@ class RoomService(RoomPromptMixin):
                 and (continuation is None or not continuation["can_send"]
                      or continuation["action"] not in self._auto_continue_actions(snapshot["team"].get("stop_reason")))):
             return None
-        if (self._kept_scene_recovery(snapshot) or {}).get("spent"):
+        if (self._kept_scene_recovery(snapshot) or {}).get("spent") or (self._task_budget(snapshot) or {}).get("spent"):
             return None
         return kind
+
+    def _task_budget(self, snapshot):
+        """The host's own tries on the tasks this stop or block is about (stop_policy.TASK_AUTO_ATTEMPTS).
+
+        Judged once per snapshot; None when it is about no task."""
+        if "task_budget" not in snapshot:
+            snapshot["task_budget"] = self.store.task_budget(snapshot["room"]["id"])
+        return snapshot["task_budget"]
 
     def _kept_scene_recovery(self, snapshot):
         """How often the host recovered this kept scene, and whether that is all it will do.
@@ -6157,15 +6168,21 @@ class RoomService(RoomPromptMixin):
             self._auto_continues[room_id] = {"key": key, "at": self.clock(), "task": None, "delay": None, "refused": None}
             return
         if state["delay"] is None:
+            # Counted per task, not per board state: each continue may start a new run, and
+            # a stop that reads differently each time is still the same task failing.
+            budget = self.store.task_budget(room_id)
+            if budget is not None and budget["spent"]:
+                self._auto_continues.pop(room_id, None)
+                return
             if continues_after_recovery_audit(code):
-                # Counted per scene, not per board state: each recovery starts a new run.
                 scene = self.store.kept_scene(room_id)
                 if scene is None or scene["attempts"] >= _KEPT_SCENE_RECOVERIES:
                     self._auto_continues.pop(room_id, None)
                     return
                 state["delay"] = _auto_continue_delay(scene["attempts"])
             else:
-                state["delay"] = _auto_continue_delay(self.store.auto_continue_state(room_id)[1])
+                state["delay"] = _auto_continue_delay(max(self.store.auto_continue_state(room_id)[1],
+                                                          (budget or {}).get("continues", 0)))
         if state["task"] is not None:
             if state["task"].done():
                 # It ended without moving the room on (the continue was
@@ -6195,6 +6212,9 @@ class RoomService(RoomPromptMixin):
         scene = self.store.kept_scene(room_id) if continues_after_recovery_audit(code) else None
         if scene is not None and scene["attempts"] >= _KEPT_SCENE_RECOVERIES:
             return
+        budget = self.store.task_budget(room_id)
+        if budget is not None and budget["spent"]:
+            return
         token = _BY_HOST.set(True)
         try:
             await self._send_natural_action(snapshot, continuation["action"], None, "auto-continue-" + str(uuid4()),
@@ -6208,6 +6228,8 @@ class RoomService(RoomPromptMixin):
             _BY_HOST.reset(token)
         if scene is not None:
             self.store.note_auto_attempt(room_id, scene["scopes"], "scene_recovery", code)
+        elif budget is not None:
+            self.store.note_auto_attempt(room_id, budget["scopes"], "continue", code)
         self.store.note_auto_continued(room_id, fingerprint, code, run_id)
         self.store.deliver_held_messages(room_id)
 

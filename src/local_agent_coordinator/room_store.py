@@ -28,7 +28,7 @@ PROJECT_MODES = ("python_artifacts", "python_sandbox", "project_files", "project
 # What a running call streams while it works. These arrive many times a minute
 # and change no job, task or objective, so they do not make a room's state stale.
 STREAM_EVENT_KINDS = frozenset({"native_tool_activity", "native_progress_status"})
-from .stop_policy import continues_automatically, OWN_RECOVERY
+from .stop_policy import continues_automatically, HOST_CONTINUES, OWN_RECOVERY, TASK_AUTO_ATTEMPTS
 from .native_outcome import NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, FORMAT_ERRORS, completed_execution
 NATIVE_PARTIAL_RECOVERY_ERRORS = NATIVE_RECOVERY_ERRORS | {"cli_nonzero_exit", "native_side_effects_unconfirmed"}
 # Outcomes that are themselves unknown; abandoning their calls could hide a
@@ -1329,16 +1329,18 @@ class RoomStore:
                 current = source
             return False
 
-    def _auto_attempts(self, db, room_id, scope, kinds=None):
+    def _auto_attempts(self, db, room_id, scope, kinds=None, *, since=None):
         """The host's own attempts on one scope since the user last spoke, oldest first.
 
         A scope is what an attempt was for, "task:<id>" or "stop:<code>". The
         board around it may change between attempts (a new run, new epochs);
         the count does not start over for that, only for the user's own word.
+        since: the user's last word, when the caller already looked it up.
         """
+        since = self._latest_direct_user_seq(db, room_id) if since is None else since
         rows = db.execute("SELECT value_json FROM events WHERE room_id=? AND seq>? "
                           "AND json_extract(value_json,'$.kind')='auto_attempt' AND json_extract(value_json,'$.scope')=? "
-                          "ORDER BY seq", (room_id, self._latest_direct_user_seq(db, room_id), scope)).fetchall()
+                          "ORDER BY seq", (room_id, since, scope)).fetchall()
         attempts = [json.loads(row[0]) for row in rows]
         return [attempt for attempt in attempts if kinds is None or attempt.get("action") in kinds]
 
@@ -1365,6 +1367,48 @@ class RoomStore:
             scopes = ["task:" + task for task in tasks] or ["stop:" + team["stop_reason"]]
             attempts = max(len(self._auto_attempts(db, room_id, scope, {"scene_recovery"})) for scope in scopes)
             return {"code": team["stop_reason"], "scopes": scopes, "attempts": attempts}
+
+    def task_budget(self, room_id):
+        """The tasks the room's current stop or block is about, and the host's own tries on them.
+
+        attempts counts every automatic try since the user last spoke, which
+        stop_policy.TASK_AUTO_ATTEMPTS ends; continues only the host's
+        continues, which set its growing pause. A stop restarts the whole
+        board, so its most-tried task decides; blocks are reopened one by
+        one, so the least-tried one does. None when it is about no task.
+        """
+        with self._connection() as db:
+            team = self._team.team(db, room_id)
+            objective = self._team.objectives.current(db, room_id)
+            if team is None or not team["current_run_id"]:
+                return None
+            checkpoint = json.loads(objective["checkpoint_json"] or "{}") if objective else {}
+            if objective is not None and objective["status"] == "needs_user" and checkpoint.get("origin") == "task_block":
+                blocked = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' ORDER BY id",
+                                     (room_id, team["current_run_id"])).fetchall()
+                replan, reopen = self._team.host_resumable_blocks(blocked)
+                tasks = {task["id"]: task["blocked_reason"] for task in blocked if task["id"] in set(replan) | set(reopen)}
+                pick = min
+            elif team["stop_reason"] and team["stop_reason"] not in {"service_restarted", "service_shutdown"}:
+                # Quitting the app is no try on any task.
+                tasks = {row[0]: team["stop_reason"] for row in db.execute(
+                    "SELECT DISTINCT t.task_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
+                    "AND t.task_id IS NOT NULL AND j.status IN ('unknown','failed','interrupted') AND j.error=?",
+                    (room_id, team["current_run_id"], team["stop_reason"]))}
+                pick = max
+            else:
+                return None
+            if not tasks:
+                return None
+            since = self._latest_direct_user_seq(db, room_id)
+            counts = {}
+            for task in tasks:
+                attempts = self._auto_attempts(db, room_id, "task:" + task, since=since)
+                counts[task] = (len(attempts), sum(1 for attempt in attempts if attempt.get("action") in HOST_CONTINUES))
+            chosen = pick(sorted(counts), key=lambda task: counts[task])
+            return {"code": tasks[chosen], "scopes": ["task:" + task for task in sorted(tasks)],
+                    "attempts": counts[chosen][0], "continues": counts[chosen][1], "limit": TASK_AUTO_ATTEMPTS,
+                    "spent": counts[chosen][0] >= TASK_AUTO_ATTEMPTS}
 
     def note_auto_continued(self, room_id, fingerprint, code, source_run_id):
         with self._connection(write=True) as db:
