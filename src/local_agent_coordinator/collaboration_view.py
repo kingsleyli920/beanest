@@ -163,6 +163,7 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
 
     tasks = []
     remaining = []
+    spent = snapshot.get("task_tokens") or {}
     names = {member["id"]: member["name"] for member in snapshot.get("members", [])}
     current_files = {file["path"]: file for file in project.get("files", [])}
     stale = False
@@ -193,7 +194,9 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
                     _system("等待依赖：") + _listed(task["dependencies"]) if task["status"] == "assigned" and task["dependencies"] else ""))
         tasks.append({"id": task["id"], "title": task["title"], "owner": task["owner"],
                       "status": task["status"], "waiting_for": _REASONS.get(waiting, waiting),
-                      "result": task.get("result") or ""})
+                      "result": task.get("result") or "",
+                      # Tokens its calls spent this round (work, review, help); see RoomStore._add_task_tokens.
+                      **({"tokens": spent[task["id"]]} if task["id"] in spent else {})})
         if not task_finished(task):
             remaining.append(task["title"] + (_system("：") + _REASONS.get(waiting, waiting) if waiting else _system("：尚未交付并通过互审")))
         if task_finished(task):
