@@ -530,6 +530,14 @@ test('a round handoff and session rotation show one line each and the handoff ex
   const betweenTasksEnglish = await browser({ language: 'en', rooms: [saved.room], saved });
   assert.match(betweenTasksEnglish.get('events').textContent, /Claude Code wrote a handoff for the next task/);
   assert.match(english.get('events').textContent, /Settled decisions/);
+
+  // Catches a record the host wrote for Codex being shown as if Codex had written it.
+  saved.events.push({ seq: 5, kind: 'task_handoff_recorded', sender: 'codex', provider: 'codex', written_by: 'host', job_id: jobId, run_id: null, task_id: 'T2', handoff, context_tokens: 160000, created_at: 1800000004 });
+  const hostWritten = await browser({ rooms: [saved.room], saved });
+  assert.match(hostWritten.get('events').textContent, /豆窝按任务板替 Codex 写好了交接/);
+  assert.doesNotMatch(hostWritten.get('events').textContent, /Codex 写好了任务交接/);
+  const hostWrittenEnglish = await browser({ language: 'en', rooms: [saved.room], saved });
+  assert.match(hostWrittenEnglish.get('events').textContent, /Beanest wrote a handoff for Codex from the task board/);
 });
 
 test('a message sent again after its reply call died shows one line naming the partner', async () => {

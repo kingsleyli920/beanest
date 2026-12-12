@@ -7576,17 +7576,22 @@ class RoomService(RoomPromptMixin):
                                   uncertain=True)
             return
         usage = None
+        values = {}
         if isinstance(result.get("usage"), dict):
             allowed = spec.usage_fields if spec else ()
             values = {key: value for key, value in result["usage"].items()
                       if key in allowed and type(value) is int and value >= 0}
-            if values:
-                usage = {"source": spec.usage_source, "scope": "provider_reported_latest_result",
-                         "job_id": job["id"], "values": values, "observed_at": self.clock()}
-                last = result.get("last_iteration_usage")
-                if isinstance(last, dict):
-                    usage["last_iteration"] = {key: value for key, value in last.items()
-                                               if key in allowed and type(value) is int and value >= 0}
+        # How large the session's context is after this call, read from the tool's own session file.
+        size = result.get("context_tokens") if type(result.get("context_tokens")) is int and result["context_tokens"] >= 0 else None
+        if values or size is not None:
+            usage = {"source": spec.usage_source if spec else None, "scope": "provider_reported_latest_result",
+                     "job_id": job["id"], "values": values, "observed_at": self.clock()}
+            last = result.get("last_iteration_usage")
+            if values and isinstance(last, dict):
+                usage["last_iteration"] = {key: value for key, value in last.items()
+                                           if key in spec.usage_fields and type(value) is int and value >= 0}
+            if size is not None:
+                usage["context_tokens"] = size
         events = result.get("events", [])
         tool_seen = isinstance(events, list) and any(isinstance(event, dict) and event.get("type") == "tool_observed"
                                                    for event in events)
