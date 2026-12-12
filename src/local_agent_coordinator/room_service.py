@@ -85,6 +85,24 @@ CONNECTION_RESTORED_NOTICE = (
     "The task, its rules and the reply you owe are unchanged; they follow once more for reference.\n\n")
 
 
+# A call the model service itself ended with an error (not the partner's account,
+# not the network) goes on in its own session after these pauses, unless another
+# partner can take its task at once. At worst that is three more turns of one
+# session over under two minutes per failing call; after them the failure is the
+# room's to handle, whose own continue pauses from a minute up to an hour.
+_PROVIDER_RETRY_SECONDS = (15, 30, 60)
+_PROVIDER_RETRY_FAILURES = frozenset({"native_provider_error", "unknown_provider_error"})
+PROVIDER_ERROR_NOTICE = (
+    "NOTICE FROM THE HOST: the model service returned an error and this call ended before you finished. "
+    "This is the same session. Go on with the same task from where you stopped: "
+    "look at what your last steps actually completed before repeating any of them. "
+    "The task, its rules and the reply you owe are unchanged; they follow once more for reference.\n\n")
+
+
+def _provider_retry_delay(attempt):
+    return _PROVIDER_RETRY_SECONDS[min(attempt, len(_PROVIDER_RETRY_SECONDS)) - 1]
+
+
 def rate_limited_cleanly(result):
     """The provider refused for rate before any tool ran: the call changed nothing and can be made again."""
     observation = result.get("native_execution") if isinstance(result, dict) else None
@@ -6936,6 +6954,37 @@ class RoomService(RoomPromptMixin):
             accounted.update(self._free_changed_paths(job, task, collected))
         return all(item["path"] in accounted for item in collected["blocked"])
 
+    @staticmethod
+    def _model_service_error(result):
+        """The partner's tool says the model service itself answered with an error.
+
+        Only that typed diagnosis: not the partner's account, quota or context
+        (each has its own path), and not a tool process that died for reasons
+        nobody named, whose stop keeps the recoveries it already has."""
+        observation = result.get("native_execution") if isinstance(result, dict) else None
+        return (isinstance(observation, dict) and result.get("failure_code") in _PROVIDER_RETRY_FAILURES
+                and (observation.get("failure_diagnostic") or {}).get("reason") == "provider_error")
+
+    def _provider_error_resumable(self, job, result):
+        """The model service ended this call with an error of its own; its session can go on."""
+        observation = result.get("native_execution") if isinstance(result, dict) else None
+        return (self._model_service_error(result) and observation.get("tool_calls") == observation.get("tool_results")
+                and bool(job.get("team")) and resumable_after_outage(job["session_id"], result))
+
+    def _failure_handoff(self, job, result, code):
+        """Can this failed work call's task go whole to another partner, free right now?
+
+        Only for a model-service error, when the call left nothing in its
+        owner's private tree (so nothing private stays behind) and the board
+        names someone who can take it."""
+        if (not job.get("team") or job["team"]["job_phase"] != "work" or not self._model_service_error(result)
+                or not confinable_failure(job, result, code)
+                or job.get("native_readonly_discussion") or job.get("native_partial_inspection")
+                or job.get("partner_handoff_inspection") or job.get("native_preexisting_work")
+                or read_only(job.get("work_mode"), job.get("runtime_settings"))):
+            return False
+        return self.store.failure_handoff_recipient(job["id"]) is not None and self._tree_unchanged(job)
+
     def _tree_unchanged(self, job, own_paths=()):
         """No change in the provider's private tree beyond retained work and
         the failed task's own write paths."""
@@ -7242,7 +7291,7 @@ class RoomService(RoomPromptMixin):
                         operation = spec.invoke(prompt, cwd, session_id=job["session_id"], timeout=timeout, **runtime_kwargs)
                     return self._with_account_home(spec.adapter, home, operation, endpoint)
                 attempts = 0
-                outages, outage_work = 0, None
+                outages, outage_work, provider_waits = 0, None, 0
                 while True:
                     operation = begin_call()
                     # The transport owns any deadline the user set and its process-group
@@ -7288,6 +7337,24 @@ class RoomService(RoomPromptMixin):
                             if outages == 1:
                                 prompt = CONNECTION_RESTORED_NOTICE + prompt
                             self.store.record_call_retry(job["id"], outages, "connection_restored")
+                            continue
+                        if (native and provider_waits < len(_PROVIDER_RETRY_SECONDS)
+                                and self._provider_error_resumable(job, result)
+                                # Another partner can take the task now: hand it over instead of waiting.
+                                and not self._failure_handoff(job, result, result["failure_code"])):
+                            provider_waits += 1
+                            invoked, cleanup_confirmed = False, True
+                            outage_work = result["native_execution"]
+                            self._retain_native_session_identity(job, outage_work, result["session_id"])
+                            self.store.record_call_retry(job["id"], provider_waits, "provider_error")
+                            await asyncio.sleep(_provider_retry_delay(provider_waits))
+                            timeout = seconds_available(job["deadline"], self.clock())
+                            if timeout is not None and timeout <= 0:
+                                raise RoomError("deadline_exceeded")
+                            job["session_id"] = result["session_id"]
+                            if provider_waits == 1 and outages == 0:
+                                prompt = PROVIDER_ERROR_NOTICE + prompt
+                            self.store.record_call_retry(job["id"], provider_waits, "provider_resumed")
                             continue
                         died = reply_call_died(job, result)
                         limited = rate_limited_cleanly(result)
@@ -7682,8 +7749,10 @@ class RoomService(RoomPromptMixin):
                 text = _visible(result["provider_said"])[:1000]
             # The session was confirmed above; outside a native project the
             # failure leaves the outcome open, not who the partner is.
+            handoff = native and self._failure_handoff(job, result, code)
             self.store.finish_job(job["id"], session_id=identity, message=text, usage=usage,
-                                  error=code, uncertain=True, confine=native and self._failure_confined(job, result, code),
+                                  error=code, uncertain=True, handoff=handoff,
+                                  confine=native and (handoff or self._failure_confined(job, result, code)),
                                   **({"identity_uncertain": False} if job.get("team") and not native else {}))
             return
         parsed = None

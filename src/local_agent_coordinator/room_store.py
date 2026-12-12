@@ -5527,6 +5527,14 @@ class RoomStore:
                         status="failed", error=code)
             return True
 
+    def failure_handoff_recipient(self, job_id):
+        """Who could take this working call's task right now, were the call to fail (see TeamStore)."""
+        with self._connection() as db:
+            job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None or job["status"] != "working":
+                return None
+            return self._team.failure_handoff_recipient(db, job, self._team.job_context(db, job_id))
+
     def record_call_retry(self, job_id, attempt, code):
         """Diagnosis only: a reply-only call died and is being made again."""
         with self._connection(write=True) as db:
@@ -6089,11 +6097,12 @@ class RoomStore:
                    team_commands=None, artifact_digest=None, artifact_files=None, correct_format=False,
                    inspection_observation=None, native_rejection=None,
                    native_partial_inspection=None, native_repair=None, native_question=None, rejection_evidence=None,
-                   confine=False):
+                   confine=False, handoff=False):
         """confine: the caller audited this failed native call (nothing left running, its own session,
         a private tree holding nothing its next call cannot account for) and asks that only its task
         be set back, while the other calls of the room go on. The board has the last word; see
-        confines_failure."""
+        confines_failure. handoff: the call also left nothing at all in its owner's tree, so the task
+        may go whole to another partner who is free (TeamStore.failure_handoff_recipient)."""
         with self._connection(write=True) as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job is None or job["status"] != "working":
@@ -6166,7 +6175,7 @@ class RoomStore:
                         and self.native_job_identity_confirmed(db, job, session_id)):
                     identity_uncertain = False
             confined = bool(confine and is_team and error and uncertain and not identity_uncertain
-                            and self._team.confines_failure(db, job, team_context))
+                            and self._team.confines_failure(db, job, team_context, handoff=handoff))
             if confined:
                 # Audited like a stop that left its tree clean: an ordinary failed call, not an unknown outcome.
                 uncertain = False
@@ -6278,7 +6287,7 @@ class RoomStore:
             if is_team:
                 self._team.finish(db, job, team_commands, message=message, artifact_revision=artifact_revision,
                                   artifact_digest=artifact_digest, artifact_files=artifact_files, error=error, uncertain=uncertain,
-                                  native_repair=native_repair, usage=usage, confined=confined,
+                                  native_repair=native_repair, usage=usage, confined=confined, handoff=handoff,
                                   local_rejection=(room["mode"] == "native_project" and correct_format
                                       and error in FORMAT_ERRORS and not uncertain and artifact_revision is None
                                       and self.completed_native_execution(db, job_id) is not None

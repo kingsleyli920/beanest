@@ -2374,16 +2374,55 @@ class TeamStore:
             (room_id, context["run_id"], context["task_id"], context["job_phase"], context["assignment_epoch"],
              context["result_version"]))]
 
-    def confines_failure(self, db, job, context):
+    def failure_handoff_recipient(self, db, job, context):
+        """Another partner, free right now, who can take this work call's whole task.
+
+        Asked when the call failed on the model service and left nothing in its
+        owner's private tree (the caller checks that), so nothing private stays
+        behind. Another partner, not a parallel session of the same one, whose
+        service may well be the one failing; idle, its session usable, able to
+        do the task, not held back for its account, and with no other
+        unfinished task of someone else on the same files.
+        """
+        if context is None or context["job_phase"] != "work" or context["task_id"] is None:
+            return None
+        room_id, provider = job["room_id"], job["provider"]
+        task = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND id=?",
+                          (room_id, context["run_id"], context["task_id"])).fetchone()
+        if (task is None or task["owner"] != provider or task["status"] != "working"
+                or task["assignment_epoch"] != context["assignment_epoch"]):
+            return None
+        members = self.objectives.available_members(db, room_id)
+        able, _ = self._pool_takers(db, room_id, members)
+        reserved = self._held_back(db, room_id)
+        paths = {path.casefold() for path in json.loads(task["write_paths_json"])}
+        others = set()
+        for row in db.execute("SELECT owner,write_paths_json FROM shared_tasks WHERE room_id=? AND run_id=? AND id!=? "
+                              "AND owner IS NOT NULL AND status NOT IN ('accepted','self_checked','withdrawn','cancelled')",
+                              (room_id, context["run_id"], task["id"])):
+            if paths & {path.casefold() for path in json.loads(row["write_paths_json"])}:
+                others.add(row["owner"])
+        for member in members:
+            if (partner_of(member) == partner_of(provider) or member in reserved or not able(task, member)
+                    or not others <= {member} or not self.objectives.session_available(db, room_id, member)
+                    or db.execute("SELECT status FROM members WHERE room_id=? AND provider=?", (room_id, member)).fetchone()[0] != "idle"
+                    or db.execute("SELECT 1 FROM jobs WHERE room_id=? AND provider=? AND status IN ('queued','working') LIMIT 1",
+                                  (room_id, member)).fetchone()):
+                continue
+            return member
+        return None
+
+    def confines_failure(self, db, job, context, *, handoff=False):
         """Whether a failed call can be confined to its own task while the room keeps running.
 
         The caller has already established that nothing of the call is left
         running, that its session is the one it resumed and that its private
         tree holds nothing its next call cannot account for. This adds what
         only the board knows: another call is running right now (otherwise nobody
-        is cut off by the usual stop, which keeps its dedicated recoveries),
-        the task is still exactly the one the call was given, and it has not
-        just failed the same way over and over.
+        is cut off by the usual stop, which keeps its dedicated recoveries) or,
+        for a handoff, another partner can take the task now; the task is still
+        exactly the one the call was given, and it has not just failed the same
+        way over and over.
         """
         room_id, provider = job["room_id"], job["provider"]
         room, team = self.store._room(db, room_id), self.team(db, room_id)
@@ -2394,8 +2433,9 @@ class TeamStore:
                 or self.store._native_inspection_observation(db, room_id, job["id"])
                 or db.execute("SELECT 1 FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='partner_handoff_inspection' "
                               "AND json_extract(value_json,'$.job_id')=? LIMIT 1", (room_id, job["id"])).fetchone()
-                or not db.execute("SELECT 1 FROM jobs WHERE room_id=? AND status='working' AND id!=? LIMIT 1",
-                                  (room_id, job["id"])).fetchone()):
+                or not (handoff and self.failure_handoff_recipient(db, job, context) is not None
+                        or db.execute("SELECT 1 FROM jobs WHERE room_id=? AND status='working' AND id!=? LIMIT 1",
+                                      (room_id, job["id"])).fetchone())):
             return False
         task = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND id=?",
                           (room_id, context["run_id"], context["task_id"])).fetchone()
@@ -2409,7 +2449,7 @@ class TeamStore:
                 task["status"] == "waiting_peer" and task["help_to"] == provider)
         return bool(held) and len(self._confined_failures(db, room_id, context)) < CONFINED_CALL_LIMIT
 
-    def _confine_failure(self, db, job, context, error):
+    def _confine_failure(self, db, job, context, error, *, handoff=False):
         """Put a failed call's task back as it was before the call; the board hands it out again.
 
         A review or a help request never left its waiting state. A work call
@@ -2417,6 +2457,7 @@ class TeamStore:
         the owner's private tree for the next call.
         """
         room_id = job["room_id"]
+        recipient = self.failure_handoff_recipient(db, job, context) if handoff else None
         if context["job_phase"] == "work":
             db.execute("UPDATE shared_tasks SET status='assigned' WHERE room_id=? AND run_id=? AND id=? AND status='working'",
                        (room_id, context["run_id"], context["task_id"]))
@@ -2427,13 +2468,30 @@ class TeamStore:
                           assignment_epoch=context["assignment_epoch"], result_version=context["result_version"], code=error,
                           attempt=len(self._confined_failures(db, room_id, context)) + 1, running_job_ids=running,
                           old_commands_accepted=False)
+        if recipient is not None:
+            # The call left nothing in its owner's tree: the whole task moves, as the pool would hand
+            # it out, to a partner whose model service is not the one that just failed. A new
+            # assignment, so nothing granted to the previous owner carries over.
+            epoch = context["assignment_epoch"] + 1
+            db.execute("UPDATE shared_tasks SET owner=?,status='assigned',assignment_epoch=?,ownership_grant_json=NULL,"
+                       "reviewer=NULL,help_to=NULL,help_text=NULL,blocked_reason=NULL WHERE room_id=? AND run_id=? AND id=? "
+                       "AND owner=? AND status='assigned'",
+                       (recipient, epoch, room_id, context["run_id"], context["task_id"], job["provider"]))
+            if self._queue(db, room_id, recipient, "work", task=self.task(db, room_id, context["task_id"])):
+                self.store._event(db, room_id, "task_taken_over", sender="system", run_id=context["run_id"],
+                                  task_id=context["task_id"], previous_owner=job["provider"], owner=recipient,
+                                  assignment_epoch=epoch, code=error)
+            else:
+                # A gate held the call: the task stays with its owner, set back as any confined failure.
+                db.execute("UPDATE shared_tasks SET owner=?,assignment_epoch=? WHERE room_id=? AND run_id=? AND id=?",
+                           (job["provider"], context["assignment_epoch"], room_id, context["run_id"], context["task_id"]))
 
     def finish(self, db, job, commands, *, message, artifact_revision, artifact_digest, artifact_files, error, uncertain,
-               native_repair=None, local_rejection=False, usage=None, confined=False):
+               native_repair=None, local_rejection=False, usage=None, confined=False, handoff=False):
         room_id, provider = job["room_id"], job["provider"]
         context = self.job_context(db, job["id"])
         if confined:
-            self._confine_failure(db, job, context, error)
+            self._confine_failure(db, job, context, error, handoff=handoff)
             return
         if error or uncertain:
             if context["task_id"]:

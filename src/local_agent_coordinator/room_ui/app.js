@@ -5811,9 +5811,11 @@ function renderMemberPublicProgress(snapshot, member) {
     && event.sender === member.id && event.job_id === active.id && ['started', 'running', 'completed', 'failed'].includes(event.state)));
   const scope = `${snapshot?.room.id || ''}:${active?.id || 'history'}`;
   // A call cut off by a network outage waits and then goes on in its own session; say so instead of "may be stuck".
+  // A call the model service ended with an error waits a little, then goes on the same way.
   const outage = active && [...events].reverse().find((event) => event.kind === 'partner_call_retry' && event.job_id === active.id
-    && ['connection_lost', 'connection_restored'].includes(event.code));
+    && ['connection_lost', 'connection_restored', 'provider_error', 'provider_resumed'].includes(event.code));
   const liveness = outage?.code === 'connection_lost' ? { warning: true, text: t("连不上模型服务，网络恢复后用原来的会话接着做") }
+    : outage?.code === 'provider_error' ? { warning: true, text: t("模型服务出错，稍等后用原来的会话接着做") }
     : partnerLiveness(active, tool, publicMessage);
   const progressStatus = active && progressStatusLine(active, active.latest_progress_status || [...events].reverse().find((event) => event.kind === 'native_progress_status'
     && event.sender === member.id && event.job_id === active.id));
