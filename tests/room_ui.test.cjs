@@ -10725,6 +10725,27 @@ test('a stop that keeps coming back shows that the host is still retrying, how o
   const firstUi = await browser({ rooms: [first.room], saved: first, executionPolicySupport: true, continuousObjectiveSupport: true });
   assert.equal(firstUi.get('now-title').textContent, '推进停了一下，马上自动接着做');
 });
+test('a task the host tried as often as it will says why it waits instead of promising another try', async () => {
+  // Catches a stop (or a block) whose task the host stopped retrying (stop_policy.TASK_AUTO_ATTEMPTS)
+  // still reading "it will try again by itself", which left the user waiting on nothing.
+  const saved = restartSnapshot(); saved.objective.stop_reason = 'cli_nonzero_exit';
+  saved.objective.execution_policy = { ...saved.current_run.execution_policy };
+  saved.events.push({ seq: 90, kind: 'objective_auto_continued', sender: 'system', code: 'cli_nonzero_exit', run_id: saved.current_run.id, created_at: 1090 });
+  saved.stop_kind = null; saved.auto_recovery = { code: 'cli_nonzero_exit', attempts: 6, limit: 6, spent: true };
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, continuousObjectiveSupport: true });
+  assert.equal(ui.get('now-title').textContent, '同一处自动接着做了 6 次，还是停下');
+  assert.match(ui.get('now-text').textContent, /豆窝不会再自动重试/);
+  assert.doesNotMatch(ui.get('now-card').textContent, /自己再试|稍后自动再试|马上自动继续/);
+
+  const blocked = currentTaskBlockFixture();
+  blocked.team.tasks = [{ id: 'T1', title: 'Deliver T1', owner: 'codex', status: 'blocked', blocked_reason: 'cli_nonzero_exit', block_cause: null }];
+  blocked.collaboration.tasks = blocked.team.tasks;
+  blocked.stop_kind = null; blocked.auto_recovery = { code: 'cli_nonzero_exit', attempts: 6, limit: 6, spent: true };
+  const blockedUi = await browser({ rooms: [blocked.room], saved: blocked, executionPolicySupport: true, naturalContinuationSupport: true });
+  assert.equal(blockedUi.get('now-title').textContent, '同一处自动接着做了 6 次，还是停下');
+  assert.match(blockedUi.get('now-text').textContent, /豆窝不会再自动重试/);
+  assert.doesNotMatch(blockedUi.get('now-card').textContent, /会自动重新安排|马上自动继续/);
+});
 test('a stop whose reason is known says that reason even while the room status is unknown', async () => {
   // Catches the generic "上一步的结果还没确认…不会自动重跑" card hiding why a native room stopped.
   const saved = restartSnapshot(); saved.objective.stop_reason = 'native_recovery_cleanup_unconfirmed';

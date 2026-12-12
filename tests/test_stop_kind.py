@@ -16,12 +16,21 @@ class Store:
     def __init__(self, repeated=False, recovery_reason=None):
         self.repeated = repeated
         self.recovery_reason = recovery_reason
+        self.scene_recoveries = 0
+        self.task_attempts = 0
 
     def native_recovery_reason(self, room_id):
         return self.recovery_reason
 
     def auto_continue_state(self, room_id):
         return "fingerprint", self.repeated
+
+    def kept_scene(self, room_id):
+        return {"code": "native_side_effects_unconfirmed", "scopes": ["task:T1"], "attempts": self.scene_recoveries}
+
+    def task_budget(self, room_id):
+        return {"code": "cli_nonzero_exit", "scopes": ["task:T1"], "attempts": self.task_attempts, "continues": 0,
+                "limit": 6, "spent": self.task_attempts >= 6}
 
 
 def service(repeated=False):
@@ -77,6 +86,17 @@ class StopKindTest(unittest.TestCase):
             task = {"status": "blocked", "block_cause": cause, "blocked_reason": "May I delete the old export?"}
             self.assertIsNone(service()._stop_kind(snapshot(**block, tasks=[task]), None), cause)
 
+    def test_a_task_the_host_tried_six_times_waits_for_the_user(self):
+        # Catches a stop or a block that keeps reading "continues by itself" after the host's last
+        # try on its task (stop_policy.TASK_AUTO_ATTEMPTS).
+        block = dict(status="needs_user", phase="working", reason=None, origin="task_block")
+        host = {"status": "blocked", "block_cause": None, "blocked_reason": "cli_nonzero_exit"}
+        for attempts, expected in ((0, "auto"), (5, "auto"), (6, None), (9, None)):
+            value = service(); value.store.task_attempts = attempts
+            self.assertEqual(value._stop_kind(snapshot(reason="cli_nonzero_exit"), RESTART), expected, attempts)
+            value = service(); value.store.task_attempts = attempts
+            self.assertEqual(value._stop_kind(snapshot(**block, tasks=[host]), None), expected, attempts)
+
     def test_a_timed_out_call_and_repeated_results_are_continued_by_the_host(self):
         # Catches: one call running out of time, or the partners repeating themselves, being
         # presented as a stop the user must resolve.
@@ -114,6 +134,12 @@ class QuotaBlockedRecoveryTests(unittest.TestCase):
         self.assertEqual(service()._stop_kind(self.kept(None), self.RECOVER), "auto")
         ordinary = snapshot(reason="service_shutdown"); ordinary["current_run"] = {"id": "run", "native_recovery_reason": "agent_quota_exhausted"}
         self.assertEqual(service()._stop_kind(ordinary, RESTART), "auto", "only a kept scene waits on the recovery")
+
+    def test_a_kept_scene_the_host_recovered_three_times_waits_for_the_user(self):
+        # Catches a kept scene that keeps reading "continues by itself" after the host's last try.
+        for attempts, expected in ((0, "auto"), (2, "auto"), (3, None), (7, None)):
+            value = service(); value.store.scene_recoveries = attempts
+            self.assertEqual(value._stop_kind(self.kept(None), self.RECOVER), expected, attempts)
 
     def test_the_list_reads_the_same_quota_wait_for_a_scheduled_continue(self):
         for recovery_reason, expected in (("agent_quota_exhausted", "quota_wait"), (None, "auto")):

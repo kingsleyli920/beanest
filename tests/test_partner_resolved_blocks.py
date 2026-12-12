@@ -119,6 +119,40 @@ class PartnerResolvedBlockStoreTests(unittest.TestCase):
         # With only the user's own question left, the host has nothing to hand back.
         self.assertFalse(self.store.resume_recoverable_block(room))
 
+    def test_a_task_the_host_tried_as_often_as_it_will_is_not_asked_about_again_with_the_others(self):
+        # Catches the host's six tries on a task (stop_policy.TASK_AUTO_ATTEMPTS) being bypassed by the
+        # one-partner look: the host's continue handed another block back, and the partner asked about it
+        # was asked about the spent task too, because it was still marked for the team. Only the user's
+        # own continue hands it back again.
+        room = self.plan(paths=True)
+        peer, main = self.store.claim(room, "codex"), self.store.claim(room, "claude")
+        self.finish(main, [{"type": "block", "task_id": "main", "reason": "Unsure how the parser should read dates."}])
+        self.finish(peer, [{"type": "block", "task_id": "tests", "reason": "Unsure which fixtures to keep."}])
+        self.drain(room)  # the partners asked add nothing; both stay blocked for the team
+        self.assertEqual({task["id"]: (task["status"], task["block_cause"]) for task in self.store.snapshot(room)["team"]["tasks"]},
+                         {"main": ("blocked", "unclassified"), "tests": ("blocked", "unclassified")})
+        self.assertTrue(self.store.require_task_decision(room, self.binding(room)))
+        self.store.note_auto_attempt(room, ["task:main"] * 6, "replan", "task_block")
+        offers = len(self.events(room, "blocked_tasks_offered"))
+
+        self.assertTrue(self.store.resume_recoverable_block(room))
+        resumed = self.events(room, "task_blocks_resumed")[-1]
+        self.assertEqual((resumed["task_ids"], resumed["waiting_for_user_task_ids"]), (["tests"], ["main"]))
+        offered = self.events(room, "blocked_tasks_offered")[offers:]
+        self.assertEqual([[entry[0] for entry in event["tasks"]] for event in offered], [["tests"]])
+        self.assertEqual([event["scope"] for event in self.events(room, "auto_attempt")].count("task:main"), 6)
+        self.drain(room)
+        self.assertEqual([[entry[0] for entry in event["tasks"]] for event in self.events(room, "blocked_tasks_offered")[offers:]],
+                         [["tests"]])
+        self.assertEqual(self.task(room, "main")["status"], "blocked")
+
+        # The user's own continue is one more try on it: the team is asked about it again.
+        self.assertTrue(self.store.require_task_decision(room, self.binding(room)))
+        offers = len(self.events(room, "blocked_tasks_offered"))
+        with self.store._connection(write=True) as db:
+            self.assertTrue(self.store._team.resume_recoverable_block(db, room))
+        self.assertIn("main", [entry[0] for event in self.events(room, "blocked_tasks_offered")[offers:] for entry in event["tasks"]])
+
     def test_a_host_failure_after_a_technical_block_is_the_hosts_block_not_a_model_question(self):
         # Catches: a technical block turned into peer help kept block_cause 'technical' on the task;
         # when the help call then failed, the host's own block still carried that cause and was

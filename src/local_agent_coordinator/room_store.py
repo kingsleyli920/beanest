@@ -28,7 +28,7 @@ PROJECT_MODES = ("python_artifacts", "python_sandbox", "project_files", "project
 # What a running call streams while it works. These arrive many times a minute
 # and change no job, task or objective, so they do not make a room's state stale.
 STREAM_EVENT_KINDS = frozenset({"native_tool_activity", "native_progress_status"})
-from .stop_policy import continues_automatically, OWN_RECOVERY
+from .stop_policy import continues_automatically, HOST_CONTINUES, OWN_RECOVERY, TASK_AUTO_ATTEMPTS
 from .native_outcome import NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, FORMAT_ERRORS, completed_execution
 NATIVE_PARTIAL_RECOVERY_ERRORS = NATIVE_RECOVERY_ERRORS | {"cli_nonzero_exit", "native_side_effects_unconfirmed"}
 # Outcomes that are themselves unknown; abandoning their calls could hide a
@@ -1385,6 +1385,87 @@ class RoomStore:
                             and run["artifact_digest"] == binding.get("digest"))
                 current = source
             return False
+
+    def _auto_attempts(self, db, room_id, scope, kinds=None, *, since=None):
+        """The host's own attempts on one scope since the user last spoke, oldest first.
+
+        A scope is what an attempt was for, "task:<id>" or "stop:<code>". The
+        board around it may change between attempts (a new run, new epochs);
+        the count does not start over for that, only for the user's own word.
+        since: the user's last word, when the caller already looked it up.
+        """
+        since = self._latest_direct_user_seq(db, room_id) if since is None else since
+        rows = db.execute("SELECT value_json FROM events WHERE room_id=? AND seq>? "
+                          "AND json_extract(value_json,'$.kind')='auto_attempt' AND json_extract(value_json,'$.scope')=? "
+                          "ORDER BY seq", (room_id, since, scope)).fetchall()
+        attempts = [json.loads(row[0]) for row in rows]
+        return [attempt for attempt in attempts if kinds is None or attempt.get("action") in kinds]
+
+    def note_auto_attempt(self, room_id, scopes, action, code):
+        with self._connection(write=True) as db:
+            run_id = (self._team.team(db, room_id) or {"current_run_id": None})["current_run_id"]
+            for scope in scopes:
+                self._event(db, room_id, "auto_attempt", sender="system", scope=scope, action=action, code=code, run_id=run_id)
+
+    def kept_scene(self, room_id):
+        """The scene a kept-scene stop left, and how often the host already recovered it.
+
+        Its scopes are the tasks whose calls ended (or the stop itself when no
+        task was involved); the count is the highest over them.
+        """
+        with self._connection() as db:
+            team = self._team.team(db, room_id)
+            if team is None or not team["stop_reason"]:
+                return None
+            tasks = sorted({row[0] for row in db.execute(
+                "SELECT DISTINCT t.task_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
+                "AND t.task_id IS NOT NULL AND j.status IN ('unknown','failed','interrupted')",
+                (room_id, team["current_run_id"]))})
+            scopes = ["task:" + task for task in tasks] or ["stop:" + team["stop_reason"]]
+            attempts = max(len(self._auto_attempts(db, room_id, scope, {"scene_recovery"})) for scope in scopes)
+            return {"code": team["stop_reason"], "scopes": scopes, "attempts": attempts}
+
+    def task_budget(self, room_id):
+        """The tasks the room's current stop or block is about, and the host's own tries on them.
+
+        attempts counts every automatic try since the user last spoke, which
+        stop_policy.TASK_AUTO_ATTEMPTS ends; continues only the host's
+        continues, which set its growing pause. A stop restarts the whole
+        board, so its most-tried task decides; blocks are reopened one by
+        one, so the least-tried one does. None when it is about no task.
+        """
+        with self._connection() as db:
+            team = self._team.team(db, room_id)
+            objective = self._team.objectives.current(db, room_id)
+            if team is None or not team["current_run_id"]:
+                return None
+            checkpoint = json.loads(objective["checkpoint_json"] or "{}") if objective else {}
+            if objective is not None and objective["status"] == "needs_user" and checkpoint.get("origin") == "task_block":
+                blocked = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' ORDER BY id",
+                                     (room_id, team["current_run_id"])).fetchall()
+                replan, reopen = self._team.host_resumable_blocks(blocked)
+                tasks = {task["id"]: task["blocked_reason"] for task in blocked if task["id"] in set(replan) | set(reopen)}
+                pick = min
+            elif team["stop_reason"] and team["stop_reason"] not in {"service_restarted", "service_shutdown"}:
+                # Quitting the app is no try on any task.
+                tasks = {row[0]: team["stop_reason"] for row in db.execute(
+                    "SELECT DISTINCT t.task_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
+                    "AND t.task_id IS NOT NULL AND j.status IN ('unknown','failed','interrupted') AND j.error=?",
+                    (room_id, team["current_run_id"], team["stop_reason"]))}
+                pick = max
+            else:
+                return None
+            if not tasks:
+                return None
+            since = self._latest_direct_user_seq(db, room_id)
+            counts = {}
+            for task in tasks:
+                attempts = self._auto_attempts(db, room_id, "task:" + task, since=since)
+                counts[task] = (len(attempts), sum(1 for attempt in attempts if attempt.get("action") in HOST_CONTINUES))
+            chosen = pick(sorted(counts), key=lambda task: counts[task])
+            return {"code": tasks[chosen], "scopes": ["task:" + task for task in sorted(tasks)],
+                    "attempts": counts[chosen][0], "continues": counts[chosen][1], "limit": TASK_AUTO_ATTEMPTS,
+                    "spent": counts[chosen][0] >= TASK_AUTO_ATTEMPTS}
 
     def note_auto_continued(self, room_id, fingerprint, code, source_run_id):
         with self._connection(write=True) as db:
@@ -3646,7 +3727,7 @@ class RoomStore:
                             or not self._native_continuation_requires_recovery(db, room_id)
                             or not self._stage_cleanup_confirmed(db, room_id)):
             return None
-        jobs = db.execute("SELECT j.* FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
+        jobs = db.execute("SELECT j.*,t.phase AS team_phase,t.task_id AS team_task_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
                           "WHERE t.run_id=? ORDER BY j.rowid", (team["current_run_id"],)).fetchall()
         if not generic and any(job["error"] in _NEVER_ABANDONED for job in jobs):
             return None
@@ -3683,10 +3764,14 @@ class RoomStore:
                     or not confined and native.get("side_effects_possible") is not False):
                 unverified.append(job["id"])
         codes = {job["error"] for job in unsettled if job["error"]} | ({team["stop_reason"]} if team["stop_reason"] else set())
+        # A work call that ended on its own task: its owner checks that scene first, read-only.
+        ended_work = [{"job_id": job["id"], "provider": job["provider"], "task_id": job["team_task_id"], "error": job["error"]}
+                      for job in unsettled if job["team_phase"] == "work" and job["team_task_id"]
+                      and job["status"] in {"unknown", "failed"}]
         return {"run_id": team["current_run_id"], "stop_reason": team["stop_reason"],
                 "paths": {owner: sorted(values) for owner, values in paths.items()},
                 "job_ids": [job["id"] for job in unsettled], "unverified_job_ids": unverified,
-                "errors": sorted(codes),
+                "errors": sorted(codes), "ended_work": ended_work,
                 **({"generic": True, "possibly_running_job_ids": running,
                     "shared_commit_unconfirmed": "project_commit_unconfirmed" in codes} if generic else {})}
 
@@ -4117,6 +4202,11 @@ class RoomStore:
                             or any(job["id"] in running or not self.native_job_identity_confirmed(db, job, member["session_id"])
                                    for job in ended)):
                         fresh.append(member["provider"])
+            scene_checks = (legacy_attestation or {}).get("scene_checks") or [] if unconfirmed_restart else []
+            if fresh is not None:
+                # The partner whose call ended looks at that scene in a new session:
+                # the old one may hold a half-finished turn it would pick up again.
+                fresh = sorted(set(fresh) | {check["provider"] for check in scene_checks})
             new_id = self._team.start_next(db, room_id, previous["original_goal"], team["plan_author"], **binding,
                 retry=True, source=recovery_source, execution_policy=json.loads(previous["policy_json"]), assessment=True,
                 verified_restart=True, fresh_native_recovery=fresh is None, fresh_providers=fresh)
@@ -4168,6 +4258,25 @@ class RoomStore:
                     "shared_commit_unconfirmed": unconfirmed_restart.get("shared_commit_unconfirmed", False),
                     "unowned_private_changes": legacy_attestation.get("unowned_private_changes") or []}
                 db.execute("UPDATE objectives SET continuation_json=? WHERE id=?", (json.dumps(continuation), objective["id"]))
+                # Each owner of an ended work call looks at what it left, read-only, before
+                # anything else runs; it decides whether to carry on or redo. Nothing is replayed.
+                inspections = []
+                for check in scene_checks:
+                    task = self._team.task(db, room_id, check["task_id"])
+                    if (task is None or task["owner"] != check["provider"] or task["status"] != "assigned"
+                            or check["provider"] in quota_blocked):
+                        continue
+                    observation = {**check["observation"], "scene_check": {
+                        **check["observation"]["scene_check"], "may_have_acted_outside_private_tree":
+                            check["job_id"] in set(unconfirmed_restart["unverified_job_ids"]),
+                        "process_may_still_be_running": check["job_id"] in running,
+                        "shared_commit_unconfirmed": unconfirmed_restart.get("shared_commit_unconfirmed", False)}}
+                    inspections.append(self._team.inspect_native_partial_after_recovery(
+                        db, room_id, {"job_id": check["job_id"], "task_id": check["task_id"], "provider": check["provider"]},
+                        observation))
+                if inspections:
+                    self._event(db, room_id, "native_partial_inspection_group", sender="system", run_id=new_id,
+                                inspection_job_ids=inspections, canonical_imported=False, scene_check=True)
             if context_limit:
                 objective = self._team.objectives.current(db, room_id)
                 continuation = json.loads(objective["continuation_json"] or "{}")
@@ -5544,6 +5653,14 @@ class RoomStore:
                         status="failed", error=code)
             return True
 
+    def failure_handoff_recipient(self, job_id):
+        """Who could take this working call's task right now, were the call to fail (see TeamStore)."""
+        with self._connection() as db:
+            job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None or job["status"] != "working":
+                return None
+            return self._team.failure_handoff_recipient(db, job, self._team.job_context(db, job_id))
+
     def record_call_retry(self, job_id, attempt, code):
         """Diagnosis only: a reply-only call died and is being made again."""
         with self._connection(write=True) as db:
@@ -6106,11 +6223,14 @@ class RoomStore:
                    team_commands=None, artifact_digest=None, artifact_files=None, correct_format=False,
                    inspection_observation=None, native_rejection=None,
                    native_partial_inspection=None, native_repair=None, native_question=None, rejection_evidence=None,
-                   confine=False):
+                   confine=False, handoff=False, contained=False):
         """confine: the caller audited this failed native call (nothing left running, its own session,
         a private tree holding nothing its next call cannot account for) and asks that only its task
         be set back, while the other calls of the room go on. The board has the last word; see
-        confines_failure."""
+        confines_failure. handoff: the call also left nothing at all in its owner's tree, so the task
+        may go whole to another partner who is free (TeamStore.failure_handoff_recipient).
+        contained: a refused reply left its owner's tree within its own task, so the board may hold
+        back that task alone while other calls run (TeamStore.holds_back_task)."""
         with self._connection(write=True) as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job is None or job["status"] != "working":
@@ -6183,14 +6303,22 @@ class RoomStore:
                         and self.native_job_identity_confirmed(db, job, session_id)):
                     identity_uncertain = False
             confined = bool(confine and is_team and error and uncertain and not identity_uncertain
-                            and self._team.confines_failure(db, job, team_context))
-            if confined:
+                            and self._team.confines_failure(db, job, team_context, handoff=handoff))
+            # Failed in place as often as the host retries it, but audited just the same: while
+            # others work, its task is held back alone instead of the room being stopped.
+            held_back = bool(not confined and confine and is_team and error and uncertain and not identity_uncertain
+                             and self._team.confined_at_limit(db, job, team_context)
+                             and self._team.holds_back_task(db, job, team_context, error))
+            if confined or held_back:
                 # Audited like a stop that left its tree clean: an ordinary failed call, not an unknown outcome.
                 uncertain = False
+            # A refused reply that stayed within its own task (TeamStore.holds_back_task).
+            held_back = held_back or bool(is_team and error and not uncertain and contained
+                                          and self._team.holds_back_task(db, job, team_context, error))
             if uncertain:
                 status, member_status = "unknown", "unknown"
             elif error:
-                status, member_status = "failed", "idle" if confined else "failed"
+                status, member_status = "failed", "idle" if confined else "needs_user" if held_back else "failed"
             else:
                 status = "completed"
                 member_status = "needs_user" if state == "needs_user" else "idle"
@@ -6285,7 +6413,7 @@ class RoomStore:
             if error:
                 # A confined failure asks nothing of the user; the page words and colours it accordingly.
                 self._event(db, room_id, "warning", sender="system", job_id=job_id, code=error,
-                            **({"confined": True} if confined else {}))
+                            **({"confined": True} if confined or held_back else {}))
                 if job["reply_to"]:
                     db.execute("UPDATE members SET status='needs_user' WHERE room_id=? AND provider=? "
                                "AND status='waiting_peer'", (room_id, job["reply_to"]))
@@ -6303,7 +6431,8 @@ class RoomStore:
             if is_team:
                 self._team.finish(db, job, team_commands, message=message, artifact_revision=artifact_revision,
                                   artifact_digest=artifact_digest, artifact_files=artifact_files, error=error, uncertain=uncertain,
-                                  native_repair=native_repair, usage=usage, confined=confined,
+                                  native_repair=native_repair, usage=usage, confined=confined, handoff=handoff,
+                                  held_back=held_back,
                                   local_rejection=(room["mode"] == "native_project" and correct_format
                                       and error in FORMAT_ERRORS and not uncertain and artifact_revision is None
                                       and self.completed_native_execution(db, job_id) is not None

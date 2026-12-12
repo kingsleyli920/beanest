@@ -232,22 +232,28 @@ class ConfinedCallFailure(pool.PoolService):
         self.assertEqual(self.kinds(state, "call_failure_confined"), [])
         self.assertIn(("codex", "invoke_interrupted"), [(job["provider"], job["error"]) for job in state["jobs"]])
 
-    async def test_a_task_that_keeps_failing_stops_the_room_at_the_third_failure(self):
-        # Catches an endless loop of calls on a task whose call dies every time: after two confined
-        # failures the room stops as before, where the host's continuation pauses longer each time.
+    async def test_a_task_that_keeps_failing_is_held_back_alone_at_the_third_failure(self):
+        # Catches an endless loop of calls on a task whose call dies every time, and the third
+        # failure stopping everyone: after two confined failures that task alone is blocked, no
+        # fourth call is made on it, and the other partner's call is not cut off.
         self.plan = [plan("T1"), plan("T2")]
         self.fail_calls("work", "T1", times=99)
-        self.holds["T2"] = self.never
+
+        async def until_t1_blocked():
+            return (await self.statuses()).get("T1") == "blocked"
+        self.holds["T2"] = until_t1_blocked
         await self.create(["claude", "codex"])
         await self.settle()
         state = await self.state()
         self.assertEqual([event["attempt"] for event in self.kinds(state, "call_failure_confined")], [1, 2])
-        self.assertEqual((state["team"]["phase"], state["team"]["stop_reason"]), ("unknown", "cli_nonzero_exit"))
+        self.assertEqual(self.kinds(state, "objective_stopped"), [])
+        self.assertEqual((state["objective"]["status"], state["team"]["stop_reason"]), ("needs_user", None))
+        held = [(event["task_id"], event["code"]) for event in self.kinds(state, "task_blocked_on_failure")]
+        self.assertEqual(held, [("T1", "cli_nonzero_exit")])
         own = [event.get("confined") for event in self.kinds(state, "warning") if event["code"] == "cli_nonzero_exit"]
-        self.assertEqual(own, [True, True, None], "the failure that stopped the room is a warning the user sees")
-        self.assertEqual(self.work_jobs(state, "T1"),
-                         [("failed", "cli_nonzero_exit"), ("failed", "cli_nonzero_exit"), ("unknown", "cli_nonzero_exit")])
-        self.assertEqual(self.work_jobs(state, "T2"), [("unknown", "invoke_interrupted")])
+        self.assertEqual(own, [True, True, True], "none of these failures asks anything of the user yet")
+        self.assertEqual(self.work_jobs(state, "T1"), [("failed", "cli_nonzero_exit")] * 3)
+        self.assertEqual(self.work_jobs(state, "T2"), [("completed", None)])
         self.assertEqual(len(self.failed), 3)
 
     async def test_with_no_other_call_running_the_room_stops_as_before(self):

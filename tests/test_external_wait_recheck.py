@@ -218,6 +218,47 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((done["objective"]["status"], {task["id"]: task["status"] for task in done["team"]["tasks"]}),
                          ("complete", {"T1": "accepted", "T2": "accepted"}))
 
+    async def test_the_hosts_limit_on_tries_does_not_count_the_looks_at_an_outside_wait(self):
+        # Catches the host's six automatic tries on one task (stop_policy.TASK_AUTO_ATTEMPTS) counting the
+        # owner's scheduled looks at an outside wait, or the continues that bring them about, so that a long
+        # wait was given up after six looks and the work behind it never ran once the condition held.
+        original = self.handler
+        state = {"free": False, "calls": []}
+
+        def handler(agent, context, cwd):
+            phase, task, board = context["job"]["job_phase"], context["task"], context["team"]
+            if phase in {"work", "review"}:
+                state["calls"].append((phase, task["id"]))
+            if phase in {"plan", "coordinate"} and not board["tasks"] and agent == board["plan_author"]:
+                return native.native_reply(context, [
+                    native.proposal("T1", paths=["main.py", "notes.md"], capability="python"),
+                    native.proposal("T2", paths=["after.md"], capability="python", dependencies=["T1"]), {"type": "plan_ready"}])
+            if phase == "work" and task["id"] == "T1" and not state["free"]:
+                return native.native_reply(context, [{"type": "block", "task_id": "T1", "cause": "external_dependency",
+                                                      "reason": "Another room still holds the exclusive lease."}])
+            if phase == "work" and task["id"] == "T2":
+                return native.native_reply(context, [{"type": "complete", "task_id": "T2", "result": "Did the step that came after."}])
+            if phase == "review" and task["id"] == "T2":
+                return native.native_reply(context, [{"type": "review", "task_id": "T2", "verdict": "accept", "reason": "Read it."}])
+            return original(agent, context, cwd)
+        self.fake.handler = handler
+        room = (await self.create())["room"]["id"]
+        await self.settle()
+        await self.retry(room, rounds=8)
+        waiting = await self.service.read_room(room)
+        self.assertEqual(state["calls"], [("work", "T1")] * 9)
+        self.assertEqual((waiting["objective"]["status"], waiting["objective"]["stop_reason"], waiting["stop_kind"]),
+                         ("stopped", "external_dependency_waiting", "auto"))
+        self.assertIsNone(waiting["auto_recovery"])
+        self.assertEqual([event for event in waiting["events"] if event["kind"] == "auto_attempt"], [])
+        state["calls"].clear()
+        state["free"] = True
+        await self.retry(room)
+        done = await self.service.read_room(room)
+        self.assertEqual(sorted(state["calls"]), [("review", "T1"), ("review", "T2"), ("work", "T1"), ("work", "T2")])
+        self.assertEqual((done["objective"]["status"], {task["id"]: task["status"] for task in done["team"]["tasks"]}),
+                         ("complete", {"T1": "accepted", "T2": "accepted"}))
+
     async def test_a_retry_that_comes_before_the_tasks_own_interval_leaves_it_alone(self):
         # Catches the night of 2026-12-12: the art room also had a task stalled for another reason,
         # so the host retried every few minutes, and every retry sent all three waiting tasks back to
