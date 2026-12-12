@@ -11,7 +11,7 @@ import re
 from uuid import uuid4
 
 from .runtime_settings import normalized_settings, RuntimeSettingsError, read_only, read_only_capabilities
-from .execution_policy import task_settled, WITHDRAWN, public_call_limit, calls_available, stage_available, public_deadline, deadline_reached
+from .execution_policy import task_settled, WITHDRAWN, public_call_limit, calls_available, public_deadline, deadline_reached
 from .objective_store import ObjectiveStore
 from .block_contract import PARTNER_BLOCK_CAUSES, USER_BLOCK_CAUSES, BlockContractError, normalize_block_cause
 from .room_contract import COMMAND_FIELDS as _COMMAND_FIELDS, RoomError, checked_text
@@ -498,9 +498,6 @@ class TeamStore:
         if objective_id is not None:
             if objective is None or objective["id"] != objective_id or objective["status"] != "awaiting_continue":
                 raise RoomError("objective_conflict")
-            if not stage_available(json.loads(objective["policy_json"]), db.execute(
-                    "SELECT count(*) FROM team_runs WHERE objective_id=?", (objective_id,)).fetchone()[0]):
-                raise RoomError("objective_stage_limit")
         members = [dict(row) for row in db.execute("SELECT * FROM members WHERE room_id=? ORDER BY rowid", (room_id,))]
         if not retry and initial_providers is None and self.store._continuation_identity_unknown(db, room_id):
             raise RoomError("session_identity_unknown")
@@ -586,7 +583,7 @@ class TeamStore:
                          recovery_task_errors=None, quota_back=None):
         """Carry a frozen board, not old calls or previous ownership grants."""
         resumable = {"budget_exhausted", "objective_calls_exhausted", "objective_deadline_exceeded",
-                     "objective_stage_limit", "deadline_exceeded", "cancelled", "service_shutdown",
+                     "deadline_exceeded", "cancelled", "service_shutdown",
                      "invoke_interrupted", "explicit_new_attempt", "invalid_team_commands",
                      # Running out of quota pauses a task; it is not a question for the user.
                      "all_partners_quota_exhausted", "agent_quota_exhausted", "subscription_limit_reached",
