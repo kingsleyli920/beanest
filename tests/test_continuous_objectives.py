@@ -37,7 +37,7 @@ class ContinuousObjectiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(result['objective']['budget']['used'], 32)
         self.assertIsNone(result['objective']['budget']['remaining'])
         self.assertTrue(all(run['budget']['limit'] is None for run in result['runs']))
-        self.assertFalse(any(event.get('code') in {'budget_exhausted','objective_stage_limit'} for event in result['events']))
+        self.assertFalse(any(event.get('code') == 'budget_exhausted' for event in result['events']))
         self.assertTrue(all(run['accepted_at'] is None for run in result['runs']))
         for call in self.fake.calls:
             budget = call['context']['runtime_budget']

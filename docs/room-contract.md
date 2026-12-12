@@ -251,7 +251,7 @@ Claude额度读取使用本机原生stream-json控制通道，仅发送initializ
 
 就绪且没人领的任务多于空闲伙伴时，任务池把多出来的任务交给还有余量的伙伴，让它在另一个会话里同时做。对用户和其他伙伴来说这仍是同一个伙伴：同一个名字、账号、额度和工作量，不是新成员，不占成员名额，不出现在成员列表、发言人和任务负责人里。
 
-- 上限：每个伙伴一个“最多同时做几项”，`POST /api/partners/{id}/parallel-limit {limit}`，整数 1 到 8，默认 3，1 表示一次只做一项；档案字段 `parallel_limit`。通过用户自己的命令接入的工具固定为 1（`parallel_sessions_unsupported`）。
+- 上限：每个伙伴一个“最多同时做几项”，`POST /api/partners/{id}/parallel-limit {limit}`，不小于 1 的整数，豆窝不设上限，默认 3，1 表示一次只做一项；档案字段 `parallel_limit`。通过用户自己的命令接入的工具固定为 1（`parallel_sessions_unsupported`）。
 - 触发：宿主自动，不需要伙伴发命令，也不问用户。空闲伙伴先各领一项；还有就绪任务时，按“剩余额度 ÷（它已在跑的会话数 + 1）”从大到小选伙伴，剩余额度未知的排在已知的后面，其中在跑会话少的先。
 - 不开的情况：订阅额度降到保留线（15%）、按量计费接近花费上限、超过用户给的占比上限或份额为 0、它在这个目标里已有会话因额度用完退出、在跑的会话数已到上限。
 - 隔离：每个并行会话有自己的原生会话和私有工作副本。两个会话不会同时写同一个文件（未完成任务占着的文件只交给占着它的那个会话）。
@@ -260,7 +260,7 @@ Claude额度读取使用本机原生stream-json控制通道，仅发送initializ
 - 结束：并行会话不是成员，任务完结后它只是没事可做，下一次需要时复用；不需要“收回”这一步。
 - 失败：某个会话在开工前被额度闸拦下时，只退场这一个会话，它没开始的任务回到任务池，伙伴的其他会话照常。调用中途失败按停止策略处理：符合“只处理失败的那一次调用”的，只重派那一项，其他会话照常；其余情况整轮停下，宿主自动继续后各会话接着做自己的任务。
 
-实现上每个并行会话是宿主内部的一个身份 `<伙伴id>~x<n>`（n 为 2 到 8），在 `members` 表里有自己的行，所以单调用约束、会话、工作副本和恢复都沿用原有机制。`~` 不在伙伴 id 允许的字符里，用户和伙伴都无法指名它。离开宿主的内容一律先折叠：提示词上下文和每个 HTTP 响应里，这个身份都读作它的伙伴。伙伴档案（`GET /api/partners`）带 `parallel_limit`；快照里每个成员带 `parallel_work`（同时在做两项以上时列出 `session`、`job_id`、`status`、`phase`、`task_id`、`task_title`，否则为空数组）；`task_taken` 事件在由并行会话领取时带 `parallel_session`。伙伴上下文的 `workload.tasks_at_once` 是 `{成员id:上限}`（只列大于 1 的）。
+实现上每个并行会话是宿主内部的一个身份 `<伙伴id>~x<n>`（n 从 2 起，随上限增加），在 `members` 表里有自己的行，所以单调用约束、会话、工作副本和恢复都沿用原有机制。`~` 不在伙伴 id 允许的字符里，用户和伙伴都无法指名它。离开宿主的内容一律先折叠：提示词上下文和每个 HTTP 响应里，这个身份都读作它的伙伴。伙伴档案（`GET /api/partners`）带 `parallel_limit`；快照里每个成员带 `parallel_work`（同时在做两项以上时列出 `session`、`job_id`、`status`、`phase`、`task_id`、`task_title`，否则为空数组）；`task_taken` 事件在由并行会话领取时带 `parallel_session`。伙伴上下文的 `workload.tasks_at_once` 是 `{成员id:上限}`（只列大于 1 的）。
 
 ### 节奏由伙伴自己管
 
@@ -310,7 +310,7 @@ allocate 写错不会停下房间：`shares` 不是对象或为空、点了不�
 
 房间暂时无法继续时（例如没有可用伙伴），用户的消息不再被拒绝：服务记一条 `message` 事件（`held:true`、`held_reason`），界面照常显示；下一轮开始时这些消息放进 `objective.continuation.user_messages_while_stopped[{text,to}]`，并写 `held_messages_delivered` 事件。只有已归档的房间仍然返回 `room_archived`。
 
-需要改另一项未完成任务的文件，或者整块工作要重新拆分时，伙伴须用结构化 `block.cause: coordination_required` 请求调整计划，不能仅在正文要求宿主重规划。该原因只请求正常计划协调，不授予文件、shell或额外业务权限；只有 `user_decision` 和 `permission_required` 等用户，问题里只列这两类任务；`technical`、`external_dependency`、`coordination_required` 和没写 cause 的阻塞（记为 unclassified）都交回伙伴自己处理，不按正文关键词改判。`technical` 先找同伴诊断或让负责人自查，走不通时和另外三类一样交给一位伙伴处理（见“共享任务协作”里受阻任务一段），由它补前置任务、换人或换做法，其余任务照常进行。一块板上两种阻塞并存时，交回伙伴的照常处理，等用户的那一项单独等，别的都做完后才向用户提问，期间宿主的自动继续只重开或再问其余阻塞（`task_blocks_resumed` 的 `waiting_for_user_task_ids` 列出仍在等用户的任务）。任务板不会因为阻塞回到规划，也没有全员确认；已有成果、负责人及原写入范围保留。被问的伙伴没提出前置任务时，负责人以 `coordination_required` 自己申请的那项任务交回负责人一次（`internal_replan_released` 带 `confirmed_without_prerequisite:true`），负责人自己处理它要求的事，比如在 work 调用里改未开工的任务；每项任务只交回一次，不管再次阻塞时换了什么措辞，宿主因结果重复交回团队的任务（`reason:"repeated_result"`）也不交回，仍受阻的任务等宿主隔一段时间再问，不会循环。起因（2026-12-07）：计划作者确认“这批不需要前置，接着做”，宿主却判计划停滞并停下，自动继续后再重排、再停，来回三次。新增依赖、取消/暂停和无进展保护仍须校验。
+需要改另一项未完成任务的文件，或者整块工作要重新拆分时，伙伴须用结构化 `block.cause: coordination_required` 请求调整计划，不能仅在正文要求宿主重规划。该原因只请求正常计划协调，不授予文件、shell或额外业务权限；只有 `user_decision` 和 `permission_required` 等用户，问题里只列这两类任务；`technical`、`external_dependency`、`coordination_required` 和没写 cause 的阻塞（记为 unclassified）都交回伙伴自己处理，不按正文关键词改判。`technical` 先找同伴诊断或让负责人自查，走不通时和另外三类一样交给一位伙伴处理（见“共享任务协作”里受阻任务一段），由它补前置任务、换人或换做法，其余任务照常进行。`external_dependency` 也只问这一次：被问的伙伴没补上前置任务时，这项任务转为等房间外的条件，不再问任何伙伴，也不变成给用户的问题。房间里只剩这类等待（或再加等用户的任务）时，这一轮以 `external_dependency_waiting` 停下（`outside_wait_started`），宿主按递增间隔自动继续；续跑时负责人按该任务自己的间隔（每次没等到后依次隔 5、15、30、60、120 分钟，从用户上次发言起算，`outside_wait_rechecked`）先复查条件，仍不满足就再挡一次、照旧等，满足了就接着做，排在它后面的任务随之恢复。一块板上两种阻塞并存时，交回伙伴的照常处理，等用户的那一项单独等，别的都做完后才向用户提问，期间宿主的自动继续只重开或再问其余阻塞（`task_blocks_resumed` 的 `waiting_for_user_task_ids` 列出仍在等用户的任务）。任务板不会因为阻塞回到规划，也没有全员确认；已有成果、负责人及原写入范围保留。被问的伙伴没提出前置任务时，负责人以 `coordination_required` 自己申请的那项任务交回负责人一次（`internal_replan_released` 带 `confirmed_without_prerequisite:true`），负责人自己处理它要求的事，比如在 work 调用里改未开工的任务；每项任务只交回一次，不管再次阻塞时换了什么措辞，宿主因结果重复交回团队的任务（`reason:"repeated_result"`）也不交回，仍受阻的任务等宿主隔一段时间再问，不会循环。起因（2026-12-07）：计划作者确认“这批不需要前置，接着做”，宿主却判计划停滞并停下，自动继续后再重排、再停，来回三次。新增依赖、取消/暂停和无进展保护仍须校验。
 
 运行中调整未开始的任务：团队处于 working 时，任何正在回复用户消息（job_phase `user`）的伙伴都可以直接改任务板上还没人开始的部分（不限计划作者：计划作者常常正在做最长的那个任务，用户的话不该等它做完），不用等在途工作结束，也不回到 planning。正在做任务的伙伴（job_phase `work`）也可以，和自己的 complete、request_help 或 block 放在同一个回复里，但不能改自己正在做的任务：它的工作暴露出计划拖慢了这一轮（比如几项互不相干的任务被串成一条链）时，自己改掉，不必停下自己的任务申请重排，也不必等用户开口。起因（2026-12-07）：美术房间的伙伴看出剩下六批被串成链，只能把手上那批 block 掉申请重排，而重排只能给被挡的任务补前置任务，改不了别的任务。能做两件事：用 propose 新增任务，校验和规划阶段一样（id、文字、路径、能力、依赖、和其他任务的写路径冲突）；用 `adjust{type,task_id,dependencies,write_paths}` 给一个未开始的任务换上完整的新依赖列表，并从它的 write_paths 里去掉要移走的路径（只能删，不能加）。未开始指：状态 open 或 assigned，result_version 为 0，没被审核过，不是上一轮带来的或执行修复重开的，没有宿主转交的路径授权，而且从没有任何调用绑定过它；排队中的 work 调用也算已开始。已开始但此刻没人在做的任务（状态 open、assigned、blocked 或 waiting_peer，且没有正在运行的调用；只是排在负责人其他工作后面的调用不算）可以交出文件：adjust 时依赖原样重复、write_paths 比原来少，接手方用 propose 或 extend 拿走。任务的负责人、依赖和已交付的结果不变；`plan_adjusted` 事件里这类条目带 `released_by_started_task:true` 和 `previous_owner`，提醒接手方原负责人手里可能有没发布的改动。正在调用中、审核中或已验收的任务一律不能改。某个伙伴名下没有任何未完成的任务、任务池也没有它能领的，而别人名下有前置已满足、负责人却在做别的任务（且那次调用已经跑了 5 分钟以上）的活时，宿主把这些任务告诉这位伙伴一次（事件 `queued_work_offered`），它按运行中调整的规则决定：重新分配工作量、接走没人在做的任务名下的文件，或者提一件独立的活；同一个局面不问第二次。求助时点名要修的文件，如果不是共享副本里有成员负责人的文本文件，宿主不安排修复任务，也不作废这份回复：请求按普通求助交给点名的伙伴（没点名时交给手上有这些文件的未完成任务的负责人），正文附上文件名和“宿主没有为它们安排修复任务”。拆分时在同一个回复里 propose 新任务带上移走的路径，再 adjust 原任务，写路径冲突和环检查都按调整后的任务板算。一个回复里的命令要么全部生效，要么全部不生效；被拒时沿用原有纠错提示，告诉伙伴违反了哪条（`team_plan_locked`、`invalid_team_task`、`invalid_team_dependencies`、`team_write_path_conflict`）。不是用户回复或 work 调用、或团队不在 working 时，仍返回 `team_plan_locked`。Codex、Kimi 按阶段给的回复格式里 work 阶段因此多了 propose 和 adjust；升级前发出的 work 调用用的是没有这两种命令的格式，它的回执仍按旧格式认（`ADDED_PHASE_KINDS`）。几个伙伴同时回复同一条用户消息、或一个 work 调用改计划时，如果这次调用开始之后别人已经调整过任务板（出现了本轮的 `plan_adjusted`），这次的调整会以 `team_plan_adjusted_meanwhile` 退回，伙伴看着最新任务板重新回复，避免重复拆分。只读房间的用户回复照旧不能带命令。
 
@@ -357,7 +357,12 @@ complete必须有具体result，文件任务还要有其声明路径的实际交
 - 用户在调用进行中发来的消息。发给全体就写给每个正在干活的伙伴，发给某个伙伴就只写给它；同一个伙伴同时做几项时，每一项的调用都收到。
 - 别的任务的求助或受阻说明里，点名了这个任务正占着的文件（按任务 `write_paths` 里的完整路径匹配）。被问到的伙伴可能由它另一个会话来答，那个会话只能给建议；能改文件的是正在做这项任务的会话，所以请求直接送到它那里。同一条请求对同一次调用只送一次。
 
-光靠伙伴记得去读不可靠：实测一次两小时的 Claude Code 调用里，收件文件只在开头被读了一次。所以 Claude Code 另有一层：启动设置里带一个 PostToolUse 钩子（`inbox_hook.py`），每次工具调用结束后把收件文件里新增的内容作为额外上下文交给模型，同一条只交一次，没有新内容时什么都不输出，出任何问题都静默退出，不影响那次工具调用。其他工具没有这种钩子，仍靠上面那段说明。
+光靠伙伴记得去读不可靠：实测一次两小时的 Claude Code 调用里，收件文件只在开头被读了一次。所以 Claude Code 另有一层：启动设置里带一个 PostToolUse 钩子（`inbox_hook.py`），每次工具调用结束后把收件文件里新增的内容作为额外上下文交给模型，同一条只交一次，没有新内容时什么都不输出，出任何问题都静默退出，不影响那次工具调用。
+
+Codex 和 Kimi 仍只靠上面那段说明，原因各不相同（2026-12 按本机 Codex CLI 0.144.4、Kimi Code CLI 2.5.2 核对）：
+
+- Codex 有官方的 PostToolUse 钩子，输出格式和 Claude Code 一样（`hookSpecificOutput.additionalContext`），也能用 `-c hooks.PostToolUse=…` 按次加上（app-server 的 `hooks/list` 显示来源为 `sessionFlags`）。但非托管的钩子要先经用户信任才运行，信任按钩子内容的哈希记在用户自己 `config.toml` 的 `hooks.state` 里；同样的信任用 `-c` 按次给不算数。唯一能跳过信任的是 `--dangerously-bypass-hook-trust`，它会把用户没信任过的其他钩子一起放行，比 Codex 自己还松，所以没有接。Codex app-server 的 `turn/steer` 能往进行中的一轮里加话，但豆窝用的是 `codex exec --json`，要换掉整套传输才能用。
+- Kimi 的钩子只能写在用户自己的 `config.toml`（`[[hooks]]`）或本地插件里，没有按次加的入口；它的 PostToolUse 只能整个替换工具输出（`updatedToolOutput`），不能附加上下文。`kimi acp` 在一轮进行中收到新的 `session/prompt` 会回 `turn.agent_busy`，不会并入正在跑的那一轮。
 
 同一份设置里还有两个管语言的钩子（`compact_hook.py`），只在长会话压缩时起作用。压缩前（PreCompact）要求摘要按用户的语言写，并把语言规则原样抄进摘要；压缩后（SessionStart，来源 `compact`）把同一条规则作为额外上下文放在摘要后面。起因：自动压缩出的摘要是英文的，美术房间的伙伴接着连写了 16 条英文进度，而系统提示里一直点名中文。
 

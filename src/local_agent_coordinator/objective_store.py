@@ -10,7 +10,7 @@ import json
 from uuid import uuid4
 
 from .block_contract import USER_BLOCK_CAUSES
-from .execution_policy import normalized_policy, effective_policy, ExecutionPolicyError, calls_available, stage_available, public_deadline, deadline_reached, task_settled
+from .execution_policy import normalized_policy, effective_policy, ExecutionPolicyError, calls_available, public_deadline, deadline_reached, task_settled
 from .parallel_sessions import partner_of
 from .room_contract import RoomError, checked_text
 from .stop_policy import continues_automatically, OWN_RECOVERY
@@ -307,7 +307,7 @@ class ObjectiveStore:
         objective = self.current(db, room_id)
         checkpoint = json.loads(objective["checkpoint_json"])
         proposal = checkpoint["proposal"]
-        if checkpoint["reviewed"] or proposal is None:
+        if checkpoint["reviewed"] or proposal is None or verdict not in {"accept", "changes_requested"}:
             raise RoomError("objective_checkpoint_conflict")
         checkpoint.update(reviewer=reviewer, reviewed=True,
                           review_kind="independent_review" if reviewer and reviewer != checkpoint["provider"] else "self_check")
@@ -354,10 +354,9 @@ class ObjectiveStore:
                     subject={"what": "the checkpoint asked to continue with the same next goal and no new results",
                              "task_id": None, "run_id": None}):
                 return
-        if verdict != "accept":
-            status, stop = "needs_user", "objective_checkpoint_disagreed"
-            proposal["question"] = reason
-        elif decision == "continue":
+        # Only an accepted assessment gets here: a review asking for changes
+        # always went back to its author above.
+        if decision == "continue":
             status, stop = "awaiting_continue", None
         elif decision == "needs_user":
             status, stop = "needs_user", "objective_decision_required"
@@ -373,7 +372,7 @@ class ObjectiveStore:
         db.execute("UPDATE teams SET phase='ready_for_user' WHERE room_id=?", (room_id,))
         question = ({"question": proposal["question"], "question_binding": checkpoint["binding"],
                      "proposal_digest": checkpoint["proposal_digest"]}
-                    if decision == "needs_user" and verdict == "accept" else {})
+                    if decision == "needs_user" else {})
         self.store._event(db, room_id, "objective_checkpoint_finished", sender="system",
                           objective_id=objective["id"], decision=decision, review_kind=checkpoint["review_kind"], code=stop, **question)
 
@@ -419,7 +418,7 @@ class ObjectiveStore:
                     "binding": checkpoint["binding"], "review_kind": checkpoint["review_kind"],
                     "can_start": (row["status"] == "awaiting_continue" and checkpoint["reviewed"]
                                   and calls_available(budget["remaining"])
-                                  and not deadline_reached(row["deadline"], self.store.clock()) and stage_available(policy, stage))}
+                                  and not deadline_reached(row["deadline"], self.store.clock()))}
         run = db.execute("SELECT current_run_id FROM teams WHERE room_id=?", (room_id,)).fetchone()
         repeated = self.repeated_results(db, room_id, row["id"], run[0]) if run else []
         return {"id": row["id"], "mode": policy["mode"], "execution_policy": policy,
@@ -435,9 +434,8 @@ class ObjectiveStore:
                 "baseline": json.loads(row["baseline_json"]) if row["baseline_json"] else None,
                 "user_decision": json.loads(row["user_decision_json"]) if row["user_decision_json"] else None,
                 "continuation": json.loads(row["continuation_json"]) if row["continuation_json"] else None,
-                "can_answer": (row["status"] == "needs_user" and row["stop_reason"] in
-                               {"objective_decision_required", "objective_checkpoint_disagreed"}
-                               and calls_available(budget["remaining"]) and stage_available(policy, stage) and not deadline_reached(row["deadline"], self.store.clock())),
+                "can_answer": (row["status"] == "needs_user" and row["stop_reason"] == "objective_decision_required"
+                               and calls_available(budget["remaining"]) and not deadline_reached(row["deadline"], self.store.clock())),
                 "checkpoint_proposal": ({**checkpoint["proposal"], "proposal_digest": checkpoint["proposal_digest"]}
                                         if checkpoint and checkpoint.get("proposal") else None),
                 "checkpoint_revision": (checkpoint.get("revision_feedback")

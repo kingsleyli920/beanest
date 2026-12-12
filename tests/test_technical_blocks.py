@@ -157,7 +157,8 @@ class TechnicalBlockNativeTests(unittest.IsolatedAsyncioTestCase):
         # Catches: guessing the cause from the reason's wording; a user decision or permission block
         # not waiting for the user; and an external or uncategorised block still becoming a question
         # for the user instead of going back to the team (here the partner asked proposes nothing,
-        # so the task stays blocked and the host continues the room by itself).
+        # so the task stays blocked and the host continues the room by itself; a wait for something
+        # outside the room stops saying so, never as a question for the user).
         original = self.handler
         for cause in ("user_decision", "permission_required", "external_dependency", None):
             with self.subTest(cause=cause):
@@ -175,8 +176,12 @@ class TechnicalBlockNativeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((final["objective"]["status"], final["stop_kind"]), ("needs_user", None))
                 else:
                     self.assertEqual((final["objective"]["status"], final["objective"]["stop_reason"], final["stop_kind"]),
+                                     ("stopped", "external_dependency_waiting", "auto") if cause else
                                      ("needs_user", "objective_decision_required", "auto"))
+                    # The team gets one look at it either way: one partner is asked, nobody replans the board.
                     self.assertEqual(len([event for event in final["events"] if event["kind"] == "blocked_tasks_offered"]), 1)
+                    if cause:
+                        self.assertFalse(any(event["kind"] == "objective_decision_required" for event in final["events"]))
                 self.assertEqual(final["team"]["tasks"][0]["block_cause"], cause or "unclassified")
                 self.assertEqual(final["team"]["tasks"][0]["status"], "blocked")
                 self.assertEqual(final["room"]["runtime_settings"]["permission"], "full_access")

@@ -11,7 +11,7 @@ import re
 from uuid import uuid4
 
 from .runtime_settings import normalized_settings, RuntimeSettingsError, read_only, read_only_capabilities
-from .execution_policy import task_settled, WITHDRAWN, public_call_limit, calls_available, stage_available, public_deadline, deadline_reached
+from .execution_policy import task_settled, WITHDRAWN, public_call_limit, calls_available, public_deadline, deadline_reached
 from .objective_store import ObjectiveStore
 from .block_contract import PARTNER_BLOCK_CAUSES, USER_BLOCK_CAUSES, BlockContractError, normalize_block_cause
 from .room_contract import COMMAND_FIELDS as _COMMAND_FIELDS, RoomError, checked_text
@@ -22,6 +22,16 @@ _TERMINAL = {"unknown", "interrupted", "cancelled", "stopped"}
 # Blocks the partners resolve among themselves; their tasks may be replanned.
 # How long an owner's call must have been running before a partner with nothing to do is told what waits behind it.
 _QUEUED_WORK_AFTER_SECONDS = 300
+# The run stopped with nothing left but tasks waiting for something outside the room.
+OUTSIDE_WAIT = "external_dependency_waiting"
+_OUTSIDE_WAIT_REPORT_CHARACTERS = 4000
+# How long a task waiting outside the room is left alone after its owner's first, second, ... look
+# that found nothing; the last value repeats. Each look is a whole work call in the owner's session.
+_OUTSIDE_RECHECK_SECONDS = (300, 900, 1800, 3600, 7200)
+_OUTSIDE_WAIT_NOTE = ("Host: this task was waiting for a condition outside this room. Before anything else, check whether "
+                      "that condition holds now. If it does, carry on with the task. If it does not, block again with cause "
+                      "external_dependency and say only what is still missing; do not repeat work already done. "
+                      "Your earlier report: ")
 _REPLAN_CAUSES_SQL = "(" + ",".join("'" + cause + "'" for cause in sorted(PARTNER_BLOCK_CAUSES)) + ")"
 from .stop_policy import continues_automatically
 from .native_outcome import (CALL_DIED, CONFINED_CALL_LIMIT, CONFINED_CALL_PHASES, FORMAT_ERRORS, NATIVE_METADATA_ERROR,
@@ -488,9 +498,6 @@ class TeamStore:
         if objective_id is not None:
             if objective is None or objective["id"] != objective_id or objective["status"] != "awaiting_continue":
                 raise RoomError("objective_conflict")
-            if not stage_available(json.loads(objective["policy_json"]), db.execute(
-                    "SELECT count(*) FROM team_runs WHERE objective_id=?", (objective_id,)).fetchone()[0]):
-                raise RoomError("objective_stage_limit")
         members = [dict(row) for row in db.execute("SELECT * FROM members WHERE room_id=? ORDER BY rowid", (room_id,))]
         if not retry and initial_providers is None and self.store._continuation_identity_unknown(db, room_id):
             raise RoomError("session_identity_unknown")
@@ -576,7 +583,7 @@ class TeamStore:
                          recovery_task_errors=None, quota_back=None):
         """Carry a frozen board, not old calls or previous ownership grants."""
         resumable = {"budget_exhausted", "objective_calls_exhausted", "objective_deadline_exceeded",
-                     "objective_stage_limit", "deadline_exceeded", "cancelled", "service_shutdown",
+                     "deadline_exceeded", "cancelled", "service_shutdown",
                      "invoke_interrupted", "explicit_new_attempt", "invalid_team_commands",
                      # Running out of quota pauses a task; it is not a question for the user.
                      "all_partners_quota_exhausted", "agent_quota_exhausted", "subscription_limit_reached",
@@ -584,8 +591,9 @@ class TeamStore:
                      NATIVE_PREFLIGHT_FAILED,
                      # Another call held the shared project too long; nothing about the task itself.
                      "project_busy",
-                     # The stop named no task: a replan nobody answered. What it froze was only waiting its turn.
-                     "team_plan_stalled",
+                     # The stop named no task: no task list was written, or nobody here could take a ready
+                     # task; or all that was left waited outside the room. What it froze was only waiting its turn.
+                     "team_plan_stalled", OUTSIDE_WAIT,
                      # A reply the host could not read applied nothing; the task is done again.
                      "invalid_agent_response"}
         # A reply mistake applied nothing; the carried task is redone, not a
@@ -607,6 +615,7 @@ class TeamStore:
                            (source_room_id or room_id, source_run_id)).fetchall()
         current = self.objectives.current(db, room_id)
         autonomous = current is not None and json.loads(current["policy_json"])["mode"] == "autonomous"
+        looked_again = []
         for task in tasks:
             values = dict(task)
             values.update(room_id=room_id, run_id=target_run_id, ownership_grant_json=None,
@@ -624,6 +633,17 @@ class TeamStore:
                     values["status"] = ("review" if task["result_version"] and task["review_reason"] is None else
                                         "assigned" if task["owner"] else "open")
                     values["blocked_reason"] = None
+                elif autonomous and task["status"] == "blocked" and task["block_cause"] == "external_dependency":
+                    # What the task waits for lies outside the room: no plan the partners write brings it
+                    # about, and only looking tells whether it is there now. Its owner looks; the planners
+                    # are not asked again for a prerequisite they already said they cannot add.
+                    values["internal_replan_revision"] = None
+                    # Each look is a whole work call. The room may be continued for other reasons
+                    # many times an hour; the task is looked at on its own, growing interval.
+                    if self._outside_recheck_due(db, room_id, task["id"]):
+                        values.update(status="assigned" if task["owner"] else "open", blocked_reason=None, block_cause=None,
+                                      help_result=_OUTSIDE_WAIT_NOTE + (task["blocked_reason"] or "")[:_OUTSIDE_WAIT_REPORT_CHARACTERS])
+                        looked_again.append(task["id"])
                 elif task["status"] == "blocked" and task["block_cause"] in PARTNER_BLOCK_CAUSES:
                     # Continuing asks a partner to look at it again, not the user.
                     values["internal_replan_revision"] = -1 if autonomous else None
@@ -633,6 +653,9 @@ class TeamStore:
         # A board whose every task is already delivered has nothing to work on: the round is done,
         # as the next reconcile would find. Saying so now keeps the room from reading as waiting
         # on the user until then.
+        if looked_again:
+            self.store._event(db, room_id, "outside_wait_rechecked", sender="system", run_id=target_run_id,
+                              source_run_id=source_run_id, task_ids=looked_again)
         carried = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=?", (room_id, target_run_id)).fetchall()
         phase = "planning" if not tasks else "ready_for_user" if all(task_settled(task) for task in carried) else "working"
         db.execute("UPDATE teams SET phase=? WHERE room_id=?", (phase, room_id))
@@ -1040,9 +1063,12 @@ class TeamStore:
             return False
         blocked = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked'",
                              (room_id, team["current_run_id"])).fetchall()
-        replan = [task["id"] for task in blocked if task["block_cause"] in PARTNER_BLOCK_CAUSES]
+        outside = self._outside_waits(db, room_id, blocked)
+        replan = [task["id"] for task in blocked if task["block_cause"] in PARTNER_BLOCK_CAUSES and task["id"] not in outside]
         reopen = [task["id"] for task in blocked
                   if host_blocks and task["block_cause"] is None and not block_waits_for_user(task)]
+        if host_blocks and outside and not replan and not reopen:
+            return self._wait_outside(db, room_id, outside)
         if not replan and not reopen or not host_blocks and len(replan) != len(blocked):
             return False
 
@@ -2593,6 +2619,8 @@ class TeamStore:
                 # every other cause, the team replans the task itself.
                 if cause == "technical" and self._continue_technical_block(db, job, context, command, artifact_files):
                     pass
+                elif cause == "external_dependency" and command["task_id"] in self._rechecked_outside_waits(db, room_id):
+                    pass  # its owner just looked and it is still not there: the room waits, nobody replans
                 elif cause in PARTNER_BLOCK_CAUSES:
                     self._request_internal_replan(db, job, context, artifact_files)
             elif kind == "request_help":
@@ -3034,6 +3062,55 @@ class TeamStore:
                           old_calls_replayed=False)
         return True
 
+    def _outside_recheck_due(self, db, room_id, task_id):
+        """Whether the owner of a task waiting outside the room should look again now.
+
+        Counted since the user last spoke: their word may have changed what the task waits for.
+        """
+        looks = [json.loads(row[0]) for row in db.execute(
+            "SELECT value_json FROM events WHERE room_id=? AND seq>? AND json_extract(value_json,'$.kind')="
+            "'outside_wait_rechecked' ORDER BY seq", (room_id, self.store._latest_direct_user_seq(db, room_id)))]
+        looks = [look for look in looks if task_id in look["task_ids"]]
+        if not looks:
+            return True
+        pause = _OUTSIDE_RECHECK_SECONDS[min(len(looks), len(_OUTSIDE_RECHECK_SECONDS)) - 1]
+        return self.store.clock() - looks[-1]["created_at"] >= pause
+
+    def _rechecked_outside_waits(self, db, room_id):
+        """Tasks this run handed back to their owners to look at an outside condition again."""
+        team = self.team(db, room_id)
+        row = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')="
+                         "'outside_wait_rechecked' AND json_extract(value_json,'$.run_id')=? ORDER BY seq DESC LIMIT 1",
+                         (room_id, team["current_run_id"])).fetchone()
+        return set(json.loads(row[0])["task_ids"]) if row else set()
+
+    def _outside_waits(self, db, room_id, blocked):
+        """Blocked tasks that wait for something outside the room with no replan asked for:
+        the partner asked about them added nothing, or their owners looked in this run and
+        it was still missing."""
+        return {task["id"] for task in blocked if task["block_cause"] == "external_dependency"
+                and task["internal_replan_revision"] is None}
+
+    def _wait_outside(self, db, room_id, outside):
+        # Nothing is left but what the room cannot bring about. The run ends saying so; the
+        # host's continue, after its growing pause, hands those tasks to their owners to look again.
+        self.stop(db, room_id, OUTSIDE_WAIT)
+        self.store._event(db, room_id, "outside_wait_started", sender="system", task_ids=sorted(outside),
+                          run_id=self.team(db, room_id)["current_run_id"])
+        return True
+
+    def wait_outside(self, db, room_id, blocked):
+        """End the run as waiting, not as a question, when every blocked task either waits for
+        something outside the room its owner just looked at, or already waits for the user.
+
+        The user's own question stays on its task; a wait nobody here can end is not turned
+        into another one for them.
+        """
+        outside = self._outside_waits(db, room_id, blocked)
+        if not outside or any(task["id"] not in outside and task["block_cause"] not in USER_BLOCK_CAUSES for task in blocked):
+            return False
+        return self._wait_outside(db, room_id, outside)
+
     @staticmethod
     def _correction_origin(db, job_id):
         """The call a corrected reply stands in for: a correction answers what its original was asked."""
@@ -3093,12 +3170,16 @@ class TeamStore:
         does the rest itself (a work call may change the unstarted part of the
         board), with that partner's words. That happens once per task and never
         for a task the host handed back for repeating itself, so a block cannot
-        loop. Anything else stays blocked; once nothing else can run, the host's
+        loop. A wait for something outside the room had its one look by the
+        team here: from now on its owner looks again on the task's own growing
+        interval (carry_unfinished), and no partner is asked about it again.
+        Anything else stays blocked; once nothing else can run, the host's
         automatic continue asks a partner again after a growing pause.
         """
         team = self.team(db, room_id)
         released = []
-        for task in self._offered(db, room_id, job_id):
+        offered = self._offered(db, room_id, job_id)
+        for task in offered:
             blocked_at = db.execute(
                 "SELECT max(seq) FROM events WHERE room_id=? AND json_extract(value_json,'$.task_id')=? "
                 "AND json_extract(value_json,'$.kind') IN ('task_blocked','internal_replan_requested')",
@@ -3141,6 +3222,15 @@ class TeamStore:
                         room_id, team["current_run_id"], task["id"]))
             self.store._event(db, room_id, "internal_replan_released", sender="system", run_id=team["current_run_id"],
                               task_id=task["id"], accepted_since=accepted, job_id=job_id, **extra)
+        # Nothing a partner adds brings about what lies outside the room. Without a replan asked
+        # for, the task is an outside wait: the room stops on it once nothing else can run
+        # (wait_outside), not as a question, and is not offered to anyone on every retry.
+        kept = [task["id"] for task in offered if task["block_cause"] == "external_dependency"
+                and task["id"] not in {item[0]["id"] for item in released}]
+        if kept:
+            db.execute("UPDATE shared_tasks SET internal_replan_revision=NULL WHERE room_id=? AND run_id=? AND status='blocked' "
+                       "AND block_cause='external_dependency' AND id IN (SELECT value FROM json_each(?))",
+                       (room_id, team["current_run_id"], json.dumps(kept)))
         return bool(released)
 
     def _hand_back_repeated(self, db, job, context, task_id, reason):

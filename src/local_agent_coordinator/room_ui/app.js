@@ -51,6 +51,7 @@ const executionLabels = localizedLabels({
   team_claim_conflict: '该任务已有伙伴认领，等待协调。',
   team_write_path_conflict: '修改范围重叠，等待调整。',
   team_plan_stalled: '尚未形成可执行分工。',
+  external_dependency_waiting: '在等这个任务之外的条件，豆窝会定时让负责的伙伴再去看一眼，不用你操作。',
   team_result_missing: '本次提交缺少必需的文件或任务结果。',
   protocol_turn_incomplete: '本次回复未完整结束，已保存的改动和记录保留。',
   execution_initialization_unconfirmed: '任务已记录，但隔离运行环境未就绪；没有派发模型或运行代码，请核对原请求。',
@@ -61,12 +62,10 @@ const executionLabels = localizedLabels({
   deadline_exceeded: '本轮期限已到，执行结果仍需核对。',
   objective_calls_exhausted: '本目标的调用上限已到，进度已保留，没有继续派发。',
   objective_deadline_exceeded: '本目标的时限已到，进度已保留，没有重新计时。',
-  objective_stage_limit: '本目标已达到阶段上限，成果和记录仍保留。',
-  objective_checkpoint_disagreed: '伙伴对下一步的判断不一致，需要你决定。',
+  // The service stopped producing this in #89; it only appears in older records.
   objective_scope_confirmation: '下一步可能超出原目标，需要你明确安排。',
   objective_decision_required: '等待你的回复，具体问题见聊天。',
   all_partners_quota_exhausted: '伙伴的额度都用完了，进度已保留。有伙伴额度恢复后会自动继续。',
-  objective_progress_stalled: '暂时没有可核查的新进展，已停下等待处理。',
   no_progress: '重复处理同一结果，没有新的进展。补充要求后可以继续。',
   native_no_progress: '同一工具连续失败，任务文件没有变化，已暂停。',
   native_progress_unconfirmed: '任务文件状态未能确认，已暂停，避免重复操作。',
@@ -82,6 +81,7 @@ const executionLabels = localizedLabels({
   service_restarted_no_retry: '服务已重启，未完成任务保留为中断，不会自动重跑。',
   service_restarted: '服务已重启，本轮没有自动重跑。',
   working_without_next_step: '伙伴表示仍有工作，但没有给出下一步，需要你补充。',
+  // The service stopped producing this in #118; it only appears in older records.
   context_too_large: '当前上下文超出本次协作范围，未继续调用。',
   invoke_interrupted: '本轮调用已中断，结果尚需核对。',
   invoke_failed: '本轮调用未取得可确认的结果。',
@@ -93,6 +93,10 @@ const executionLabels = localizedLabels({
   unknown_provider_error: '供应商返回未知异常，请在伙伴与额度中核对记录。',
   process_or_output_failure: '本地调用或输出中断，结果尚需核对。',
   cancel_requested: '已请求停止，正在核对本服务登记的执行。',
+  lifecycle_requested: '你归档或移除了这个任务，进行中的工作已停下，成果和记录保留。',
+  explicit_new_attempt: '你要求重新开始，上一次尝试已停下，成果和记录保留。',
+  execution_unknown: '隔离检查或清理结果尚未确认，协作已停止。',
+  native_side_effects_unconfirmed: '伙伴遇到额度限制，原生工具可能已修改私有文件；已保留现场，核对后再重新分派。',
   service_shutdown: '本地服务正在关闭，执行结果仍需核对。',
   project_revision_conflict: '文件版本已变化，已拒绝覆盖；请先核对当前草案。',
   project_file_conflict: '文件内容与原版本不一致，已拒绝覆盖。',
@@ -150,7 +154,6 @@ const errorLabels = localizedLabels({
   native_recovery_diagnostic_unconfirmed: '现场记录暂时对不上，已保留文件和记录；核对后再继续。',
   objective_calls_exhausted: '本目标的调用上限已到，成果和记录保留。',
   objective_deadline_exceeded: '本目标的时限已到，没有重新计时。',
-  objective_stage_limit: '本目标的阶段上限已到，已有成果和记录保留。',
   all_partners_quota_exhausted: '伙伴的额度都用完了，正在等额度恢复，进度已保留。想让某位伙伴现在就试，把消息单独发给它。',
   invalid_execution_policy: '任务设置与当前服务不兼容，请更新本地服务后继续。',
   invalid_runtime_settings: '运行设置不符合要求，请重新选择权限、模型和思考强度。',
@@ -177,7 +180,6 @@ const errorLabels = localizedLabels({
   room_archived: '任务已归档，仍可阅读。恢复后才能继续。',
   room_removed: '任务已移除，仍可阅读。恢复后才能继续。',
   room_lifecycle_busy: '任务仍在处理或等待清理，结束后再归档或移除。',
-  team_cleanup_unconfirmed: '执行清理尚未确认，暂时不能归档或移除。',
   project_lifecycle_busy: '这个项目仍有任务在处理，结束后再归档或移除。',
   partner_lifecycle_busy: '这个伙伴的上一项操作仍在处理，已有工作和记录保留。',
   partner_cleanup_unconfirmed: '还没确认这个伙伴已停止，改动和记录已保留。',
@@ -371,8 +373,7 @@ const selfCorrectedCodes = new Set([...replyCorrectedCodes, 'team_scope_conflict
 // continues every other stop of an autonomous objective, again and again
 // with a growing pause; it never gives one up to the user.
 const userStopCodes = new Set(['cancel_requested', 'lifecycle_requested', 'explicit_new_attempt',
-  'objective_calls_exhausted', 'objective_deadline_exceeded', 'objective_stage_limit',
-  'objective_decision_required', 'objective_checkpoint_disagreed',
+  'objective_calls_exhausted', 'objective_deadline_exceeded', 'objective_decision_required',
   'partner_account_home_changed']);
 const keepSceneCodes = new Set(['project_commit_unconfirmed', 'native_cleanup_unconfirmed', 'team_cleanup_unconfirmed',
   'native_recovery_cleanup_unconfirmed', 'session_identity_changed', 'session_identity_unknown',
@@ -429,7 +430,7 @@ function blockedTaskReason(task) {
     const raw = typeof task.blocked_reason === 'string' ? task.blocked_reason.trim() : '';
     return raw && !blockCodePattern.test(raw) ? raw.length > 240 ? `${raw.slice(0, 240)}…` : raw : t("伙伴需要你定一个方向，具体问题见“讨论”。");
   }
-  if (task?.block_cause === 'external_dependency') return t("在等外部条件，满足后点“继续”接着做。");
+  if (task?.block_cause === 'external_dependency') return t("在等这个任务之外的条件，豆窝会定时让负责的伙伴复查。");
   return t("这项需要重新安排，豆窝会接着处理，不用你选。");
 }
 // Once the service confirms the stop, the "checking" wording of cancel_requested no longer applies.

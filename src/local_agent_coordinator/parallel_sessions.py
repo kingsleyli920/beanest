@@ -7,11 +7,15 @@ still the one partner: same name, same account, same quota and workload.
 
 Inside the host each parallel session is a lane: a hidden identity
 "<partner id>~x<n>" with its own row, native session and private workspace, so
-everything that keeps two calls apart keeps two lanes apart. A lane only ever
-does task work. It never plans, reviews, checks a round or receives a message,
-and no user or partner can name one: the "~" is outside what a partner id may
-contain. Everything that leaves the host (a prompt, an HTTP response) is
-folded first, so a lane's id reads as its partner's.
+everything that keeps two calls apart keeps two lanes apart. A lane does task
+work, and reviews a delivery when every partner able to review it is busy
+(team_store queues that review on a lane of a partner with room left). It never
+plans, checks a round or answers a help request, and no message starts a call
+on it; a message to its partner reaches a lane's running work call only through
+that call's inbox, as it reaches the partner's own. No user or partner can name
+a lane: the "~" is outside what a partner id may contain. Everything that
+leaves the host (a prompt, an HTTP response) is folded first, so a lane's id
+reads as its partner's.
 """
 from __future__ import annotations
 

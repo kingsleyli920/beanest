@@ -20,7 +20,7 @@ from . import job_progress, roles
 from .agent_registry import BEAN_STYLE_IDS, LEGACY_NAMES, default_bean_style, safe_agent_id
 from .parallel_sessions import is_lane, lane_number, partner_of
 from .runtime_settings import normalized_settings, RuntimeSettingsError, read_only, native_permission
-from .execution_policy import public_call_limit, calls_available, stage_available, public_deadline, deadline_reached, task_settled
+from .execution_policy import public_call_limit, calls_available, public_deadline, deadline_reached, task_settled
 from .room_contract import RoomError, checked_message, checked_text  # re-exported: callers import these from room_store
 from .message_choices import choice_fields
 
@@ -1289,7 +1289,10 @@ class RoomStore:
                            "FROM shared_tasks WHERE room_id=? AND run_id=? ORDER BY id",
                            (room_id, team["current_run_id"])).fetchall()
         reason = team["stop_reason"] or (objective["stop_reason"] if objective else None)
-        board = [reason, [list(task) for task in tasks]]
+        # What a task waiting for something outside the room reports is reworded on every look;
+        # the wait is the same wait, and the pause before the next look keeps growing.
+        board = [reason, [[None if key == "blocked_reason" and task["block_cause"] == "external_dependency" else task[key]
+                           for key in task.keys()] for task in tasks]]
         if reason in {"service_restarted", "service_shutdown"}:
             # Quitting the app is not a stop the work caused; quitting again
             # before a task finished must still resume.
@@ -3723,9 +3726,6 @@ class RoomStore:
             return "objective_calls_exhausted"
         if deadline_reached(objective["deadline"], self.clock()):
             return "objective_deadline_exceeded"
-        stages = db.execute("SELECT count(*) FROM team_runs WHERE objective_id=?", (objective["id"],)).fetchone()[0]
-        if not stage_available(policy, stages):
-            return "objective_stage_limit"
         if not self._team.objectives.available_members(db, room_id) and not recovered_members:
             return "agent_quota_exhausted"
         return None
@@ -5215,7 +5215,8 @@ class RoomStore:
                 return False  # the owners go on with the user's words; a block they keep is asked next time
             tasks = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND status='blocked' ORDER BY rowid",
                                (room_id, binding["run_id"])).fetchall()
-            changed = self._team.objectives.require_task_decision(db, room_id, binding, tasks, native_question=native_question)
+            changed = (native_question is None and self._team.wait_outside(db, room_id, tasks)
+                       or self._team.objectives.require_task_decision(db, room_id, binding, tasks, native_question=native_question))
             if changed:
                 self._settle(db, room_id)
             return changed
@@ -5239,8 +5240,7 @@ class RoomStore:
             value = self._team.objectives.snapshot(db, room_id)
             if value is None:
                 return
-            reason = ("objective_deadline_exceeded" if deadline_reached(value["deadline"], self.clock()) else
-                      "objective_stage_limit" if not stage_available(value["execution_policy"], value["stage"]) else "objective_calls_exhausted")
+            reason = "objective_deadline_exceeded" if deadline_reached(value["deadline"], self.clock()) else "objective_calls_exhausted"
             self._team.stop(db, room_id, reason)
             self._settle(db, room_id)
 

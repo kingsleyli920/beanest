@@ -8,7 +8,6 @@ from local_agent_coordinator.execution_policy import (
     ExecutionPolicyError,
     normalized_policy,
     effective_policy,
-    stage_available,
     task_finished,
 )
 
@@ -71,12 +70,6 @@ class ExecutionPolicyTests(unittest.TestCase):
         self.assertEqual(normalized_policy(requested), before)
         self.assertEqual(effective_policy(requested), before)
         self.assertEqual(requested, before)
-
-    def test_stage_count_never_blocks_continuation(self):
-        for policy in ({"mode": "manual"}, {"mode": "autonomous"}, None):
-            for stage in (0, 8, 64, 10000):
-                with self.subTest(policy=policy, stage=stage):
-                    self.assertTrue(stage_available(policy, stage))
 
     def test_malformed_container_or_mode_always_returns_the_domain_error(self):
         for value in ([], ["autonomous"], (), "autonomous", b"manual", 1, 1.0, True):

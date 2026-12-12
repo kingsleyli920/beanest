@@ -113,7 +113,7 @@ ERROR_STATUS = {
     "objective_unavailable":409, "objective_conflict":409, "objective_already_started":409,
     "objective_continue_unavailable":409, "objective_binding_changed":409,
     "objective_not_running":409, "objective_not_paused":409,
-    "objective_calls_exhausted":409, "objective_deadline_exceeded":409, "objective_stage_limit":409,
+    "objective_calls_exhausted":409, "objective_deadline_exceeded":409,
     "all_partners_quota_exhausted":409,
     "partner_lifecycle_operation_not_found":404, "partner_lifecycle_busy":409,
     "partner_disabled":409, "partner_archived":409, "partner_removed":409,
