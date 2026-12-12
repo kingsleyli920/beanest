@@ -79,6 +79,121 @@ class WatchdogInactiveRoomTests(unittest.IsolatedAsyncioTestCase):
         cleanup = [event for event in self.service.store.snapshot(room)["events"] if event["kind"] == "job_cleanup"]
         self.assertEqual([(event["job_id"], event.get("cleanup_confirmed")) for event in cleanup][-1:], [(job, True)])
 
+    def _busy(self, room):
+        """A second call of the room, waiting its turn: the room is in the middle of work."""
+        job = str(uuid4())
+        with self.service.store._connection(write=True) as db:
+            db.execute("INSERT INTO jobs(id,room_id,provider,kind,status,text,created_at) VALUES (?,?,?,?,?,?,?)",
+                       (job, room, "claude", "reply", "queued", "Fictional queued call", 1.0))
+        return job
+
+    async def test_a_room_in_the_middle_of_a_call_is_not_read_in_full(self):
+        # Catches: the tick reading the whole snapshot of a working room (65 ms
+        # for a real room of 1,700 calls, every 2 s for as long as it works:
+        # most of what was left of a working service's CPU on 2026-12-11).
+        self._busy(self.active)
+        reads = []
+        snapshot = self.service.store.snapshot
+
+        def counted(room_id, **options):
+            reads.append(room_id)
+            return snapshot(room_id, **options)
+
+        self.service._auto_continues[self.active] = "stale"
+        with patch.object(self.service.store, "snapshot", side_effect=counted), \
+                patch.object(self.service, "_schedule_quota_handoff") as handoff, \
+                patch.object(self.service, "_schedule_auto_continue") as auto, \
+                patch.object(self.service, "_confirm_late_cleanup", wraps=self.service._confirm_late_cleanup) as late:
+            await self.service.expire_tasks()
+        self.assertEqual(reads.count(self.active), 0)
+        self.assertEqual(reads.count(self.archived), 1)
+        self.assertEqual([call.args[0] for call in handoff.call_args_list], [])
+        self.assertEqual([call.args[0] for call in auto.call_args_list], [])
+        self.assertNotIn(self.active, self.service._auto_continues)
+        self.assertEqual({call.args[0] for call in late.call_args_list}, {self.active, self.archived})
+
+    async def test_what_the_watchdog_reads_of_a_room_is_what_its_snapshot_says(self):
+        # Catches: the short read drifting from the snapshot it stands in for
+        # (a different test of "busy", a team or objective read another way,
+        # a call late cleanup can act on left out).
+        store = self.service.store
+        other = self.service.store.snapshot(self.active)["jobs"][0]["id"]
+        with store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET status='interrupted',error='service_restarted' WHERE id=?", (other,))
+        cancelled = self._busy(self.archived)
+        with store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (cancelled,))
+        queued = self._busy(self.active)
+        seen = []
+        for room in (self.active, self.archived):
+            watch, snapshot = store.watch(room), store.snapshot(room, events=False)
+            self.assertEqual(watch["room"], {key: snapshot["room"][key] for key in ("id", "status", "mode", "lifecycle_state")})
+            self.assertEqual(watch["team"], snapshot["team"])
+            self.assertEqual(watch["objective"], snapshot["objective"])
+            self.assertEqual(watch["budget"]["deadline"], snapshot["budget"]["deadline"])
+            self.assertEqual(watch["jobs"], [{key: job[key] for key in ("id", "provider", "status", "error")}
+                                             for job in snapshot["jobs"] if job["status"] in {"unknown", "interrupted", "cancelled"}])
+            seen.append((watch["busy"], [(job["id"], job["status"], job["error"]) for job in watch["jobs"]]))
+        self.assertEqual(seen, [(True, [(other, "interrupted", "service_restarted")]), (False, [(cancelled, "cancelled", None)])])
+        with store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET status='working' WHERE id=?", (queued,))
+        self.assertIs(store.watch(self.active)["busy"], True)
+        with store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET status='completed' WHERE id=?", (queued,))
+        self.assertIs(store.watch(self.active)["busy"], False)
+        # A run of the room's code counts as work exactly as a call does.
+        for status, busy in (("queued", True), ("working", True), ("completed", False)):
+            with store._connection(write=True) as db:
+                db.execute("INSERT OR REPLACE INTO executions(id,room_id,revision,snapshot_sha256,status,created_at) "
+                           "VALUES ('fixture-run',?,1,'0',?,1.0)", (self.active, status))
+            snapshot = store.snapshot(self.active, events=False)
+            self.assertIs(any(item["status"] in {"queued", "working"} for item in snapshot["jobs"] + snapshot["executions"]), busy)
+            self.assertIs(store.watch(self.active)["busy"], busy)
+
+    async def test_a_working_room_still_ends_a_cut_off_call_and_still_waits_for_quota(self):
+        # Catches: the short read of a working room dropping what the full one
+        # did for it: ending a call the last host was killed in, and starting
+        # the wait when every partner is out of quota.
+        room = self.active
+        job = self.service.store.snapshot(room)["jobs"][0]["id"]
+        with self.service.store._connection(write=True) as db:
+            db.execute("UPDATE rooms SET mode='native_project' WHERE id=?", (room,))
+            db.execute("UPDATE jobs SET status='interrupted',error='service_restarted' WHERE id=?", (job,))
+            self.service.store._event(db, room, "job_claimed", sender="claude", job_id=job, process_tracked=True)
+            self.service.store._event(db, room, "native_process_started", sender="system", job_id=job, provider="claude", pid=424242)
+        self._busy(room)
+        ended = []
+
+        def end_orphaned(pid, created_at):
+            ended.append(pid)
+            return False  # Its process is gone.
+
+        reads = []
+        snapshot = self.service.store.snapshot
+
+        def counted(room_id, **options):
+            reads.append(room_id)
+            return snapshot(room_id, **options)
+
+        with patch.object(self.service.store, "snapshot", side_effect=counted), \
+                patch.object(self.service.store, "list_rooms", return_value={"rooms": [{"id": room, "status": "running"}]}), \
+                patch("local_agent_coordinator.native_adapters.end_orphaned", side_effect=end_orphaned):
+            await self.service.expire_tasks()
+            # Late cleanup wrote, so the room was read once before deciding whether to continue it.
+            self.assertEqual(reads, [room])
+            await self.service.expire_tasks()
+            self.assertEqual(reads, [room])
+        self.assertEqual(ended, [424242])
+        cleanup = [event for event in self.service.store.snapshot(room)["events"] if event["kind"] == "job_cleanup"]
+        self.assertEqual([(event["job_id"], event.get("cleanup_confirmed")) for event in cleanup][-1:], [(job, True)])
+        waits, autos = [], []
+        with patch.object(self.service, "_quota_wait_applies", return_value=True), \
+                patch.object(self.service, "_schedule_quota_wait", side_effect=lambda room_id, given: waits.append((room_id, len(given["members"])))), \
+                patch.object(self.service, "_schedule_auto_continue", side_effect=lambda room_id, given: autos.append(room_id)):
+            await self.service.expire_tasks()
+        self.assertEqual(waits, [(self.active, 2)])  # Given the whole room: both its members.
+        self.assertEqual(autos, [self.active])
+
     async def test_a_step_that_writes_makes_the_next_step_read_the_room_again(self):
         # Catches: the one read of a tick (2026-12-11: three reads a room every
         # 2 s were most of a working service's 20% CPU) being handed on after a

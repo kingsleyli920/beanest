@@ -6109,13 +6109,18 @@ class RoomService(RoomPromptMixin):
         self.store.note_auto_continued(room_id, fingerprint, code, run_id)
         self.store.deliver_held_messages(room_id)
 
-    def _schedule_quota_wait(self, room_id, snapshot):
-        """Every partner out of quota is a wait, not the end of the objective."""
+    def _quota_wait_applies(self, snapshot):
+        """Needs only the room, team and objective, so the watchdog can ask it
+        of a room it has not read in full."""
         objective, team = snapshot.get("objective") or {}, snapshot.get("team") or {}
         policy = objective.get("execution_policy") or {}
-        if (self._closed or snapshot["room"]["lifecycle_state"] != "active" or objective.get("status") == "paused"
-                or team.get("phase") != "stopped" or team.get("stop_reason") != "all_partners_quota_exhausted"
-                or policy.get("mode") != "autonomous" or not policy.get("quota_failover")):
+        return not (self._closed or snapshot["room"]["lifecycle_state"] != "active" or objective.get("status") == "paused"
+                    or team.get("phase") != "stopped" or team.get("stop_reason") != "all_partners_quota_exhausted"
+                    or policy.get("mode") != "autonomous" or not policy.get("quota_failover"))
+
+    def _schedule_quota_wait(self, room_id, snapshot):
+        """Every partner out of quota is a wait, not the end of the objective."""
+        if not self._quota_wait_applies(snapshot):
             return
         # Per room, not per run: each continue starts a new run, and keying on
         # the run let a still-exhausted room restart every few seconds.
@@ -7919,34 +7924,45 @@ class RoomService(RoomPromptMixin):
             return
         self._resume_partner_operations()
         for room in self.store.list_rooms()["rooms"]:
-            # Every 2 s for every room, on the loop every request shares: none of
-            # these steps reads the timeline, and copying a long room's (139k
-            # events) each time kept the app busy and its memory high.
-            snapshot = self.store.snapshot(room["id"], events=False)
-            # Each step below used to read the room again, three reads a room
-            # every 2 s. While nothing has been written since this one, it is
-            # still the room.
+            # Every 2 s for every room, on the loop every request shares. A room
+            # in the middle of a call is most of a working day, and nothing
+            # below needs more of it than this: no handoff and no automatic
+            # continue while a call runs, and late cleanup only looks at calls
+            # that ended badly.
+            watch = self.store.watch(room["id"])
             generation = self.store.write_generation
-            # Archived and removed rooms never hand over, wait for quota or
-            # continue by themselves; those steps return early for them, but
-            # only after reading the room again. Late cleanup still applies.
-            active = snapshot["room"]["lifecycle_state"] == "active"
-            if active:
-                self._schedule_quota_handoff(
-                    room["id"], snapshot if self.store.write_generation == generation else None)
-                self._schedule_quota_wait(room["id"], snapshot)
-            self._confirm_late_cleanup(room["id"], snapshot)
+            active = watch["room"]["lifecycle_state"] == "active"
+            if watch["busy"] and not self._quota_wait_applies(watch):
+                snapshot = None
+            else:
+                # None of these steps reads the timeline, and copying a long
+                # room's (139k events) each time kept the app busy and its
+                # memory high.
+                snapshot = self.store.snapshot(room["id"], events=False)
+                generation = self.store.write_generation
+                # Archived and removed rooms never hand over, wait for quota or
+                # continue by themselves; those steps return early for them, but
+                # only after reading the room again. Late cleanup still applies.
+                if active:
+                    # Each step used to read the room again, three reads a room
+                    # every 2 s. While nothing has been written since this one,
+                    # it is still the room.
+                    self._schedule_quota_handoff(
+                        room["id"], snapshot if self.store.write_generation == generation else None)
+                    self._schedule_quota_wait(room["id"], snapshot)
+            self._confirm_late_cleanup(room["id"], snapshot or watch)
             if active:
                 # However the room got going again (a button, another client).
                 self.store.deliver_held_messages(room["id"])
             self._settle_clean_stop(room["id"])
-            if active:
-                self._schedule_auto_continue(room["id"], snapshot if self.store.write_generation == generation
-                                             else self.store.snapshot(room["id"], events=False))
-            else:
+            if not active or (snapshot is None and self.store.write_generation == generation):
                 self._auto_continues.pop(room["id"], None)
-            objective = snapshot.get("objective")
-            deadline = objective["deadline"] if objective else snapshot["budget"]["deadline"]
+            else:
+                self._schedule_auto_continue(
+                    room["id"], snapshot if snapshot is not None and self.store.write_generation == generation
+                    else self.store.snapshot(room["id"], events=False))
+            objective = watch["objective"]
+            deadline = objective["deadline"] if objective else watch["budget"]["deadline"]
             if room["status"] == "running" and deadline_reached(deadline, self.clock()):
                 code = "objective_deadline_exceeded" if objective else "deadline_exceeded"
                 await self._stop(room["id"], code=code, status="budget_exhausted")

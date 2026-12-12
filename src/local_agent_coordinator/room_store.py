@@ -6668,6 +6668,26 @@ class RoomStore:
                 raise AssertionError("cached room events differ from the stored events")
         return visible if shared else [dict(event) for event in visible]
 
+    def watch(self, room_id):
+        """What the 2 s watchdog needs of a room, without the rest of its
+        snapshot: a long room's (1,700 calls) took 65 ms to read, every 2 s,
+        for the whole of every call. `busy` is the snapshot's own test (a job
+        or a run queued or working); room, team, objective and budget are the
+        snapshot's values; jobs are only those late cleanup can act on."""
+        with self._connection() as db:
+            row = self._room(db, room_id)
+            busy = bool(db.execute(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE room_id=? AND status IN ('queued','working')) "
+                "OR EXISTS(SELECT 1 FROM executions WHERE room_id=? AND status IN ('queued','working'))",
+                (row["id"], row["id"])).fetchone()[0])
+            jobs = [dict(job) for job in db.execute(
+                "SELECT id,provider,status,error FROM jobs WHERE room_id=? "
+                "AND status IN ('unknown','interrupted','cancelled') ORDER BY rowid", (row["id"],))]
+            return {"room": {key: row[key] for key in ("id", "status", "mode", "lifecycle_state")}, "busy": busy,
+                    "jobs": jobs, "team": self._team.snapshot(db, row["id"]),
+                    "objective": self._team.objectives.snapshot(db, row["id"]),
+                    "budget": {"deadline": public_deadline(row["deadline"])}}
+
     def snapshot(self, room_id, *, events=True, shared_events=False):
         """events=False leaves out the timeline, the bulk of a long room's
         snapshot, for readers such as the room list that never look at it.
