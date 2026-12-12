@@ -1,0 +1,174 @@
+"""A task waiting for something outside the room is rechecked by its owner, not replanned on every retry.
+
+Real SQLite task boards and the real native room service; provider transport is fake.
+"""
+import unittest
+from unittest.mock import patch
+
+from local_agent_coordinator import room_service
+from tests import test_native_room_service as native
+
+
+class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = native.NativeRoomServiceTests.asyncSetUp
+    asyncTearDown = native.NativeRoomServiceTests.asyncTearDown
+    handler = native.NativeRoomServiceTests.handler
+    create = native.NativeRoomServiceTests.create
+    settle = native.NativeRoomServiceTests.settle
+
+    def waiting_handler(self, state):
+        """T1's owner blocks on an outside condition until state["free"]; planners never add anything."""
+        original = self.handler
+
+        def handler(agent, context, cwd):
+            phase, task = context["job"]["job_phase"], context["task"]
+            state["calls"].append((phase, agent))
+            if phase == "work" and task["id"] == "T1" and not state["free"]:
+                state["checks"] += 1
+                return native.native_reply(context, [{"type": "block", "task_id": "T1", "cause": "external_dependency",
+                    "reason": f"Check {state['checks']}: another room still holds the exclusive lease."}])
+            return original(agent, context, cwd)
+        return handler
+
+    async def retry(self, room, rounds=1):
+        """Let the host's automatic continue fire `rounds` times, with no waiting."""
+        with patch.object(room_service, "_AUTO_CONTINUE_DELAY_SECONDS", 0), \
+                patch.object(room_service, "_AUTO_CONTINUE_BACKOFF_SECONDS", (0,)):
+            for _ in range(rounds):
+                before = len([e for e in (await self.service.read_room(room))["events"] if e["kind"] == "objective_auto_continued"])
+                for _ in range(20):
+                    await self.service.expire_tasks()
+                    state = self.service._auto_continues.get(room)
+                    if state and state["task"] is not None:
+                        await state["task"]
+                    await self.settle()
+                    now = await self.service.read_room(room)
+                    if len([e for e in now["events"] if e["kind"] == "objective_auto_continued"]) > before:
+                        break
+
+    def events(self, snapshot, kind):
+        return [event for event in snapshot["events"] if event["kind"] == kind]
+
+    async def start(self, **state):
+        state = {"free": False, "checks": 0, "calls": [], **state}
+        self.fake.handler = self.waiting_handler(state)
+        room = (await self.create())["room"]["id"]
+        await self.settle()
+        return room, state
+
+    async def test_the_owner_alone_looks_again_on_each_retry_and_finishes_once_the_condition_holds(self):
+        # Catches the 2026-12-12 art room: three tasks waited for another room's exclusive lease; every
+        # hourly retry asked the planners for prerequisites (one of them failing each time), they
+        # confirmed the plan, and the run stopped as "no executable plan". The owners were never asked
+        # to look again, so the room could not resume even after the lease was free.
+        room, state = await self.start()
+        first = await self.service.read_room(room)
+        # The team gets its one chance to plan around the block; nobody can, and the stop says why.
+        self.assertEqual(state["calls"], [("plan", "codex"), ("plan", "claude"), ("coordinate", "codex"), ("work", "claude"),
+                                          ("coordinate", "claude"), ("coordinate", "codex")])
+        self.assertEqual((first["objective"]["status"], first["objective"]["stop_reason"], first["stop_kind"]),
+                         ("stopped", "external_dependency_waiting", "auto"))
+        for check in (2, 3):
+            state["calls"].clear()
+            await self.retry(room)
+            waiting = await self.service.read_room(room)
+            self.assertEqual(state["calls"], [("work", "claude")])
+            self.assertEqual((waiting["objective"]["status"], waiting["objective"]["stop_reason"], waiting["stop_kind"]),
+                             ("stopped", "external_dependency_waiting", "auto"))
+            task = waiting["team"]["tasks"][0]
+            self.assertEqual((task["status"], task["block_cause"], task["blocked_reason"]),
+                             ("blocked", "external_dependency", f"Check {check}: another room still holds the exclusive lease."))
+        self.assertEqual(len(self.events(waiting, "internal_replan_started")), 1)
+        self.assertEqual(self.events(waiting, "objective_decision_required"), [])
+        self.assertEqual([event["task_ids"] for event in self.events(waiting, "outside_wait_rechecked")], [["T1"], ["T1"]])
+        self.assertEqual([event["task_ids"] for event in self.events(waiting, "outside_wait_started")], [["T1"], ["T1"]])
+        state["calls"].clear()
+        state["free"] = True
+        await self.retry(room)
+        done = await self.service.read_room(room)
+        self.assertEqual(state["calls"], [("work", "claude"), ("review", "codex"), ("checkpoint", "claude"),
+                                          ("checkpoint_review", "codex")])
+        self.assertEqual((done["objective"]["status"], done["team"]["tasks"][0]["status"]), ("complete", "accepted"))
+
+    async def test_the_owner_is_told_to_check_the_condition_first_and_given_its_earlier_report(self):
+        # Catches: the task coming back to its owner as plain work, with the report of what it
+        # was waiting for wiped, so the owner starts over instead of looking at the condition.
+        room, state = await self.start()
+        seen = []
+        waiting = self.fake.handler
+
+        def handler(agent, context, cwd):
+            if context["job"]["job_phase"] == "work":
+                seen.append(context["task"]["help_result"])
+            return waiting(agent, context, cwd)
+        self.fake.handler = handler
+        await self.retry(room)
+        self.assertEqual(seen, [
+            "Host: this task was waiting for a condition outside this room. Before anything else, check whether "
+            "that condition holds now. If it does, carry on with the task. If it does not, block again with cause "
+            "external_dependency and say only what is still missing; do not repeat work already done. "
+            "Your earlier report: Check 1: another room still holds the exclusive lease."])
+
+    async def test_a_reworded_report_of_the_same_wait_does_not_reset_the_growing_pause(self):
+        # Catches: the pause before the next look falling back to seconds because the owner
+        # words its report differently each time; a long wait would then be checked every minute.
+        room, state = await self.start()
+        self.assertEqual(self.service.store.auto_continue_state(room)[1], 0)
+        await self.retry(room)
+        self.assertEqual(self.service.store.auto_continue_state(room)[1], 1)
+        await self.retry(room)
+        self.assertEqual(state["checks"], 3)
+        self.assertEqual(self.service.store.auto_continue_state(room)[1], 2)
+
+    async def test_a_room_that_stopped_the_old_way_has_its_owner_look_on_the_next_retry(self):
+        # Catches: rooms already stopped as team_plan_stalled before this change (the art room
+        # itself) going through one more planning round before any owner looks.
+        room, state = await self.start()
+        with self.service.store._connection(write=True) as db:
+            db.execute("UPDATE teams SET stop_reason='team_plan_stalled' WHERE room_id=?", (room,))
+            db.execute("UPDATE objectives SET stop_reason='team_plan_stalled' WHERE room_id=?", (room,))
+        state["calls"].clear()
+        state["free"] = True
+        await self.retry(room)
+        self.assertEqual(state["calls"][0], ("work", "claude"))
+        self.assertEqual((await self.service.read_room(room))["objective"]["status"], "complete")
+
+    async def test_a_question_for_the_user_stays_on_its_task_while_the_other_wait_is_rechecked(self):
+        # Catches: the outside wait being put to the user as a question, or the user's own
+        # question being cleared or asked again on every look.
+        original = self.handler
+        calls = []
+
+        def handler(agent, context, cwd):
+            phase, task, board = context["job"]["job_phase"], context["task"], context["team"]
+            calls.append((phase, task["id"] if task else None))
+            if phase in {"plan", "coordinate"} and not board["tasks"] and agent == board["plan_author"]:
+                return native.native_reply(context, [
+                    native.proposal("T1", paths=["main.py", "notes.md"], capability="python"),
+                    native.proposal("T2", paths=["choice.md"], capability="python"), {"type": "plan_ready"}])
+            if phase == "work" and task["id"] == "T1":
+                return native.native_reply(context, [{"type": "block", "task_id": "T1", "cause": "external_dependency",
+                                                      "reason": "Another room still holds the exclusive lease."}])
+            if phase == "work" and task["id"] == "T2":
+                return native.native_reply(context, [{"type": "block", "task_id": "T2", "cause": "user_decision",
+                                                      "reason": "Pick A or B."}])
+            return original(agent, context, cwd)
+        self.fake.handler = handler
+        room = (await self.create())["room"]["id"]
+        await self.settle()
+        before = await self.service.read_room(room)
+        self.assertEqual(before["objective"]["stop_reason"], "external_dependency_waiting", before["team"])
+        asked = len(self.events(before, "objective_decision_required"))
+        calls.clear()
+        await self.retry(room)
+        after = await self.service.read_room(room)
+        self.assertEqual(calls, [("work", "T1")])
+        self.assertEqual((after["objective"]["status"], after["objective"]["stop_reason"]),
+                         ("stopped", "external_dependency_waiting"))
+        self.assertEqual({task["id"]: (task["status"], task["block_cause"], task["blocked_reason"]) for task in after["team"]["tasks"]},
+                         {"T1": ("blocked", "external_dependency", "Another room still holds the exclusive lease."),
+                          "T2": ("blocked", "user_decision", "Pick A or B.")})
+        self.assertEqual(len(self.events(after, "objective_decision_required")), asked)
+
+if __name__ == "__main__":
+    unittest.main()

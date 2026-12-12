@@ -51,6 +51,7 @@ const executionLabels = localizedLabels({
   team_claim_conflict: '该任务已有伙伴认领，等待协调。',
   team_write_path_conflict: '修改范围重叠，等待调整。',
   team_plan_stalled: '尚未形成可执行分工。',
+  external_dependency_waiting: '在等这个任务之外的条件，豆窝会定时让负责的伙伴再去看一眼，不用你操作。',
   team_result_missing: '本次提交缺少必需的文件或任务结果。',
   protocol_turn_incomplete: '本次回复未完整结束，已保存的改动和记录保留。',
   execution_initialization_unconfirmed: '任务已记录，但隔离运行环境未就绪；没有派发模型或运行代码，请核对原请求。',
@@ -429,7 +430,7 @@ function blockedTaskReason(task) {
     const raw = typeof task.blocked_reason === 'string' ? task.blocked_reason.trim() : '';
     return raw && !blockCodePattern.test(raw) ? raw.length > 240 ? `${raw.slice(0, 240)}…` : raw : t("伙伴需要你定一个方向，具体问题见“讨论”。");
   }
-  if (task?.block_cause === 'external_dependency') return t("在等外部条件，满足后点“继续”接着做。");
+  if (task?.block_cause === 'external_dependency') return t("在等这个任务之外的条件，豆窝会定时让负责的伙伴复查。");
   return t("这项需要重新安排，豆窝会接着处理，不用你选。");
 }
 // Once the service confirms the stop, the "checking" wording of cancel_requested no longer applies.
