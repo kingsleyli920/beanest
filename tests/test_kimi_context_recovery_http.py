@@ -4,9 +4,10 @@ from pathlib import Path
 import sys
 import textwrap
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
-from local_agent_coordinator import kimi_acp
+from local_agent_coordinator import kimi_acp, room_service
 from test_internal_replan_http import InternalReplanFixture
 from test_kimi_acp import FAKE_ACP
 from test_native_room_service import native_reply
@@ -441,7 +442,11 @@ class KimiContextRecoveryHTTPTests(unittest.TestCase):
         # handoff that tells the partners why the old session ended), and the
         # room being refused every continue because it is not one.
         fixture = self.fixture('other_auth403')
-        stopped = fixture.stopped_context_run()
+        # Since 2026-12-11 a 403 proven to have changed nothing retires that
+        # partner and the others carry on (test_auto_continue_http covers it).
+        # This case is the 403 that stops the run, so that proof is withheld.
+        with patch.object(room_service, 'account_refused_cleanly', lambda result: False):
+            stopped = fixture.stopped_context_run()
         self.assertFalse(stopped['current_run']['can_recover_native'])
         self.assertEqual(stopped['current_run']['native_recovery_reason'], 'native_recovery_diagnostic_unconfirmed')
         old_jobs = {job['id']: (job['status'], job['error']) for job in stopped['jobs']}

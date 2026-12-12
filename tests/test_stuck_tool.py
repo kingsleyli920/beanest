@@ -51,7 +51,9 @@ class StuckToolTests(unittest.TestCase):
         process = subprocess.Popen([sys.executable, "-c", CLI, str(delay), *commands], stdout=subprocess.PIPE,
                                    text=True, start_new_session=True)
         self.processes.append(process)
-        deadline = time.monotonic() + 15
+        # A hang guard, not a speed assertion: a loaded CI runner took over 15 s
+        # to start the stand-in and its commands (2026-12-10, Python 3.14).
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             trees = native_adapters._tool_trees(process.pid, native_adapters._process_details())
             if len(trees) == (len(commands) if expected is None else expected):

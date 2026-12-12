@@ -146,7 +146,29 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         now[0] += 29
         await self.service.read_room(room_id)
         self.assertEqual(len(self.audits), 1)
+        # Catches: an unmoved room audited again at every 30-second expiry,
+        # which with a 90,000-file tree kept the service near a fifth of a
+        # core while its window was open (real room, 2026-12-11). Since then
+        # an unchanged key keeps the outcome up to the five-minute maximum.
         now[0] += 2
+        await self.service.read_room(room_id)
+        self.assertEqual(len(self.audits), 1)
+        now[0] += 268
+        await self.service.read_room(room_id)
+        self.assertEqual(len(self.audits), 1)
+        now[0] += 2
+        await self.service.read_room(room_id)
+        self.assertEqual(len(self.audits), 2)
+
+    async def test_an_edit_seen_at_the_expiry_audits_again(self):
+        # Catches: the unmoved-room shortcut keeping an outcome although a
+        # private file changed since the audit behind it.
+        room_id = await self.stopped_room()
+        now = [self.service.clock()]
+        self.service.clock = lambda: now[0]
+        await self.service.read_room(room_id)
+        self.bystander_file(room_id, "lib/extra.py").write_text("EXTRA = 2222\n")
+        now[0] += 31
         await self.service.read_room(room_id)
         self.assertEqual(len(self.audits), 2)
 
@@ -169,6 +191,11 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             await self.service.read_room(room_id)
             self.assertEqual(len(self.audits), 1)
             now[0] += 2
+            await self.service.read_room(room_id)
+            await self.refreshed()
+            # Unmoved at its expiry: the trees are stat()ed, not audited again.
+            self.assertEqual(len(self.audits), 1)
+            now[0] += 240
             await self.service.read_room(room_id)
             await self.refreshed()
             self.assertEqual(len(self.audits), 2)
@@ -204,7 +231,7 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(first["can_recover_native"], True)
             self.assertEqual(threads, [threading.current_thread()])
             answers[0] = "native_recovery_unpublished_changes"
-            now[0] += 61
+            now[0] += 301   # Past the maximum an unmoved room's outcome is kept.
             stale = (await self.service.read_room(room_id))["current_run"]
             self.assertIs(stale["can_recover_native"], True, "the read answered before the new audit")
             await self.refreshed()
@@ -257,6 +284,25 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             self.service._snapshot(room_id)
         self.assertEqual(len(self.audits), 2)
         self.assertEqual((self.service._actions, self.service._action_audits), (set(), {}))
+
+    async def test_retiring_a_partner_reads_the_project_not_the_whole_room(self):
+        # Catches: each retired partner costing a full read of the room on
+        # every wake (0.7 s each in the 130,000-event room), and the lighter
+        # read drifting from the files and revision the room itself reports.
+        room_id = await self.stopped_room()
+        self.bystander_file(room_id, "lib/extra.py").write_text("EXTRA = 22\n")
+        full = self.service._snapshot(room_id)["project"]
+        light = self.service._dispatch_project(room_id)
+        self.assertTrue(full["files"])
+        self.assertEqual((light["revision"], light["files"]), (full["revision"], full["files"]))
+        with self.service._one_action(room_id):
+            inside = self.service._dispatch_project(room_id)
+        self.assertEqual((inside["revision"], inside["files"]), (full["revision"], full["files"]))
+        reads = []
+        original = self.service._snapshot
+        self.service._snapshot = lambda *args, **kwargs: reads.append(args) or original(*args, **kwargs)
+        self.service._retire_quota(room_id, "codex", "agent_quota_exhausted")
+        self.assertEqual(reads, [])
 
     async def test_an_action_after_an_in_place_edit_audits_again(self):
         # Catches: the reuse between an action's reads hiding an edit made
@@ -459,6 +505,36 @@ class SlowDisplayReadTests(unittest.IsolatedAsyncioTestCase):
             self.record(room_id, "warning", code="fictional_test_warning")
             await self.service.list_rooms()
             self.assertEqual(self.projections, listed + 1)
+
+    async def test_the_room_list_reuses_its_rows_from_a_much_lower_cost_than_a_room_read(self):
+        # Catches: the list projecting every working room on every 3 s poll for
+        # six fields (more than half of a working service's loop, 2026-12-11);
+        # and the lower bar leaking to the room's own state, which a short room
+        # must still read afresh.
+        from local_agent_coordinator import room_service
+        self.assertEqual((room_service._LISTED_REUSE_MIN_COST, room_service._DISPLAY_REUSE_MIN_COST), (0.02, 0.15))
+        room_id = await self.stopped_room()
+        self.count_projections()
+        with patch("local_agent_coordinator.room_service._LISTED_REUSE_MIN_COST", 0):
+            first = await self.service.list_rooms()
+            listed = self.projections
+            self.assertGreaterEqual(listed, 1)
+            self.assertEqual(await self.service.list_rooms(), first)
+            self.assertEqual(self.projections, listed)
+            await self.service.read_room_state(room_id)
+            await self.service.read_room_state(room_id)
+            self.assertEqual(self.projections, listed + 2)
+            # Anything recorded in the room is listed at once.
+            self.record(room_id, "warning", code="fictional_test_warning")
+            await self.service.list_rooms()
+            self.assertEqual(self.projections, 2 * listed + 2)
+        # A row that was quick to compute is computed again.
+        self.service.display_changed()
+        with patch("local_agent_coordinator.room_service._LISTED_REUSE_MIN_COST", 60):
+            before = self.projections
+            await self.service.list_rooms()
+            await self.service.list_rooms()
+            self.assertEqual(self.projections, before + 2 * listed)
 
     async def test_a_slow_tree_walk_is_not_repeated_on_every_poll(self):
         # Catches: the reuse key itself statting every file each partner holds

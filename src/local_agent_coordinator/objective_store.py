@@ -40,6 +40,9 @@ class ObjectiveStore:
         )""")
         if "objective_id" not in {row[1] for row in db.execute("PRAGMA table_info(team_runs)")}:
             db.execute("ALTER TABLE team_runs ADD COLUMN objective_id TEXT REFERENCES objectives(id)")
+        # The column sits behind each run's stored snapshot, so every lookup by
+        # objective walked those snapshots; the index answers it without them.
+        db.execute("CREATE INDEX IF NOT EXISTS team_runs_objective ON team_runs(objective_id,number)")
         if "baseline_json" not in {row[1] for row in db.execute("PRAGMA table_info(objectives)")}:
             db.execute("ALTER TABLE objectives ADD COLUMN baseline_json TEXT")
         if "user_decision_json" not in {row[1] for row in db.execute("PRAGMA table_info(objectives)")}:

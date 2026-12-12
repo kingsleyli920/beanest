@@ -82,6 +82,10 @@ def checked_id(value: object) -> str:
 _DISCARDABLE_PREPARATION = frozenset({"message", "native_recovery", "run"})
 
 
+_LATER_FROM_SENDER = ("SELECT max(seq) FROM events NOT INDEXED WHERE seq>? "
+                      "AND json_extract(value_json,'$.sender')=?")
+
+
 class RoomStore:
     def __init__(self, path: Path, *, clock=time.time, agents: dict[str, str] | None = None,
                  agent_adapters=None, agent_bean_styles=None):
@@ -112,6 +116,13 @@ class RoomStore:
         # Bumped by every event that is not a call's progress stream; display reads
         # reuse their last answer while a room's count stands (see RoomService._display_read).
         self.structural_versions = {}
+        # Bumped by every committed transaction that changed a row; a reader that
+        # took a snapshot can tell from it that the same snapshot still holds.
+        self.write_generation = 0
+        # The highest event each room's search for held messages has covered.
+        self._held_scanned = {}
+        # The newest event each partner is known to have sent (see _latest_from).
+        self._latest_sent = {}
         self._timelines_lock = threading.Lock()
         self._kind_events = OrderedDict()
         if not Path(path).is_absolute():
@@ -363,7 +374,10 @@ class RoomStore:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
             if write:
+                changed = db.total_changes
                 db.commit()
+                if changed:
+                    self.write_generation += 1
         except sqlite3.Error:
             if db is not None and db.in_transaction:
                 db.rollback()
@@ -4898,10 +4912,16 @@ class RoomStore:
                 return []
             marker = db.execute("SELECT max(seq) FROM events WHERE room_id=? "
                                 "AND json_extract(value_json,'$.kind')='held_messages_delivered'", (room_id,)).fetchone()[0] or 0
+            # Called every two seconds for every room. Events are only ever added,
+            # so messages already searched are not parsed again: a room that had
+            # never held one re-read every message it holds on each call.
+            top = db.execute("SELECT COALESCE(max(seq),0) FROM events WHERE room_id=?", (room_id,)).fetchone()[0]
             held = [(row["seq"], json.loads(row["value_json"])) for row in db.execute(
                 "SELECT seq,value_json FROM events WHERE room_id=? AND seq>? AND json_extract(value_json,'$.kind')='message' "
-                "AND json_extract(value_json,'$.held')=1 ORDER BY seq", (room_id, marker))]
+                "AND json_extract(value_json,'$.held')=1 ORDER BY seq",
+                (room_id, max(marker, self._held_scanned.get(room_id, 0))))]
             if not held:
+                self._held_scanned[room_id] = top
                 return []
             continuation = json.loads(objective["continuation_json"] or "{}")
             continuation["user_messages_while_stopped"] = (continuation.get("user_messages_while_stopped") or []) + [
@@ -5243,6 +5263,15 @@ class RoomStore:
                              "JOIN rooms a ON a.id=h.room_id JOIN team_runs r ON r.room_id=h.room_id "
                              "WHERE h.room_id=? AND a.mode='native_project' ORDER BY r.number LIMIT 1",
                              (room_id,)).fetchone()
+        # A room continued a hundred times has a chain a hundred long, and every
+        # poll walks it: the room's runs and objectives are read once, not
+        # three queries a link.
+        runs, first_run = {}, {}
+        for row in db.execute("SELECT id,objective_id,number FROM team_runs WHERE room_id=?", (room_id,)):
+            runs[row["id"]] = row
+            if row["objective_id"] not in first_run or row["number"] < first_run[row["objective_id"]]:
+                first_run[row["objective_id"]] = row["number"]
+        objectives = {row["id"]: row for row in db.execute("SELECT * FROM objectives WHERE room_id=?", (room_id,))}
         while objective["continuation_json"]:
             try:
                 continuation = json.loads(objective["continuation_json"])
@@ -5265,17 +5294,16 @@ class RoomStore:
                 # The registered initial native handoff is a boundary, not a
                 # license to inherit another room. Its source may be deleted.
                 return sources
-            source = db.execute("SELECT r.objective_id,r.number,r.room_id,o.room_id AS objective_room "
-                                "FROM team_runs r JOIN objectives o ON o.id=r.objective_id WHERE r.id=?",
-                                (source_run,)).fetchone()
-            first = db.execute("SELECT min(number) FROM team_runs WHERE room_id=? AND objective_id=?",
-                               (room_id, objective["id"])).fetchone()[0]
-            if (source is None or source["room_id"] != room_id or source["objective_room"] != room_id
+            # A run of another room, or one whose objective is another room's,
+            # is in neither map.
+            source = runs.get(source_run)
+            first = first_run.get(objective["id"])
+            if (source is None or source["objective_id"] not in objectives
                     or source["objective_id"] in seen or first is None or source["number"] >= first):
                 return own
             seen.add(source["objective_id"])
             sources.append((source["objective_id"], source["number"]))
-            objective = db.execute("SELECT * FROM objectives WHERE id=?", (source["objective_id"],)).fetchone()
+            objective = objectives[source["objective_id"]]
         return sources
 
     def objective_deliveries(self, room_id):
@@ -5289,11 +5317,19 @@ class RoomStore:
             files = {}
             # Strictly decreasing source-run cutoffs make this oldest-first.
             # Keep SQL depth independent of the number of explicit recoveries.
+            # One read for the whole chain, in the order each objective's own query gave.
+            delivered = {}
+            for task in db.execute("SELECT s.*,r.artifact_revision AS run_revision,r.artifact_digest AS run_digest,"
+                                   "r.objective_id AS run_objective,r.number AS run_number "
+                                   "FROM shared_tasks s JOIN team_runs r ON r.id=s.run_id "
+                                   "WHERE s.room_id=? AND r.room_id=? "
+                                   "AND s.status IN ('accepted','self_checked') AND s.inherited_from_run IS NULL "
+                                   "ORDER BY r.number,s.rowid", (room_id, room_id)):
+                delivered.setdefault(task["run_objective"], []).append(task)
             for objective_id, cutoff in reversed(sources):
-                for task in db.execute("SELECT s.*,r.artifact_revision AS run_revision,r.artifact_digest AS run_digest FROM shared_tasks s JOIN team_runs r ON r.id=s.run_id "
-                                       "WHERE s.room_id=? AND r.room_id=? AND r.objective_id=? AND r.number<=? "
-                                       "AND s.status IN ('accepted','self_checked') AND s.inherited_from_run IS NULL "
-                                       "ORDER BY r.number,s.rowid", (room_id, room_id, objective_id, cutoff)):
+                for task in delivered.get(objective_id, ()):
+                    if task["run_number"] > cutoff:
+                        continue
                     for file in json.loads(task["result_files_json"] or "[]"):
                         files[file["path"]] = {"path": file["path"], "sha256": file["sha256"],
                                                 "run_id": task["run_id"], "task_id": task["id"],
@@ -5379,16 +5415,27 @@ class RoomStore:
         team = self._team.team(db, room_id)
         if team is None:
             return False
-        claimed = {json.loads(row[0])["job_id"] for row in db.execute(
-            "SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed'", (room_id,))}
-        clean = {json.loads(row[0])["job_id"]: json.loads(row[0]).get("cleanup_confirmed") is True
-                 for row in db.execute("SELECT value_json FROM events WHERE room_id=? "
-                                       "AND json_extract(value_json,'$.kind')='job_cleanup' ORDER BY seq", (room_id,))}
-        return all(job["status"] not in {"queued", "working"} and (job["id"] not in claimed or clean.get(job["id"]) is True)
-                   for job in db.execute("SELECT j.id,j.status FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE t.run_id=?",
-                                         (team["current_run_id"],)))
+        # Only the current run's jobs are judged, so only their events are read
+        # (by the job index). Decoding every claim and cleanup the room ever
+        # recorded cost a long room a tenth of a second, three times a read.
+        for job in db.execute("SELECT j.id,j.status FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE t.run_id=?",
+                              (team["current_run_id"],)).fetchall():
+            if job["status"] in {"queued", "working"}:
+                return False
+            claimed, clean = False, None
+            for row in db.execute("SELECT value_json FROM events WHERE json_extract(value_json,'$.job_id')=? "
+                                  "AND room_id=? AND json_extract(value_json,'$.kind') IN ('job_claimed','job_cleanup') "
+                                  "ORDER BY seq", (job["id"], room_id)):
+                event = json.loads(row[0])
+                if event.get("kind") == "job_claimed":
+                    claimed = True
+                elif event.get("kind") == "job_cleanup":
+                    clean = event.get("cleanup_confirmed") is True
+            if claimed and clean is not True:
+                return False
+        return True
 
-    def finish_quota_job(self, job_id, code="subscription_limit_reached", *, peer_required=False):
+    def finish_quota_job(self, job_id, code="subscription_limit_reached", *, peer_required=False, message=""):
         """Record a precise provider refusal; retire only after cleanup proof.
 
         A refusal the caller retires a partner for is not a question of quota,
@@ -5407,6 +5454,10 @@ class RoomStore:
             db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?", (code, job_id))
             db.execute("UPDATE members SET status='needs_user',current_task=NULL WHERE room_id=? AND provider=?",
                        (job["room_id"], job["provider"]))
+            if message:
+                # What the provider said when it refused, as the partner's own message.
+                self._event(db, job["room_id"], "message", sender=job["provider"], recipient="all",
+                            text=message, job_id=job_id)
             self._event(db, job["room_id"], "job_finished", sender=job["provider"], job_id=job_id,
                         status="failed", error=code)
             return True
@@ -6491,6 +6542,38 @@ class RoomStore:
                 rooms.append(room)
             return {"rooms": rooms}
 
+    def _latest_from(self, db, provider):
+        """The newest event a partner sent, as its stored row, or None.
+
+        Events are only added, so once found it is looked for among later
+        events only: walking the index over everything a partner ever sent
+        (tens of thousands of entries) took 5 ms a partner on every poll.
+        The remembered event is read again each time; if it is gone or no
+        longer this partner's (a room deleted, history repaired), the search
+        starts over.
+        """
+        known, row = self._latest_sent.get(provider), None
+        top = db.execute("SELECT COALESCE(max(seq),0) FROM events").fetchone()[0]
+        if known is not None:
+            known, searched = known
+            # NOT INDEXED: by position, the few events since the last look (a
+            # partner silent for days is not searched for from its last event
+            # each time). Left to choose, the planner walks the sender index
+            # over all the partner ever sent.
+            seq = db.execute(_LATER_FROM_SENDER, (searched, provider)).fetchone()[0] or known
+            row = db.execute("SELECT seq,value_json FROM events WHERE seq=? AND json_extract(value_json,'$.sender')=?",
+                             (seq, provider)).fetchone()
+        if row is None:
+            # max(seq) is read from the sender index alone; ORDER BY seq here
+            # sorted every event the partner ever sent.
+            row = db.execute("SELECT seq,value_json FROM events WHERE seq=(SELECT max(seq) FROM events "
+                             "WHERE json_extract(value_json,'$.sender')=?)", (provider,)).fetchone()
+        if row is None:
+            self._latest_sent.pop(provider, None)
+            return None
+        self._latest_sent[provider] = (row["seq"], top)
+        return (row["value_json"],)
+
     def monitor(self, provider):
         """Observe only tasks and usage registered by this coordinator."""
         with self._connection() as db:
@@ -6503,9 +6586,7 @@ class RoomStore:
                                      (provider,)).fetchall())
             sessions = db.execute("SELECT COUNT(*) FROM members WHERE provider=? AND session_id IS NOT NULL",
                                   (provider,)).fetchone()[0]
-            activity = db.execute(
-                "SELECT value_json FROM events WHERE json_extract(value_json,'$.sender')=? ORDER BY seq DESC LIMIT 1",
-                (provider,)).fetchone()
+            activity = self._latest_from(db, provider)
             usage = db.execute(
                 "SELECT value_json FROM events WHERE json_extract(value_json,'$.sender')=? "
                 "AND json_extract(value_json,'$.kind')='usage' ORDER BY seq DESC LIMIT 1", (provider,)).fetchone()
@@ -6568,9 +6649,15 @@ class RoomStore:
         events = ({"seq": row["seq"], **json.loads(row["value_json"])} for row in rows)
         return [event for event in events if event.get("kind") in kinds]
 
-    def _timeline(self, db, room_id):
+    def _timeline(self, db, room_id, *, shared=False):
         """This transaction's events for a room, decoding only rows newer than
-        the cached ones. Each caller gets its own list of shallow copies."""
+        the cached ones. Each caller gets its own list of shallow copies.
+
+        shared=True is for a display read that only looks: it gets its own
+        list of the cached events themselves, and must change none of them.
+        Copying every event of a long room (156,000 in one real room) for each
+        rebuild of what the window shows cost a fifth of a second and the
+        garbage collection that follows."""
         through = db.execute("SELECT MAX(seq) FROM events WHERE room_id=?", (room_id,)).fetchone()[0] or 0
         # The service only appends events. A rewrite by anything else (a
         # migration, a manual repair, a test forging history) bumps this
@@ -6613,11 +6700,32 @@ class RoomStore:
                 "SELECT seq,value_json FROM events WHERE room_id=? AND seq<=? ORDER BY seq", (room_id, through))]
             if decoded != visible:
                 raise AssertionError("cached room events differ from the stored events")
-        return [dict(event) for event in visible]
+        return visible if shared else [dict(event) for event in visible]
 
-    def snapshot(self, room_id, *, events=True):
+    def watch(self, room_id):
+        """What the 2 s watchdog needs of a room, without the rest of its
+        snapshot: a long room's (1,700 calls) took 65 ms to read, every 2 s,
+        for the whole of every call. `busy` is the snapshot's own test (a job
+        or a run queued or working); room, team, objective and budget are the
+        snapshot's values; jobs are only those late cleanup can act on."""
+        with self._connection() as db:
+            row = self._room(db, room_id)
+            busy = bool(db.execute(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE room_id=? AND status IN ('queued','working')) "
+                "OR EXISTS(SELECT 1 FROM executions WHERE room_id=? AND status IN ('queued','working'))",
+                (row["id"], row["id"])).fetchone()[0])
+            jobs = [dict(job) for job in db.execute(
+                "SELECT id,provider,status,error FROM jobs WHERE room_id=? "
+                "AND status IN ('unknown','interrupted','cancelled') ORDER BY rowid", (row["id"],))]
+            return {"room": {key: row[key] for key in ("id", "status", "mode", "lifecycle_state")}, "busy": busy,
+                    "jobs": jobs, "team": self._team.snapshot(db, row["id"]),
+                    "objective": self._team.objectives.snapshot(db, row["id"]),
+                    "budget": {"deadline": public_deadline(row["deadline"])}}
+
+    def snapshot(self, room_id, *, events=True, shared_events=False):
         """events=False leaves out the timeline, the bulk of a long room's
-        snapshot, for readers such as the room list that never look at it."""
+        snapshot, for readers such as the room list that never look at it.
+        shared_events=True: see _timeline; display reads only."""
         with self._connection() as db:
             row = self._room(db, room_id)
             room = {key: row[key] for key in ("id", "goal", "status", "created_at", "updated_at", "mode", "project_id", "work_mode", "lifecycle_state")}
@@ -6647,7 +6755,7 @@ class RoomStore:
             members, parallel_sessions = self._describe_parallel_work(db, row["id"], members)
             timeline = None
             if events:
-                timeline = self._timeline(db, row["id"])
+                timeline = self._timeline(db, row["id"], shared=shared_events)
                 partner_inspections = {event["job_id"] for event in timeline if event["kind"] == "partner_handoff_inspection"}
             else:
                 partner_inspections = {item[0] for item in db.execute(

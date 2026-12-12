@@ -1215,6 +1215,23 @@ time.sleep(60)
             result = await native.invoke_native('codex', 'hello', self.root)
         self.assertEqual(result['failure_code'], 'protocol_turn_incomplete')
 
+    async def test_a_running_call_is_tracked_through_its_process_watch(self):
+        # Catches: the tracker starting ps ten times a second again instead of
+        # asking its watch (a quarter of a core for every call at work).
+        looks = []
+        table = native._ProcessWatch.table
+
+        def counted(watch):
+            looks.append(watch)
+            return table(watch)
+
+        with self.make_stub(codex_events(), before='time.sleep(1)'), \
+                patch.object(native._ProcessWatch, 'table', autospec=True, side_effect=counted):
+            result = await native.invoke_native('codex', 'hello', self.root)
+        self.assertEqual((result['status'], result['cleanup_confirmed']), ('completed', True))
+        self.assertGreaterEqual(len(looks), 4)
+        self.assertEqual(len(set(map(id, looks))), 1)  # One watch for the whole call: it remembers its last look with ps.
+
     async def test_cleanup_waits_for_a_slow_child_to_exit(self):
         # Catches a child that needs a moment to die after SIGKILL (an MCP server on a busy machine) being
         # reported as alive, which used to stop the whole room.

@@ -143,7 +143,7 @@ class NativeLogin:
 
     async def _supervise(self, argv, consume, *, seconds=None):
         """Run one child to its end and report how it ended, always cleaning it up."""
-        from .native_adapters import _cleanup, _processes, _remember, _settle_cleanup
+        from .native_adapters import _ProcessWatch, _cleanup, _processes, _remember, _settle_cleanup
         process, owned, readers = None, {}, []
         outcome = {"code": None, "cancelled": False, "clean": True, "error": False, "timed_out": False}
         deadline = None if seconds is None else time.monotonic() + seconds
@@ -155,8 +155,9 @@ class NativeLogin:
                 stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=65536)
             _remember(process.pid, owned, await asyncio.to_thread(_processes))
             readers = [asyncio.create_task(consume(stream)) for stream in (process.stdout, process.stderr)]
+            watch = _ProcessWatch()
             while process.returncode is None and not outcome["timed_out"]:
-                _remember(process.pid, owned, await asyncio.to_thread(_processes))
+                _remember(process.pid, owned, await asyncio.to_thread(watch.table))
                 try:
                     await asyncio.wait_for(asyncio.shield(process.wait()), .2)
                 except asyncio.TimeoutError:

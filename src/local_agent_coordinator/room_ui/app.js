@@ -2154,6 +2154,9 @@ function memberCard(id, descriptor = {}, open = false) {
   const parallel = element('ul', '', 'member-parallel'); parallel.id = `parallel-${id}`; parallel.hidden = true;
   const publicProgress = element('div', '', 'member-public-progress'); publicProgress.id = `public-progress-${id}`;
   const availability = element('p', '', 'member-availability'); availability.id = `availability-${id}`;
+  // A reached spending cap is the user's own number: the way to change it sits right where the card says so.
+  const capEdit = element('button', t("改上限"), 'quiet-button member-cap-edit'); capEdit.type = 'button'; capEdit.id = `cap-edit-${id}`; capEdit.hidden = true;
+  capEdit.addEventListener('click', () => { openManager('partners', capEdit); beginApiEdit(state.partners.find((entry) => entry.id === id)); });
   const usageSummary = element('p', '', 'usage-summary'); usageSummary.id = `usage-summary-${id}`;
   const details = element('details', '', 'member-details');
   const session = element('p', '', 'session-id'); session.id = `session-${id}`;
@@ -2163,7 +2166,7 @@ function memberCard(id, descriptor = {}, open = false) {
     element('p', t("本任务的供应商用量快照，与账号订阅额度分开。"), 'detail-caption'), fields, configurationHistory);
   const quota = element('div', '', 'member-quota'); quota.id = `member-quota-${id}`;
   const workload = element('p', '', 'member-workload'); workload.id = `member-workload-${id}`;
-  body.append(doing, element('p', t("当前任务"), 'member-caption'), task, parallel, publicProgress, availability, quota, model, workload, usageSummary, details, accountFooter(id));
+  body.append(doing, element('p', t("当前任务"), 'member-caption'), task, parallel, publicProgress, availability, capEdit, quota, model, workload, usageSummary, details, accountFooter(id));
   card.append(row, body);
   return card;
 }
@@ -5921,6 +5924,7 @@ function renderMembers(snapshot) {
     $(`availability-${provider}`).textContent = line ? line.text : '';
     $(`availability-${provider}`).classList.toggle('blocked', line?.tone === 'ask');
     $(`availability-${provider}`).classList.toggle('waiting', line?.tone === 'wait');
+    $(`cap-edit-${provider}`).hidden = !(availability.blocked && availability.value?.reason === 'spend_cap_reached');
     $(`account-email-${provider}`).textContent = memberLoginCaption(account, provider);
     updateAccountFooter($(`provider-account-${provider}`), provider);
     const hasJobs = snapshot?.jobs?.some((job) => job.provider === provider);

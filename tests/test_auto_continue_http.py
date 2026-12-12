@@ -311,3 +311,37 @@ class AccountRefusalTests(unittest.TestCase):
                              and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
         self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in final['events']), 1)
         self.assertEqual(final['objective']['status'], 'complete', final['team'])
+
+
+class CleanAccountRefusalFixture(AccountRefusalFixture):
+    """The same refusal as the real room recorded it on 2026-12-11: the 403
+    came back before any tool ran, and the process was cleaned up."""
+    async def invoke(self, agent, prompt, cwd, session_id=None, **options):
+        result = await super().invoke(agent, prompt, cwd, session_id=session_id, **options)
+        if result.get('provider_said') == SAID:
+            result['cleanup_confirmed'] = True
+            result['native_execution'].update(tool_calls=0, tool_results=0, side_effects_possible=False,
+                                              cleanup_confirmed=True)
+        return result
+
+
+class AccountRefusalLeavesPeersWorkingTests(unittest.TestCase):
+    def test_one_partners_refused_account_does_not_stop_the_others(self):
+        # Catches: Kimi's expired subscription answering 403 to its first call
+        # and the host stopping the whole objective, interrupting Codex in the
+        # middle of its own work (real room, 2026-12-11).
+        fixture = CleanAccountRefusalFixture({'native_case': 'nonzero'}, bad_phase='work', repeated=True)
+        self.addCleanup(fixture.close)
+        fixture.release_peer.set()
+        fixture.create()
+        value = fixture.wait(lambda value: value['objective']['status'] != 'running'
+                             and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
+        refused = fixture.results[-1] if fixture.results[-1]['result'].get('provider_said') == SAID else next(
+            item for item in fixture.results if item['result'].get('provider_said') == SAID)
+        retired = [(event['provider'], event['code']) for event in value['events'] if event['kind'] == 'partner_retired']
+        self.assertEqual(retired, [('kimi', 'native_preflight_failed')])
+        self.assertEqual([event['code'] for event in value['events'] if event['kind'] == 'objective_stopped'], [])
+        self.assertEqual(value['objective']['status'], 'complete', value['team'])
+        said = [(event['sender'], event.get('job_id')) for event in value['events']
+                if event['kind'] == 'message' and event.get('text') == SAID]
+        self.assertEqual(said, [('kimi', refused['job_id'])])

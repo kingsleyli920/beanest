@@ -20,6 +20,7 @@ import sys
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -861,6 +862,123 @@ _LIBPROC = _libproc()
 _PROC_PIDTASKINFO, _TASKINFO_SIZE = 4, 96  # struct proc_taskinfo: six uint64 then twelve int32
 
 
+_DAYS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+_WATCH_PS_SECONDS = 2
+_WATCH_LOCK = threading.Lock()
+_WATCH_TRUSTED = None  # Whether the system's own table has been seen to agree with ps.
+
+
+def _libc():
+    if sys.platform != 'darwin':
+        return None
+    import ctypes
+    import ctypes.util
+    try:
+        library = ctypes.CDLL(ctypes.util.find_library('c') or '/usr/lib/libSystem.B.dylib')
+        library.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                                   ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        library.sysctl.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    return library
+
+
+_LIBC = _libc()
+_KINFO_PROC_SIZE = 648  # struct kinfo_proc on 64-bit macOS
+
+
+def _processes_without_ps():
+    """_processes() asked of the system directly, in one call; None where that cannot be done.
+
+    The same parent, group and start time as ps prints them, so an identity
+    recorded from one table is recognized in the other. One call for the whole
+    table: asking process by process took and gave back the interpreter lock
+    tens of thousands of times a second with four calls at work.
+    """
+    if _LIBC is None:
+        return None
+    import ctypes
+    import struct
+    try:
+        name = (ctypes.c_int * 3)(1, 14, 0)  # CTL_KERN, KERN_PROC, KERN_PROC_ALL
+        size = ctypes.c_size_t(0)
+        if _LIBC.sysctl(name, 3, None, ctypes.byref(size), None, 0):
+            return None
+        buffer = ctypes.create_string_buffer(size.value + 64 * _KINFO_PROC_SIZE)  # Room for what starts meanwhile.
+        size = ctypes.c_size_t(len(buffer))
+        if _LIBC.sysctl(name, 3, buffer, ctypes.byref(size), None, 0):
+            return None
+    except (AttributeError, OSError, ValueError):
+        return None
+    data = buffer.raw[:size.value]
+    if not data or len(data) % _KINFO_PROC_SIZE:
+        return None
+    # ps reads the system's time zone each time it starts; this process read it when it started.
+    time.tzset()
+    result, texts = {}, {}
+    for offset in range(0, len(data), _KINFO_PROC_SIZE):
+        started = struct.unpack_from('q', data, offset)[0]
+        pid = struct.unpack_from('i', data, offset + 40)[0]
+        parent, group = struct.unpack_from('ii', data, offset + 560)
+        if pid <= 0:
+            continue  # The kernel itself, which ps leaves out.
+        text = texts.get(started)
+        if text is None:
+            text = texts[started] = _started_text(started)
+        result[pid] = (parent, group, text, 'Z' if data[offset + 36] == 5 else 'S')
+    return result
+
+
+def _started_text(epoch):
+    """A start time as _processes() keeps the one ps prints: 'Mon Jan 5 03:04:05 2026'."""
+    at = time.localtime(epoch)
+    return '%s %s %d %02d:%02d:%02d %d' % (
+        _DAYS[at.tm_wday], _MONTHS[at.tm_mon - 1], at.tm_mday, at.tm_hour, at.tm_min, at.tm_sec, at.tm_year)
+
+
+def _without_ps_agrees():
+    """Compare the direct table with ps once: it is used only where every process in both is the same in both."""
+    global _WATCH_TRUSTED
+    with _WATCH_LOCK:
+        if _WATCH_TRUSTED is None:
+            agreed = False
+            for _attempt in range(2):  # A process that ended between the two reads is not a disagreement.
+                direct, printed = _processes_without_ps(), _processes()
+                if direct is None:
+                    break
+                common = direct.keys() & printed.keys()
+                if os.getpid() in common and all(direct[pid][:3] == printed[pid][:3] for pid in common):
+                    agreed = True
+                    break
+            _WATCH_TRUSTED = agreed
+        return _WATCH_TRUSTED
+
+
+class _ProcessWatch:
+    """The process table for one call's tracker.
+
+    The tracker asks ten times a second for as long as a call runs, to catch a
+    child before its parent exits. Starting ps each time cost a quarter of a
+    core for every call at work (a real machine of 1,100 processes, 2026-12-11).
+    Between looks with ps, at the start and every two seconds, it reads the
+    system's own table. Cleanup always uses ps.
+    """
+
+    def __init__(self):
+        self._printed = None
+
+    def table(self):
+        now = time.monotonic()
+        if self._printed is not None and now - self._printed < _WATCH_PS_SECONDS and _without_ps_agrees():
+            table = _processes_without_ps()
+            if table is not None:
+                return table
+        table = _processes()
+        self._printed = now
+        return table
+
+
 def _times_run(pid):
     """How many times a process has run: its context switches and system calls, or None if unknown.
 
@@ -1700,8 +1818,9 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                 process.stdin.close()
 
         async def track():
+            watch = _ProcessWatch()
             while process.returncode is None:
-                _remember(process.pid, owned, await asyncio.to_thread(_processes))
+                _remember(process.pid, owned, await asyncio.to_thread(watch.table))
                 await asyncio.sleep(0.1)
 
         async def watch_tools():

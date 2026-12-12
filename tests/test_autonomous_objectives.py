@@ -528,6 +528,67 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
         self.assertEqual(sum(event["kind"] == "quota_wait_resumed" for event in final["events"]), 1)
 
+    async def everyone_reads_spent(self, reason):
+        """A stopped room where every partner's quota reads as spent. Returns
+        the room and a switch for whether the providers really refuse."""
+        refusing = {"on": True}
+        manager = PartnerManager(self.root / "partners", default_registry(), startup_discovery=False)
+        real_get = manager.get
+        manager.get = lambda provider: {**real_get(provider),
+            "availability": {"state": "blocked", "reason": reason, "selectable": False}}
+        manager.refresh_availability = AsyncMock()
+        original = self.handler
+        def handler(agent, context):
+            if context["job"]["job_phase"] == "work" and refusing["on"]:
+                return {"adapter_failure": "subscription_limit_reached"}
+            return original(agent, context)
+        created = await self.create()
+        self.fake.handler = handler
+        await self.settle()
+        room = created["room"]["id"]
+        stopped = await self.service.read_room(room)
+        self.assertEqual(stopped["team"]["stop_reason"], "all_partners_quota_exhausted")
+        self.service.partner_manager = manager
+        return room, refusing
+
+    async def test_the_users_own_continue_goes_out_though_every_quota_reads_spent(self):
+        # Catches: the host turning the user's own 继续 away because every
+        # partner's usage read as spent, so no provider was asked and the
+        # user had no way to get the work handed out.
+        room, refusing = await self.everyone_reads_spent("subscription_limit_reached")
+        calls = len(self.fake.calls)
+        # What the host starts by itself still waits for the readings.
+        for _ in range(3):
+            self.now += 301
+            await self.service.expire_tasks()
+            for wait in list(self.service._quota_waits.values()):
+                await wait["task"]
+            await self.settle()
+        self.assertEqual(len(self.fake.calls), calls)
+        refusing["on"] = False   # the provider would in fact answer; the reading has not caught up
+        before = await self.service.read_room(room)
+        self.assertTrue(before["continuation"]["can_send"], before["continuation"])
+        await self.service.send_message(room, "继续", "all", "user-continue-1",
+                                        intent="continue", binding=before["continuation"]["binding"])
+        await self.settle()
+        final = await self.service.read_room(room)
+        self.assertGreater(len(self.fake.calls), calls)
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+
+    async def test_the_users_continue_does_not_spend_past_a_spending_cap(self):
+        # Catches: the rule above also waving partners through a spending cap
+        # the user set themselves.
+        room, refusing = await self.everyone_reads_spent("spend_cap_reached")
+        refusing["on"] = False
+        calls = len(self.fake.calls)
+        before = await self.service.read_room(room)
+        with self.assertRaises(RoomError) as caught:
+            await self.service.send_message(room, "继续", "all", "user-continue-1",
+                                            intent="continue", binding=before["continuation"]["binding"])
+        self.assertEqual(caught.exception.code, "all_partners_quota_exhausted")
+        await self.settle()
+        self.assertEqual(len(self.fake.calls), calls)
+
     async def test_a_refusal_while_usage_shows_room_waits_for_that_window_to_reset(self):
         # Catches: Kimi refused for quota with 4% of its window shown left, and
         # the quota wait took that reading as quota back: it restarted the room

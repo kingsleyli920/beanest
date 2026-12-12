@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -92,6 +93,17 @@ def rate_limited_cleanly(result):
             and observation.get("tool_calls") == 0 and observation.get("side_effects_possible") is False)
 
 
+def account_refused_cleanly(result):
+    """The partner's own account turned the call away (its login or subscription
+    answered 401/403) before any tool ran: nothing changed, and the same call
+    gets the same answer until the user fixes that account."""
+    observation = result.get("native_execution") if isinstance(result, dict) else None
+    return (isinstance(observation, dict) and result.get("failure_code") == "native_provider_error"
+            and (observation.get("failure_diagnostic") or {}).get("reason") == "provider_auth_error"
+            and result.get("cleanup_confirmed") is True and observation.get("cleanup_confirmed") is True
+            and observation.get("tool_calls") == 0 and observation.get("side_effects_possible") is False)
+
+
 def _visible(text: str) -> str:
     return _SECRET.sub("[redacted]", text)
 
@@ -169,10 +181,17 @@ _RECOVERY_DISPLAY_MAX_SECONDS = 300
 _ACTION_AUDIT_SECONDS = 60
 # How long a partner the user addressed is handed work whatever its usage reads.
 _USER_NAMED_SECONDS = 120
+# Set while the host continues a room by itself (an automatic continue, a
+# quota wait ending). What only the user's own word may do checks it.
+_BY_HOST = contextvars.ContextVar("beanest_by_host", default=False)
 # A display read is reused only when computing it took at least this long, so a
 # short room always reads afresh; then for ten times what it took, within these
 # bounds, so that reading one room costs the shared loop about a tenth of its time.
 _DISPLAY_REUSE_MIN_COST = 0.15
+# The room list asks for every room on every poll (3 s) and shows six fields of
+# each, so its rows are reused from a much lower cost: two working rooms at
+# 37 ms each were more than half of what a working service's loop did (2026-12-11).
+_LISTED_REUSE_MIN_COST = 0.02
 _DISPLAY_REUSE_MIN_SECONDS = 10
 _DISPLAY_REUSE_MAX_SECONDS = 30
 
@@ -1090,15 +1109,27 @@ class RoomService(RoomPromptMixin):
             await self.partner_manager.refresh_availability(members)
         for identifier in members:
             availability = self.partner_manager.get(identifier)["availability"]
-            # The user addressed this partner: its own call answers, not this
-            # host. A spending cap is the user's own earlier word about their
-            # money, so naming the partner does not spend past it.
-            if (self._user_named.get(identifier, 0) > time.monotonic()
-                    and availability["reason"] not in {"spend_cap_reached", "api_spend_state_corrupt"}):
+            if self._user_named_now(identifier, availability):
                 continue
             if availability["state"] == "blocked":
                 raise RoomError("agent_quota_unconfirmed" if availability["reason"] == "account_identity_unknown"
                                 else "agent_quota_exhausted")
+
+    def _user_named_now(self, identifier, availability):
+        """The user addressed this partner: its own call answers, not this
+        host. A spending cap is the user's own earlier word about their
+        money, so naming the partner does not spend past it."""
+        return (self._user_named.get(partner_of(identifier), 0) > time.monotonic()
+                and availability["reason"] not in {"spend_cap_reached", "api_spend_state_corrupt"})
+
+    def _held_by_reading(self, identifier):
+        """Whether what this host reads of a partner's quota or login keeps work from it."""
+        if self.partner_manager is None:
+            return False
+        availability = self.partner_manager.get(identifier)["availability"]
+        if self._user_named_now(identifier, availability):
+            return False
+        return availability["state"] == "blocked" or availability.get("selectable") is False
 
     async def add_partner(self, **profile):
         self._available()
@@ -1629,7 +1660,8 @@ class RoomService(RoomPromptMixin):
     def _snapshot(self, room_id, *, list_view=False, poll=False, metadata_only=False):
         """poll=True only for display reads: can_recover_native may then come
         from _recovery_display's cached audit. Every action keeps poll=False."""
-        snapshot = self.store.snapshot(room_id, events=not list_view)
+        # A display read only looks at the events, so it shares the decoded ones.
+        snapshot = self.store.snapshot(room_id, events=not list_view, shared_events=poll and metadata_only)
         for workspace in snapshot["native_workspaces"]:
             workspace["workspace_id"] = workspace["provider"]
         snapshot["member_invitation"] = self._member_invitation(snapshot)
@@ -2003,7 +2035,7 @@ class RoomService(RoomPromptMixin):
         an audit can release resumes only through fresh-session native recovery."""
         return {"recover-native"} if continues_after_recovery_audit(code) else {"restart-objective", "recover-native"}
 
-    def _natural_continuation(self, snapshot, *, target="all"):
+    def _natural_continuation(self, snapshot, *, target="all", past_quota_wait=False):
         run, objective = snapshot.get("current_run"), snapshot.get("objective")
         if run is None:
             return None
@@ -2024,7 +2056,7 @@ class RoomService(RoomPromptMixin):
               # A handoff blocked for anything but quota will not move by
               # itself: the message must start the room, not wait behind it.
               and ((run.get("native_quota_handoff") or {}).get("state") != "blocked"
-                   or (run.get("native_quota_handoff") or {}).get("reason") in _HANDOFF_WAITS)):
+                   or (run.get("native_quota_handoff") or {}).get("reason") in _HANDOFF_WAITS and not past_quota_wait)):
             action = "handoff-message"
         elif run.get("native_recovery_kind") == "host_nonwork_permission" and not pending:
             action = "recover-native"
@@ -2249,15 +2281,23 @@ class RoomService(RoomPromptMixin):
                             or not self._recovered_quota_members(snapshot)):
                         raise RoomError(current["reassess_objective_reason"])
             # Resuming a paused wait only returns to the wait; it dispatches nothing.
+            reached = []
             resumes_wait = action == "resume" and self.store.paused_resume_status(room_id) in {"stopped", "interrupted", "needs_user"}
             if action in {"objective", "restart-objective", "directed-objective", "continue", "resume", "answer", "reassess-objective", "followup-objective"} \
                     and not resumes_wait:
                 policy = execution_policy or (snapshot.get("objective") or {}).get("execution_policy")
                 retired = {} if action in {"restart-objective", "followup-objective"} else (snapshot.get("objective") or {}).get("retired_partners", {})
                 dispatchable = set(self.store.dispatchable_member_ids(room_id))
-                quota_blocked = await self._guard_objective_availability([item["id"] for item in snapshot["members"]
-                    if item["id"] in dispatchable and (_request_identity is not None or item["id"] not in retired)
-                    and (action != "directed-objective" or item["id"] == _message_target)], policy)
+                everyone = [item["id"] for item in snapshot["members"] if item["id"] in dispatchable
+                            and (action != "directed-objective" or item["id"] == _message_target)]
+                try:
+                    quota_blocked = await self._guard_continue_availability(
+                        [member for member in everyone if _request_identity is not None or member not in retired], policy, True)
+                except RoomError as error:
+                    reached = self._user_word_reaches(error, everyone)
+                    if not reached:
+                        raise
+                    quota_blocked = await self._guard_continue_availability(reached, policy, True)
             else:
                 quota_blocked = []
             runtime_change = None
@@ -2307,7 +2347,8 @@ class RoomService(RoomPromptMixin):
             self.store.objective_action(room_id, action, request_id, parameters, binding=binding,
                                         policy=execution_policy, objective_id=objective_id, baseline=baseline, answer=text,
                                         user_message=user_message, request_identity=_request_identity,
-                                        quota_recovered=self._recovered_quota_members(snapshot) if _request_identity is not None else [],
+                                        quota_recovered=(self._quota_recovered(snapshot, reached) if _request_identity is not None
+                                                         else [member for member in reached if member in retired]),
                                         runtime_change=runtime_change, message_target=_message_target, scope_retry=scope_retry,
                                         retained_work=retained_work, waiting=action == "pause" and snapshot.get("stop_kind") in {"auto", "quota_wait"},
                                         message_source=_message_source)
@@ -2315,6 +2356,12 @@ class RoomService(RoomPromptMixin):
                 self._retire_quota(room_id, member, "agent_quota_exhausted")
             self._wake(room_id)
             return self._snapshot(room_id)
+
+    def _quota_recovered(self, snapshot, reached):
+        """Partners back in the run: those whose quota reads as back, and those
+        the user's word reached although theirs does not."""
+        retired = (snapshot.get("objective") or {}).get("retired_partners") or {}
+        return sorted(set(self._recovered_quota_members(snapshot)) | {member for member in reached if member in retired})
 
     def _continuation_seen(self, room_id, action, request_id, parameters, identity):
         if identity is not None:
@@ -2559,12 +2606,22 @@ class RoomService(RoomPromptMixin):
             # unreadable login for one of them cannot veto the remaining peers.
             # One whose quota is back counts: when every partner had run out,
             # it is the only one who can take the work.
-            availability_members = ([_message_target] if directed_followup else
-                [member["id"] for member in snapshot["members"]
-                 if (not quota_failure or member["id"] != quota_failure["provider"])
-                 and (member["id"] not in retired or member["id"] in quota_back)])
-            quota_blocked = await self._guard_continue_availability(
-                availability_members, snapshot["objective"]["execution_policy"], source == "user")
+            everyone = ([_message_target] if directed_followup else
+                        [member["id"] for member in snapshot["members"]
+                         if not quota_failure or member["id"] != quota_failure["provider"]])
+            try:
+                quota_blocked = await self._guard_continue_availability(
+                    [member for member in everyone if member not in retired or member in quota_back],
+                    snapshot["objective"]["execution_policy"], source == "user")
+            except RoomError as error:
+                # Nobody reads as able to work. The user's own continue still goes out.
+                reached = self._user_word_reaches(error, everyone) if source == "user" else []
+                if not reached:
+                    raise
+                quota_back = sorted(set(quota_back) | {provider for provider in out_of_quota if provider in reached})
+                quota_blocked = await self._guard_continue_availability(
+                    [member for member in everyone if member not in retired or member in quota_back],
+                    snapshot["objective"]["execution_policy"], True)
             if quota_failure:
                 quota_blocked = sorted(set(quota_blocked) | {quota_failure["provider"]})
             runtime_change = None
@@ -2806,12 +2863,10 @@ class RoomService(RoomPromptMixin):
         def available(provider):
             spec = self.registry.get(provider)
             member = next(item for item in _sessions(snapshot) if item["id"] == provider)
-            availability = self.partner_manager.get(provider)["availability"] if self.partner_manager is not None else None
             # Match ordinary dispatch: unknown is usable when selectable, not
             # a positive balance. A retained identity-bound block stays closed.
             return (spec is not None and spec.adapter in NATIVE_IDS and spec.adapter == member["adapter"]
-                    and provider not in (blocked or [])
-                    and (availability is None or availability["state"] != "blocked" and availability.get("selectable") is not False))
+                    and provider not in (blocked or []) and not self._held_by_reading(provider))
         for candidate in candidates:
             if available(candidate["provider"]):
                 receivers[candidate["job_id"]] = candidate["provider"]
@@ -2943,9 +2998,13 @@ class RoomService(RoomPromptMixin):
         afresh, off the loop, before it acts, so nothing here releases work.
 
         A poll (reuse=True) reuses an outcome while the key and the expiry
-        both hold. Changes the key cannot see (a new file inside an unlisted
-        folder, evidence stored where the key does not look) show within the
-        expiry. Where the last audit took seconds (a large project), a poll
+        both hold. At the expiry the key is taken again (records, and a stat
+        of every file each partner holds); while it is unchanged the outcome
+        stands without another audit, for _RECOVERY_DISPLAY_MAX_SECONDS from
+        the audit that produced it. Re-auditing an unmoved large room at every
+        expiry kept the service at a fifth of a core while its window was open.
+        Changes the key cannot see (a new file inside an unlisted folder,
+        evidence stored where the key does not look) show within that maximum. Where the last audit took seconds (a large project), a poll
         never runs the next one itself: it answers with the last outcome and
         the audit runs on a thread, so reading one room cannot hold every
         other request for those seconds.
@@ -2972,11 +3031,15 @@ class RoomService(RoomPromptMixin):
             outcome = self._recovery_outcome(audit, snapshot)
             # Dated from when the audit ended: a large room's audit alone can
             # outlast the window, and the action's next read comes right after.
+            audited = self.clock()
             self._recovery_displays[room_id] = (
-                key, self.clock(), outcome, self._recovery_display_key(snapshot, requirements, kind, trees=False), walk,
-                self._recovery_display_expiry(time.perf_counter() - started))
+                key, audited, outcome, self._recovery_display_key(snapshot, requirements, kind, trees=False), walk,
+                self._recovery_display_expiry(time.perf_counter() - started), audited)
             return outcome
-        fresh = cached is not None and cached[1] <= now < cached[1] + cached[5]
+        # An unmoved room's outcome is renewed at each expiry, never past the
+        # maximum counted from the audit that produced it.
+        fresh = (cached is not None and cached[1] <= now < cached[1] + cached[5]
+                 and now < cached[6] + _RECOVERY_DISPLAY_MAX_SECONDS)
         # The room's own records are compared on every poll. The key also walks
         # every file each partner holds; where that walk was itself slow (a
         # large project), it is repeated only with the audit, and a change
@@ -2990,7 +3053,10 @@ class RoomService(RoomPromptMixin):
             key = self._recovery_display_key(snapshot, requirements, kind)
             walk = time.perf_counter() - started
             if fresh and cached[0] == key:
-                self._recovery_displays[room_id] = (key, cached[1], cached[2], records, walk, cached[5])
+                self._recovery_displays[room_id] = (key, cached[1], cached[2], records, walk, cached[5], cached[6])
+                return cached[2]
+            if self._recovery_unmoved(cached, key, now):
+                self._recovery_displays[room_id] = (key, now, cached[2], records, walk, cached[5], cached[6])
                 return cached[2]
         if slow:
             if room_id not in self._recovery_refreshing:
@@ -3001,8 +3067,15 @@ class RoomService(RoomPromptMixin):
             return cached[2]
         outcome = self._recovery_outcome(audit, snapshot)
         self._recovery_displays[room_id] = (key, now, outcome, records, walk,
-                                            self._recovery_display_expiry(time.perf_counter() - started))
+                                            self._recovery_display_expiry(time.perf_counter() - started), now)
         return outcome
+
+    @staticmethod
+    def _recovery_unmoved(cached, key, now):
+        """Past its expiry, yet nothing the key reads has moved since the audit
+        behind it, and that audit is not older than the maximum."""
+        return (cached is not None and cached[0] == key
+                and cached[6] <= now < cached[6] + _RECOVERY_DISPLAY_MAX_SECONDS)
 
     @staticmethod
     def _recovery_outcome(audit, snapshot):
@@ -3024,10 +3097,14 @@ class RoomService(RoomPromptMixin):
             started = time.perf_counter()
             key = self._recovery_display_key(view, requirements, kind)
             walk = time.perf_counter() - started
+            if self._recovery_unmoved(replaced, key, now):
+                if self._recovery_displays.get(room_id) is replaced:
+                    self._recovery_displays[room_id] = (key, now, replaced[2], records, walk, replaced[5], replaced[6])
+                return
             outcome = self._recovery_outcome(audit, view)
             if self._recovery_displays.get(room_id) is replaced:  # An action's own audit since then is newer.
                 self._recovery_displays[room_id] = (key, now, outcome, records, walk,
-                                                    self._recovery_display_expiry(time.perf_counter() - started))
+                                                    self._recovery_display_expiry(time.perf_counter() - started), now)
         except Exception:
             # The room moved under the audit (or it failed some other way):
             # drop what is shown so the next read audits in place.
@@ -4396,7 +4473,8 @@ class RoomService(RoomPromptMixin):
                     fields["objective_goal"] = snapshot["objective"]["original_goal"]
                 fields["work_activity"] = snapshot["room"]["work_activity"]
                 return fields
-            room.update(self._display_read("listed", room["id"], listed)[0])
+            room.update(self._display_read("listed", room["id"], listed,
+                                           min_cost=min(_LISTED_REUSE_MIN_COST, _DISPLAY_REUSE_MIN_COST))[0])
         result["lifecycle_operations"] = self.store.lifecycle_operations()
         return room_projection.compact_rooms(result) if compact else result
 
@@ -4455,7 +4533,7 @@ class RoomService(RoomPromptMixin):
             for key in [key for key in self._display_reads if key[1] == room_id]:
                 del self._display_reads[key]
 
-    def _display_read(self, name, room_id, compute):
+    def _display_read(self, name, room_id, compute, *, min_cost=None):
         """A display read of a long room, reused while the room stands still.
 
         The window polls every few seconds, and a long room's state takes
@@ -4474,7 +4552,7 @@ class RoomService(RoomPromptMixin):
         started = time.perf_counter()
         value = compute()
         cost = time.perf_counter() - started
-        if cost >= _DISPLAY_REUSE_MIN_COST:
+        if cost >= (_DISPLAY_REUSE_MIN_COST if min_cost is None else min_cost):
             if len(self._display_reads) >= 64:
                 self._display_reads.clear()
             # Read the version again: computing may itself have recorded something.
@@ -5035,6 +5113,19 @@ class RoomService(RoomPromptMixin):
             checked_target(target, tuple(member["id"] for member in snapshot["members"]))
             action = continuation["action"]
             if action == "handoff-message":
+                # The handoff stands still because nobody reads as having quota.
+                # The user's continue does not wait behind that reading: it
+                # starts the room the way it would with no handoff pending.
+                direct = (self._natural_continuation(snapshot, target=target, past_quota_wait=True)
+                          if source == "user" and (snapshot["current_run"].get("native_quota_handoff") or {}).get("state") == "blocked"
+                          else None)
+                if direct and direct["can_send"] and direct["action"] not in {"message", "handoff-message"}:
+                    try:
+                        return await self._send_natural_action(snapshot, direct["action"], text, request_id, binding, identity,
+                                                               update, target=target)
+                    except RoomError as error:
+                        if error.code not in _QUOTA_REFUSALS:
+                            raise
                 self.store.queue_quota_handoff_message(room_id, text, target, request_id, binding,
                     source=source, request_identity=identity)
                 return self._snapshot(room_id)
@@ -5052,15 +5143,21 @@ class RoomService(RoomPromptMixin):
                 retired = (snapshot.get("objective") or {}).get("retired_partners") or {}
                 availability_members = (recipients if self._natural_continuation(snapshot, target=target)["action"] in {"message", "directed-objective"}
                                         else [member["id"] for member in snapshot["members"] if member["id"] not in retired])
-                quota_blocked = await self._guard_continue_availability(availability_members,
-                    (snapshot.get("objective") or {}).get("execution_policy"), source == "user")
+                policy, reached = (snapshot.get("objective") or {}).get("execution_policy"), []
+                try:
+                    quota_blocked = await self._guard_continue_availability(availability_members, policy, source == "user")
+                except RoomError as error:
+                    reached = self._user_word_reaches(error, availability_members) if source == "user" else []
+                    if not reached:
+                        raise
+                    quota_blocked = await self._guard_continue_availability(reached, policy, True)
                 snapshot = self._snapshot(canonical)
                 self._expected_run(snapshot, **binding)
                 continuation = self._natural_continuation(snapshot, target=target)
                 if not continuation["can_send"]:
                     return self._hold_message(snapshot, text, target, request_id, source, continuation["reason"], identity)
                 action = continuation["action"]
-                quota_recovered = self._recovered_quota_members(snapshot)
+                quota_recovered = self._quota_recovered(snapshot, reached)
             else:
                 quota_blocked, quota_recovered = [], []
             if intent is None or action == "message":
@@ -5392,6 +5489,28 @@ class RoomService(RoomPromptMixin):
             if not unreadable or not rest:
                 raise
         return sorted(set(await self._guard_objective_availability(rest, policy)) | set(unreadable))
+
+    def _user_word_reaches(self, error, members):
+        """The user said go on, and by what this host reads nobody can work.
+        This host only holds the partners in one room: a reading is not a
+        reason to keep the user's word from them. They are handed the work,
+        and each partner's own provider answers in the room, as it would in
+        its own terminal. Returns the members the word reaches.
+
+        A spending cap is the user's own earlier word about their money: the
+        availability guard holds it against a named partner too. What the
+        host continues by itself reaches nobody."""
+        if (self.partner_manager is None or _BY_HOST.get() or error.code not in _QUOTA_REFUSALS):
+            return []
+        reached = []
+        for member in members:
+            try:
+                self.partner_manager.get(member)
+            except PartnerError:
+                continue
+            self._user_named[partner_of(member)] = time.monotonic() + _USER_NAMED_SECONDS
+            reached.append(member)
+        return reached
 
     async def _guard_objective_availability(self, members, policy):
         from .execution_policy import normalized_policy, ExecutionPolicyError
@@ -5744,11 +5863,12 @@ class RoomService(RoomPromptMixin):
         except (SVGPreviewError,ProjectWorkspaceError) as error:
             raise RoomError(error.code) from None
 
-    def _schedule_quota_handoff(self, room_id):
+    def _schedule_quota_handoff(self, room_id, snapshot=None):
         """Schedule once per bound failure, never from error text or account guesses."""
         if self._closed or room_id in self._captures:
             return
-        snapshot = self.store.snapshot(room_id, events=False)  # Run each watchdog tick: no timeline needed.
+        if snapshot is None:
+            snapshot = self.store.snapshot(room_id, events=False)  # Run each watchdog tick: no timeline needed.
         objective = snapshot.get("objective") or {}
         policy = objective.get("execution_policy") or {}
         if (snapshot["room"]["lifecycle_state"] != "active"
@@ -5980,6 +6100,7 @@ class RoomService(RoomPromptMixin):
         if (snapshot["current_run"]["id"] != run_id or not continuation or not continuation["can_send"]
                 or continuation["action"] not in self._auto_continue_actions(code)):
             return
+        token = _BY_HOST.set(True)
         try:
             await self._send_natural_action(snapshot, continuation["action"], None, "auto-continue-" + str(uuid4()),
                                             continuation["binding"], None)
@@ -5988,16 +6109,23 @@ class RoomService(RoomPromptMixin):
             if state and state["key"] == (run_id, code):
                 state["refused"] = error.code
             return
+        finally:
+            _BY_HOST.reset(token)
         self.store.note_auto_continued(room_id, fingerprint, code, run_id)
         self.store.deliver_held_messages(room_id)
 
-    def _schedule_quota_wait(self, room_id, snapshot):
-        """Every partner out of quota is a wait, not the end of the objective."""
+    def _quota_wait_applies(self, snapshot):
+        """Needs only the room, team and objective, so the watchdog can ask it
+        of a room it has not read in full."""
         objective, team = snapshot.get("objective") or {}, snapshot.get("team") or {}
         policy = objective.get("execution_policy") or {}
-        if (self._closed or snapshot["room"]["lifecycle_state"] != "active" or objective.get("status") == "paused"
-                or team.get("phase") != "stopped" or team.get("stop_reason") != "all_partners_quota_exhausted"
-                or policy.get("mode") != "autonomous" or not policy.get("quota_failover")):
+        return not (self._closed or snapshot["room"]["lifecycle_state"] != "active" or objective.get("status") == "paused"
+                    or team.get("phase") != "stopped" or team.get("stop_reason") != "all_partners_quota_exhausted"
+                    or policy.get("mode") != "autonomous" or not policy.get("quota_failover"))
+
+    def _schedule_quota_wait(self, room_id, snapshot):
+        """Every partner out of quota is a wait, not the end of the objective."""
+        if not self._quota_wait_applies(snapshot):
             return
         # Per room, not per run: each continue starts a new run, and keying on
         # the run let a still-exhausted room restart every few seconds.
@@ -6089,11 +6217,14 @@ class RoomService(RoomPromptMixin):
                 if any(self._usage_known(provider) for provider in retired):
                     return
                 wait["evidence_free_at"] = self.clock()
+        token = _BY_HOST.set(True)
         try:
             await self._send_natural_action(snapshot, continuation["action"], None, "quota-wait-" + str(uuid4()),
                                             continuation["binding"], None)
         except RoomError:
             return  # Still exhausted, or the room changed; a later recheck decides again.
+        finally:
+            _BY_HOST.reset(token)
         self.store.note_quota_wait_resumed(room_id, run_id)
         self.store.deliver_held_messages(room_id)
 
@@ -7151,6 +7282,16 @@ class RoomService(RoomPromptMixin):
                     retire_reason = NATIVE_PREFLIGHT_FAILED
                 elif preflight and self.store.finish_quota_job(job["id"], NATIVE_PREFLIGHT_FAILED, peer_required=True):
                     retire_reason = NATIVE_PREFLIGHT_FAILED
+                elif (account_refused_cleanly(result)
+                        and self.store.finish_quota_job(
+                            job["id"], NATIVE_PREFLIGHT_FAILED, peer_required=True,
+                            message=_visible(result["provider_said"])[:1000]
+                            if isinstance(result.get("provider_said"), str) else "")):
+                    # One partner's account refusing it is that partner's
+                    # trouble: it leaves this objective with what its provider
+                    # said shown as its message, and the others carry on.
+                    # Stopping here interrupted partners in the middle of work.
+                    retire_reason = NATIVE_PREFLIGHT_FAILED
                 else:
                     self._finish(job, result)
                     self._carry_requests_to_holders(room_id)
@@ -7220,9 +7361,31 @@ class RoomService(RoomPromptMixin):
                 return
             self._wake(room_id)
 
+    def _dispatch_project(self, room_id):
+        """The shared project's revision and files, as _snapshot reports them,
+        without the rest of the room. Retiring a partner needs nothing else,
+        and a full read of a large room for each retired partner on every
+        wake kept the service busy for seconds."""
+        light = self.store.snapshot(room_id, events=False)
+        mode = light["room"]["mode"]
+        if mode not in PROJECT_MODES:
+            return None
+        workspace = self._project(room_id)
+        if room_id in self._actions and isinstance(workspace, FolderWorkspace):
+            held = workspace.snapshot_again(self._action_projects.get(room_id))
+            self._action_projects[room_id] = held
+            project = {**held[1], "files": [dict(entry) for entry in held[1]["files"]]}
+        else:
+            project = workspace.snapshot()
+        if mode == "native_project":
+            paths = sorted({path for task in (light.get("team") or {}).get("tasks", []) for path in task["write_paths"]})
+            changed = {file["path"]: file for file in project["files"]}
+            changed.update({file["path"]: changed.get(file["path"], file) for file in _metadata_in_batches(workspace, paths)})
+            project["files"] = list(changed.values())
+        return project
+
     def _retire_quota(self, room_id, provider, reason):
-        snapshot = self._snapshot(room_id)
-        project = snapshot.get("project") if snapshot["room"]["mode"] in PROJECT_MODES else None
+        project = self._dispatch_project(room_id)
         handled = self.store.retire_quota(room_id, provider, reason,
                                           files=project["files"] if project else (), revision=project["revision"] if project else None)
         if handled and not is_lane(provider):
@@ -7766,28 +7929,45 @@ class RoomService(RoomPromptMixin):
             return
         self._resume_partner_operations()
         for room in self.store.list_rooms()["rooms"]:
-            # Every 2 s for every room, on the loop every request shares: none of
-            # these steps reads the timeline, and copying a long room's (139k
-            # events) each time kept the app busy and its memory high.
-            snapshot = self.store.snapshot(room["id"], events=False)
-            # Archived and removed rooms never hand over, wait for quota or
-            # continue by themselves; those steps return early for them, but
-            # only after reading the room again. Late cleanup still applies.
-            active = snapshot["room"]["lifecycle_state"] == "active"
-            if active:
-                self._schedule_quota_handoff(room["id"])
-                self._schedule_quota_wait(room["id"], snapshot)
-            self._confirm_late_cleanup(room["id"], snapshot)
+            # Every 2 s for every room, on the loop every request shares. A room
+            # in the middle of a call is most of a working day, and nothing
+            # below needs more of it than this: no handoff and no automatic
+            # continue while a call runs, and late cleanup only looks at calls
+            # that ended badly.
+            watch = self.store.watch(room["id"])
+            generation = self.store.write_generation
+            active = watch["room"]["lifecycle_state"] == "active"
+            if watch["busy"] and not self._quota_wait_applies(watch):
+                snapshot = None
+            else:
+                # None of these steps reads the timeline, and copying a long
+                # room's (139k events) each time kept the app busy and its
+                # memory high.
+                snapshot = self.store.snapshot(room["id"], events=False)
+                generation = self.store.write_generation
+                # Archived and removed rooms never hand over, wait for quota or
+                # continue by themselves; those steps return early for them, but
+                # only after reading the room again. Late cleanup still applies.
+                if active:
+                    # Each step used to read the room again, three reads a room
+                    # every 2 s. While nothing has been written since this one,
+                    # it is still the room.
+                    self._schedule_quota_handoff(
+                        room["id"], snapshot if self.store.write_generation == generation else None)
+                    self._schedule_quota_wait(room["id"], snapshot)
+            self._confirm_late_cleanup(room["id"], snapshot or watch)
             if active:
                 # However the room got going again (a button, another client).
                 self.store.deliver_held_messages(room["id"])
             self._settle_clean_stop(room["id"])
-            if active:
-                self._schedule_auto_continue(room["id"], self.store.snapshot(room["id"], events=False))
-            else:
+            if not active or (snapshot is None and self.store.write_generation == generation):
                 self._auto_continues.pop(room["id"], None)
-            objective = snapshot.get("objective")
-            deadline = objective["deadline"] if objective else snapshot["budget"]["deadline"]
+            else:
+                self._schedule_auto_continue(
+                    room["id"], snapshot if snapshot is not None and self.store.write_generation == generation
+                    else self.store.snapshot(room["id"], events=False))
+            objective = watch["objective"]
+            deadline = objective["deadline"] if objective else watch["budget"]["deadline"]
             if room["status"] == "running" and deadline_reached(deadline, self.clock()):
                 code = "objective_deadline_exceeded" if objective else "deadline_exceeded"
                 await self._stop(room["id"], code=code, status="budget_exhausted")
