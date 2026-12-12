@@ -64,8 +64,10 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
         room, state = await self.start()
         first = await self.service.read_room(room)
         # The team gets its one chance to plan around the block; nobody can, and the stop says why.
-        self.assertEqual(state["calls"], [("plan", "codex"), ("plan", "claude"), ("coordinate", "codex"), ("work", "claude"),
-                                          ("coordinate", "claude"), ("coordinate", "codex")])
+        # (Calls of one step run side by side, so their order within the step is not fixed.)
+        self.assertEqual(sorted(state["calls"][:3]), [("coordinate", "codex"), ("plan", "claude"), ("plan", "codex")])
+        self.assertEqual(state["calls"][3], ("work", "claude"))
+        self.assertEqual(sorted(state["calls"][4:]), [("coordinate", "claude"), ("coordinate", "codex")])
         self.assertEqual((first["objective"]["status"], first["objective"]["stop_reason"], first["stop_kind"]),
                          ("stopped", "external_dependency_waiting", "auto"))
         for check in (2, 3):
