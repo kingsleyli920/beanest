@@ -33,8 +33,7 @@ HOST_CONTINUES = frozenset({"continue", "reopen", "replan", "scene_recovery"})
 # asked the user a question.
 USER_STOPS = frozenset({
     "cancel_requested", "lifecycle_requested", "explicit_new_attempt",
-    "objective_calls_exhausted", "objective_deadline_exceeded", "objective_stage_limit",
-    "objective_decision_required", "objective_checkpoint_disagreed",
+    "objective_calls_exhausted", "objective_deadline_exceeded", "objective_decision_required",
     # The partner switched login source; its session stays in the other home.
     "partner_account_home_changed",
 })
