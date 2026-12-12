@@ -6954,6 +6954,27 @@ class RoomService(RoomPromptMixin):
             accounted.update(self._free_changed_paths(job, task, collected))
         return all(item["path"] in accounted for item in collected["blocked"])
 
+    def _rejection_contained(self, job, parsed):
+        """Did a refused native reply leave its owner's private tree within its own task?
+
+        Then refusing it touches nothing another task holds, and the board may
+        hold back that task alone (TeamStore.finish). A review or help call
+        must have changed nothing; a tree that cannot be read is not contained."""
+        if not job.get("team") or job.get("native_partial_inspection") or job.get("partner_handoff_inspection"):
+            return False
+        try:
+            state = self.store.native_workspace(job["room_id"], job["provider"])
+            task = next((item for item in self.store.snapshot(job["room_id"])["team"]["tasks"]
+                         if item["id"] == job["team"]["task_id"]), None)
+            if state is None or task is None:
+                return False
+            paths = (task["write_paths"] if job["team"]["job_phase"] == "work"
+                     and not read_only(job.get("work_mode"), job.get("runtime_settings")) else [])
+            paths = _with_extension(paths, self._extension_paths(job, parsed))
+            return not self._audited_native_changes(job, state, paths, [])["blocked"]
+        except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError, OSError, ValueError, KeyError, TypeError):
+            return False
+
     @staticmethod
     def _model_service_error(result):
         """The partner's tool says the model service itself answered with an error.
@@ -7847,7 +7868,8 @@ class RoomService(RoomPromptMixin):
                     "retained_files": changes.get("retained_files", [])}
             self.store.finish_job(job["id"], session_id=identity, message=text, usage=usage, error=code,
                                   correct_format=bool(job.get("team")) and not job.get("native_partial_inspection"),
-                                  native_rejection=job.get("native_submission_rejection"), rejection_evidence=rejection_evidence)
+                                  native_rejection=job.get("native_submission_rejection"), rejection_evidence=rejection_evidence,
+                                  contained=native and code not in FORMAT_ERRORS and self._rejection_contained(job, parsed))
             return
         artifact_revision = artifact_digest = artifact_files = None
         if job.get("mode") in PROJECT_MODES:

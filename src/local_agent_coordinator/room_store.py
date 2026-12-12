@@ -6097,12 +6097,14 @@ class RoomStore:
                    team_commands=None, artifact_digest=None, artifact_files=None, correct_format=False,
                    inspection_observation=None, native_rejection=None,
                    native_partial_inspection=None, native_repair=None, native_question=None, rejection_evidence=None,
-                   confine=False, handoff=False):
+                   confine=False, handoff=False, contained=False):
         """confine: the caller audited this failed native call (nothing left running, its own session,
         a private tree holding nothing its next call cannot account for) and asks that only its task
         be set back, while the other calls of the room go on. The board has the last word; see
         confines_failure. handoff: the call also left nothing at all in its owner's tree, so the task
-        may go whole to another partner who is free (TeamStore.failure_handoff_recipient)."""
+        may go whole to another partner who is free (TeamStore.failure_handoff_recipient).
+        contained: a refused reply left its owner's tree within its own task, so the board may hold
+        back that task alone while other calls run (TeamStore.holds_back_task)."""
         with self._connection(write=True) as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job is None or job["status"] != "working":
@@ -6176,13 +6178,21 @@ class RoomStore:
                     identity_uncertain = False
             confined = bool(confine and is_team and error and uncertain and not identity_uncertain
                             and self._team.confines_failure(db, job, team_context, handoff=handoff))
-            if confined:
+            # Failed in place as often as the host retries it, but audited just the same: while
+            # others work, its task is held back alone instead of the room being stopped.
+            held_back = bool(not confined and confine and is_team and error and uncertain and not identity_uncertain
+                             and self._team.confined_at_limit(db, job, team_context)
+                             and self._team.holds_back_task(db, job, team_context, error))
+            if confined or held_back:
                 # Audited like a stop that left its tree clean: an ordinary failed call, not an unknown outcome.
                 uncertain = False
+            # A refused reply that stayed within its own task (TeamStore.holds_back_task).
+            held_back = held_back or bool(is_team and error and not uncertain and contained
+                                          and self._team.holds_back_task(db, job, team_context, error))
             if uncertain:
                 status, member_status = "unknown", "unknown"
             elif error:
-                status, member_status = "failed", "idle" if confined else "failed"
+                status, member_status = "failed", "idle" if confined else "needs_user" if held_back else "failed"
             else:
                 status = "completed"
                 member_status = "needs_user" if state == "needs_user" else "idle"
@@ -6269,7 +6279,7 @@ class RoomStore:
             if error:
                 # A confined failure asks nothing of the user; the page words and colours it accordingly.
                 self._event(db, room_id, "warning", sender="system", job_id=job_id, code=error,
-                            **({"confined": True} if confined else {}))
+                            **({"confined": True} if confined or held_back else {}))
                 if job["reply_to"]:
                     db.execute("UPDATE members SET status='needs_user' WHERE room_id=? AND provider=? "
                                "AND status='waiting_peer'", (room_id, job["reply_to"]))
@@ -6288,6 +6298,7 @@ class RoomStore:
                 self._team.finish(db, job, team_commands, message=message, artifact_revision=artifact_revision,
                                   artifact_digest=artifact_digest, artifact_files=artifact_files, error=error, uncertain=uncertain,
                                   native_repair=native_repair, usage=usage, confined=confined, handoff=handoff,
+                                  held_back=held_back,
                                   local_rejection=(room["mode"] == "native_project" and correct_format
                                       and error in FORMAT_ERRORS and not uncertain and artifact_revision is None
                                       and self.completed_native_execution(db, job_id) is not None
