@@ -82,6 +82,10 @@ def checked_id(value: object) -> str:
 _DISCARDABLE_PREPARATION = frozenset({"message", "native_recovery", "run"})
 
 
+_LATER_FROM_SENDER = ("SELECT max(seq) FROM events NOT INDEXED WHERE seq>? "
+                      "AND json_extract(value_json,'$.sender')=?")
+
+
 class RoomStore:
     def __init__(self, path: Path, *, clock=time.time, agents: dict[str, str] | None = None,
                  agent_adapters=None, agent_bean_styles=None):
@@ -117,6 +121,8 @@ class RoomStore:
         self.write_generation = 0
         # The highest event each room's search for held messages has covered.
         self._held_scanned = {}
+        # The newest event each partner is known to have sent (see _latest_from).
+        self._latest_sent = {}
         self._timelines_lock = threading.Lock()
         self._kind_events = OrderedDict()
         if not Path(path).is_absolute():
@@ -6536,6 +6542,38 @@ class RoomStore:
                 rooms.append(room)
             return {"rooms": rooms}
 
+    def _latest_from(self, db, provider):
+        """The newest event a partner sent, as its stored row, or None.
+
+        Events are only added, so once found it is looked for among later
+        events only: walking the index over everything a partner ever sent
+        (tens of thousands of entries) took 5 ms a partner on every poll.
+        The remembered event is read again each time; if it is gone or no
+        longer this partner's (a room deleted, history repaired), the search
+        starts over.
+        """
+        known, row = self._latest_sent.get(provider), None
+        top = db.execute("SELECT COALESCE(max(seq),0) FROM events").fetchone()[0]
+        if known is not None:
+            known, searched = known
+            # NOT INDEXED: by position, the few events since the last look (a
+            # partner silent for days is not searched for from its last event
+            # each time). Left to choose, the planner walks the sender index
+            # over all the partner ever sent.
+            seq = db.execute(_LATER_FROM_SENDER, (searched, provider)).fetchone()[0] or known
+            row = db.execute("SELECT seq,value_json FROM events WHERE seq=? AND json_extract(value_json,'$.sender')=?",
+                             (seq, provider)).fetchone()
+        if row is None:
+            # max(seq) is read from the sender index alone; ORDER BY seq here
+            # sorted every event the partner ever sent.
+            row = db.execute("SELECT seq,value_json FROM events WHERE seq=(SELECT max(seq) FROM events "
+                             "WHERE json_extract(value_json,'$.sender')=?)", (provider,)).fetchone()
+        if row is None:
+            self._latest_sent.pop(provider, None)
+            return None
+        self._latest_sent[provider] = (row["seq"], top)
+        return (row["value_json"],)
+
     def monitor(self, provider):
         """Observe only tasks and usage registered by this coordinator."""
         with self._connection() as db:
@@ -6548,11 +6586,7 @@ class RoomStore:
                                      (provider,)).fetchall())
             sessions = db.execute("SELECT COUNT(*) FROM members WHERE provider=? AND session_id IS NOT NULL",
                                   (provider,)).fetchone()[0]
-            activity = db.execute(
-                # max(seq) is read from the sender index alone; ORDER BY seq here
-                # sorted every event the partner ever sent, on each poll.
-                "SELECT value_json FROM events WHERE seq=(SELECT max(seq) FROM events "
-                "WHERE json_extract(value_json,'$.sender')=?)", (provider,)).fetchone()
+            activity = self._latest_from(db, provider)
             usage = db.execute(
                 "SELECT value_json FROM events WHERE json_extract(value_json,'$.sender')=? "
                 "AND json_extract(value_json,'$.kind')='usage' ORDER BY seq DESC LIMIT 1", (provider,)).fetchone()

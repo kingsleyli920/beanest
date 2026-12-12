@@ -506,6 +506,36 @@ class SlowDisplayReadTests(unittest.IsolatedAsyncioTestCase):
             await self.service.list_rooms()
             self.assertEqual(self.projections, listed + 1)
 
+    async def test_the_room_list_reuses_its_rows_from_a_much_lower_cost_than_a_room_read(self):
+        # Catches: the list projecting every working room on every 3 s poll for
+        # six fields (more than half of a working service's loop, 2026-12-11);
+        # and the lower bar leaking to the room's own state, which a short room
+        # must still read afresh.
+        from local_agent_coordinator import room_service
+        self.assertEqual((room_service._LISTED_REUSE_MIN_COST, room_service._DISPLAY_REUSE_MIN_COST), (0.02, 0.15))
+        room_id = await self.stopped_room()
+        self.count_projections()
+        with patch("local_agent_coordinator.room_service._LISTED_REUSE_MIN_COST", 0):
+            first = await self.service.list_rooms()
+            listed = self.projections
+            self.assertGreaterEqual(listed, 1)
+            self.assertEqual(await self.service.list_rooms(), first)
+            self.assertEqual(self.projections, listed)
+            await self.service.read_room_state(room_id)
+            await self.service.read_room_state(room_id)
+            self.assertEqual(self.projections, listed + 2)
+            # Anything recorded in the room is listed at once.
+            self.record(room_id, "warning", code="fictional_test_warning")
+            await self.service.list_rooms()
+            self.assertEqual(self.projections, 2 * listed + 2)
+        # A row that was quick to compute is computed again.
+        self.service.display_changed()
+        with patch("local_agent_coordinator.room_service._LISTED_REUSE_MIN_COST", 60):
+            before = self.projections
+            await self.service.list_rooms()
+            await self.service.list_rooms()
+            self.assertEqual(self.projections, before + 2 * listed)
+
     async def test_a_slow_tree_walk_is_not_repeated_on_every_poll(self):
         # Catches: the reuse key itself statting every file each partner holds
         # (88,000 on the room this came from, a second per poll) to decide

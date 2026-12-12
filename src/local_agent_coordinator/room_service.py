@@ -188,6 +188,10 @@ _BY_HOST = contextvars.ContextVar("beanest_by_host", default=False)
 # short room always reads afresh; then for ten times what it took, within these
 # bounds, so that reading one room costs the shared loop about a tenth of its time.
 _DISPLAY_REUSE_MIN_COST = 0.15
+# The room list asks for every room on every poll (3 s) and shows six fields of
+# each, so its rows are reused from a much lower cost: two working rooms at
+# 37 ms each were more than half of what a working service's loop did (2026-12-11).
+_LISTED_REUSE_MIN_COST = 0.02
 _DISPLAY_REUSE_MIN_SECONDS = 10
 _DISPLAY_REUSE_MAX_SECONDS = 30
 
@@ -4469,7 +4473,8 @@ class RoomService(RoomPromptMixin):
                     fields["objective_goal"] = snapshot["objective"]["original_goal"]
                 fields["work_activity"] = snapshot["room"]["work_activity"]
                 return fields
-            room.update(self._display_read("listed", room["id"], listed)[0])
+            room.update(self._display_read("listed", room["id"], listed,
+                                           min_cost=min(_LISTED_REUSE_MIN_COST, _DISPLAY_REUSE_MIN_COST))[0])
         result["lifecycle_operations"] = self.store.lifecycle_operations()
         return room_projection.compact_rooms(result) if compact else result
 
@@ -4528,7 +4533,7 @@ class RoomService(RoomPromptMixin):
             for key in [key for key in self._display_reads if key[1] == room_id]:
                 del self._display_reads[key]
 
-    def _display_read(self, name, room_id, compute):
+    def _display_read(self, name, room_id, compute, *, min_cost=None):
         """A display read of a long room, reused while the room stands still.
 
         The window polls every few seconds, and a long room's state takes
@@ -4547,7 +4552,7 @@ class RoomService(RoomPromptMixin):
         started = time.perf_counter()
         value = compute()
         cost = time.perf_counter() - started
-        if cost >= _DISPLAY_REUSE_MIN_COST:
+        if cost >= (_DISPLAY_REUSE_MIN_COST if min_cost is None else min_cost):
             if len(self._display_reads) >= 64:
                 self._display_reads.clear()
             # Read the version again: computing may itself have recorded something.
