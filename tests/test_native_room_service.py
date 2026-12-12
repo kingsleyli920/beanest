@@ -63,7 +63,10 @@ class NativeTransport:
 def native_reply(context, commands=(), *, unchanged=(), resolved=()):
     _, fields = command_shape(team_phase=context["job"]["job_phase"], can_propose=context["self"] == context["team"]["plan_author"],
                               has_peers=len(context["members"]) > 1, native=True)
-    transport = [{field: command.get(field) for field in fields} for command in commands]
+    # A fake partner's complete asks for the review unless the test says otherwise: tests about something
+    # else keep the review every result used to get; test_review_on_request covers the partner's choice.
+    transport = [{field: command.get(field, True if field == "request_review" and command.get("type") == "complete" else None)
+                  for field in fields} for command in commands]
     return {"message": "已检查当前任务。", "state": "done", "commands": transport,
             "base_revision": context["proposal_base_revision"], "files": [], "edits": [],
             "unchanged_paths": list(unchanged), "resolved_conflicts": list(resolved)}

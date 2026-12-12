@@ -541,11 +541,16 @@ function nowSummary(snapshot) {
       text: typeof next?.summary === 'string' && next.summary.trim() ? next.summary.trim().slice(0, 240) : t("点“继续推进”进入下一阶段，也可以先在下面补充要求。") };
   }
   if (status === 'complete' || ['ready_for_user', 'accepted'].includes(outcome)) {
-    const selfOnly = tasks.filter((task) => task.status === 'self_checked' || task.status === 'accepted' && task.review_kind === 'self_check').length;
+    // A task its partner did not ask anyone to look at is neither reviewed nor self-checked.
+    const notAsked = tasks.filter((task) => task.review_kind === 'not_requested').length;
+    const selfOnly = tasks.filter((task) => task.review_kind !== 'not_requested' && (task.status === 'self_checked' || task.status === 'accepted' && task.review_kind === 'self_check')).length;
     const reviewed = tasks.filter((task) => task.status === 'accepted' && task.review_kind !== 'self_check').length;
     // Peer review here means a partner read the work; say so when nothing was run.
     const readOnlyReview = ['not_run', 'static_review'].includes(snapshot.collaboration?.outcome?.validation?.scope);
-    const parts = [tasks.length ? selfOnly ? reviewed ? t("{p0} 项做完了：{p1} 项有另一位伙伴看过，{p2} 项只做了自查。", { p0: tasks.length, p1: reviewed, p2: selfOnly })
+    const parts = [tasks.length && notAsked ? t("{p0} 项做完了：{p1}。", { p0: tasks.length, p1: interfaceList([
+      reviewed ? t("{p0} 项有别人看过", { p0: reviewed }) : '', selfOnly ? t("{p0} 项只做了自查", { p0: selfOnly }) : '',
+      t("{p0} 项没请别人看", { p0: notAsked })].filter(Boolean)) })
+      : tasks.length ? selfOnly ? reviewed ? t("{p0} 项做完了：{p1} 项有另一位伙伴看过，{p2} 项只做了自查。", { p0: tasks.length, p1: reviewed, p2: selfOnly })
       : t("{p0} 项做完了，都只做了自查，没有别的伙伴看过。", { p0: tasks.length })
       : reviewed === 1 ? t("这 1 项有另一位伙伴看过并认可。") : t("{p0} 项都有另一位伙伴看过并认可。", { p0: reviewed }) : '',
       tasks.length && reviewed && readOnlyReview ? t("检查是读内容，没有运行测试或程序。") : '', state.deliveryPending ? t("代码还有改动没交付，见“交付”。") : ''].filter(Boolean);
@@ -1687,7 +1692,7 @@ function deliveryDocuments(snapshot) {
   for (const doc of documents) {
     const provenance = objectiveDeliveredFile(snapshot, doc);
     if (!provenance) continue;
-    doc.deliveryReview = provenance.review_kind === 'self_check' ? t("只做了自查") : provenance.review_kind === 'independent_review' ? t("伙伴看过") : t("审核方式待核对");
+    doc.deliveryReview = reviewKindLabel(provenance.review_kind);
     doc.meta = t("本目标成果 · 文件版本 {p0} · {p1}", { p0: doc.revision, p1: doc.deliveryReview });
   }
   const tasks = Array.isArray(snapshot.collaboration?.tasks) ? snapshot.collaboration.tasks : [];
@@ -1762,7 +1767,7 @@ function baselineDocuments(snapshot) {
     objectiveId: objective.id, sourceRoomId, binding: { ...binding, path: file.path, sha256: file.sha256 },
     sha256: file.sha256, revision: binding.revision, markdown: /\.(?:md|markdown)$/i.test(file.path),
     reviewKind: file.review_kind,
-    deliveryReview: file.review_kind === 'self_check' ? t("只做了自查") : file.review_kind === 'independent_review' ? t("伙伴看过") : t("审核方式待核对"),
+    deliveryReview: reviewKindLabel(file.review_kind),
     meta: t("沿用的交付（上一轮） · 文件版本 {p0}", { p0: binding.revision }),
   }));
 }
@@ -4482,6 +4487,19 @@ function renderRooms() {
 }
 
 
+// Who looked at a delivered result: another partner, another session of the same partner, only
+// its author, or nobody, because the partner that did it did not ask.
+function reviewKindLabel(kind) {
+  return kind === 'self_check' ? t("只做了自查") : kind === 'independent_review' ? t("伙伴看过")
+    : kind === 'clone_review' ? t("同一家的另一个会话看过") : kind === 'not_requested' ? t("未请别人看") : t("审核方式待核对");
+}
+function taskStateLabel(task) {
+  const label = Object.hasOwn(taskStatusLabels, task.status) ? taskStatusLabels[task.status] : t("状态待确认");
+  const finished = ['accepted', 'self_checked'].includes(task.status);
+  if (finished && ['not_requested', 'clone_review'].includes(task.review_kind)) return t("已完成 · {p0}", { p0: reviewKindLabel(task.review_kind) });
+  if (task.review_kind === 'self_check') return finished ? taskStatusLabels.self_checked : t("{p0} · 完成后只做自查", { p0: label });
+  return label;
+}
 const taskStatusLabels = localizedLabels({
   open: '待领取', assigned: '已分配，等待开始', working: '正在处理', waiting_peer: '等待伙伴',
   review: '等伙伴检查', accepted: '已完成 · 伙伴看过', self_checked: '已完成 · 只做了自查', blocked: '遇到阻塞', unknown: '结果待确认',
@@ -4837,7 +4855,9 @@ function renderObjectiveNextStep(result, snapshot, objective, summaryTarget = re
     }
   }
   const tasks = snapshot.team?.tasks || [];
-  const selfChecked = tasks.filter((task) => task.status === 'self_checked' || task.review_kind === 'self_check');
+  const selfChecked = tasks.filter((task) => task.review_kind !== 'not_requested' && (task.status === 'self_checked' || task.review_kind === 'self_check'));
+  const notAsked = tasks.filter((task) => task.review_kind === 'not_requested');
+  if (notAsked.length) result.append(element('p', t("{p0} 项完成时伙伴没请别人看：{p1}。", { p0: notAsked.length, p1: interfaceList(notAsked.map((task) => task.title || task.id)) }), 'review-scope-note'));
   if (objective.status === 'complete' && (next?.review_kind === 'self_check' || selfChecked.length)) {
     result.append(element('p', selfChecked.length ? t("{p0} 项只做了自查，没有别的伙伴看过。", { p0: selfChecked.length })
       : t("本次完成评估由单个伙伴核对；成果的审核范围见文件与任务记录。"), 'review-scope-note'));
@@ -4988,9 +5008,11 @@ function renderCollaboration(snapshot) {
     const board = element('details', '', 'collaboration-board');
     board.open = keepExpanded;
     const accepted = tasks.filter((task) => task?.status === 'accepted' && task.review_kind !== 'self_check').length;
-    const selfChecked = tasks.filter((task) => task?.status === 'self_checked' || task.status === 'accepted' && task.review_kind === 'self_check').length;
+    const notAsked = tasks.filter((task) => task?.review_kind === 'not_requested').length;
+    const selfChecked = tasks.filter((task) => task?.review_kind !== 'not_requested' && (task?.status === 'self_checked' || task.status === 'accepted' && task.review_kind === 'self_check')).length;
     const counted = tasks.filter((task) => !taskWithdrawn(task)).length;
-    board.append(element('summary', tasks.length ? selfChecked ? t("任务分工 · {p0}/{p1} 已完成 · {p2} 项只做了自查", { p0: accepted + selfChecked, p1: counted, p2: selfChecked }) : t("任务分工 · {p0}/{p1} 已完成，伙伴看过", { p0: accepted, p1: counted }) : t("任务分工 · 正在规划")));
+    board.append(element('summary', tasks.length && notAsked ? t("任务分工 · {p0}/{p1} 已完成 · {p2} 项没请别人看", { p0: accepted + selfChecked + notAsked, p1: counted, p2: notAsked })
+      : tasks.length ? selfChecked ? t("任务分工 · {p0}/{p1} 已完成 · {p2} 项只做了自查", { p0: accepted + selfChecked, p1: counted, p2: selfChecked }) : t("任务分工 · {p0}/{p1} 已完成，伙伴看过", { p0: accepted, p1: counted }) : t("任务分工 · 正在规划")));
     if (typeof collaboration.summary === 'string' && collaboration.summary) board.append(element('p', collaboration.summary, 'collaboration-summary'));
     if (!tasks.length) board.append(element('p', t("正在整理任务；确认后，空闲的伙伴会依次领取。"), 'detail-caption'));
     const list = element('ol', '', 'collaboration-tasks');
@@ -4998,10 +5020,8 @@ function renderCollaboration(snapshot) {
       if (!task || typeof task.title !== 'string') continue;
       const item = element('li', '', 'collaboration-task');
       const heading = element('div', '', 'collaboration-task-heading');
-      const taskLabel = Object.hasOwn(taskStatusLabels, task.status) ? taskStatusLabels[task.status] : t("状态待确认");
       const title = element('strong', taskDisplayTitle(task.title)); title.title = task.title;
-      heading.append(title, element('span', task.review_kind === 'self_check'
-        ? ['accepted', 'self_checked'].includes(task.status) ? taskStatusLabels.self_checked : t("{p0} · 完成后只做自查", { p0: taskLabel }) : taskLabel, 'task-state'));
+      heading.append(title, element('span', taskStateLabel(task), 'task-state'));
       item.append(heading, element('p', task.owner ? t("负责人：{p0}", { p0: displayName(task.owner) }) : t("负责人：待领取，空闲的伙伴会接手"), 'task-owner'));
       const reviewTask = task.status === 'review' ? snapshot.team?.tasks?.find((entry) => entry.id === task.id && entry.status === 'review') : null;
       if (typeof reviewTask?.reviewer === 'string' && agentPattern.test(reviewTask.reviewer)) {

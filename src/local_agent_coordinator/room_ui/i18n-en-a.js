@@ -656,6 +656,7 @@ Object.assign(window.BeanestI18nEnglish, {
   "准备好后继续；总目标的截止时间不会重置。": "Continue when ready. The overall goal's deadline will not reset.",
   "还有任务没有伙伴能领取，或任务清单一直没写出来；请查看任务清单里的依赖、伙伴能力和角色。": "Some tasks have no partner who can take them, or the task list was never written. Check dependencies, partner abilities and roles on the task board.",
   "剩余调用不足以完成修复和重新互审，协作已停止。": "Too few calls remain for repair and another peer review. Collaboration has stopped.",
+  "有子任务完成时伙伴没请别人看，不能当作独立互审；组合结果仍需实际验收。": "Some tasks were finished without the partner asking anyone to review them, so this is not independent review; the combined result still needs real acceptance.",
   "包含伙伴自检，不能当作独立互审；组合结果仍需实际验收。": "Includes self-checking, which is not independent peer review. The combined result still needs verification.",
   "协作因异常停止，未完成项仍保留。": "Collaboration stopped due to an error. Unfinished work is preserved.",
   "伙伴的模型服务暂时连不上，提示词没有发出，已有工作不受影响。": "The partner's model service could not be reached. The prompt was never sent, so existing work is unaffected.",

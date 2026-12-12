@@ -1271,6 +1271,9 @@ class TeamStore:
                          if phase == "work" else "Do this step again."))
             if phase == "review" and task["review_kind"] == "self_check":
                 text = "Self-check your exact result. This is not an independent peer review. " + text
+            if phase == "review" and task["review_kind"] == "clone_review":
+                text = ("Another session of your own partner made this result and asked for a review. Read it fresh, as a "
+                        "reviewer who did not write it; it is not a review by a different partner. " + text)
             if task["repair_execution_id"]:
                 text += (" This original task is reopened once for the bound execution observation. "
                          "Preserve owner and paths; independently review its new result version.")
@@ -2122,6 +2125,7 @@ class TeamStore:
             fields = _COMMAND_FIELDS[kind]
             if (set(command) != fields
                     and not (kind in {"complete", "review"} and set(command) == fields | {"handoff"})
+                    and not (kind == "complete" and set(command) - {"handoff"} == fields - {"request_review"})
                     and not (kind == "block" and set(command) == fields - {"cause"})
                     and not (kind == "request_help" and set(command) == fields - {"repair_paths"})):
                 raise RoomError("invalid_team_commands")
@@ -2207,6 +2211,8 @@ class TeamStore:
                     if (context["job_phase"] != "work" or task["status"] != "working"
                             or task["owner"] != job["provider"]):
                         raise RoomError("team_task_permission")
+                    if kind == "complete" and command.get("request_review") is not None and type(command["request_review"]) is not bool:
+                        raise RoomError("invalid_team_commands")
                     checked_text(command["result"] if kind == "complete" else command["text"])
                     if kind == "request_help":
                         if command.get("repair_paths") is not None:
@@ -2566,9 +2572,14 @@ class TeamStore:
                         db.execute("UPDATE shared_tasks SET ownership_grant_json=? WHERE room_id=? AND run_id=? AND id=?",
                                    (json.dumps(grants[command["task_id"]]), room_id, self.team(db, room_id)["current_run_id"], command["task_id"]))
             elif kind == "complete":
-                db.execute("UPDATE shared_tasks SET status='review',inherited_from_run=NULL,result=?,result_version=result_version+1,"
+                # The partner that did the work decides whether anyone looks at it. Not asked, the
+                # result counts as done now and says so; a command without the field asks.
+                asked = command.get("request_review", True) is True
+                db.execute("UPDATE shared_tasks SET status=?,review_kind=?,inherited_from_run=NULL,result=?,result_version=result_version+1,"
                            "result_revision=?,result_digest=?,result_files_json=?,reviewer=NULL,review_reason=NULL,blocked_reason=NULL,block_cause=NULL "
-                           "WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?", (command["result"], artifact_revision, artifact_digest,
+                           "WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?",
+                           ("review" if asked else "self_checked", "independent_review" if asked else "not_requested",
+                            command["result"], artifact_revision, artifact_digest,
                             json.dumps(artifact_files) if artifact_files is not None else None, room_id, command["task_id"]))
             elif kind == "block":
                 cause = normalize_block_cause(command.get("cause"))
@@ -3604,19 +3615,25 @@ class TeamStore:
                           "AND tj.run_id=(SELECT current_run_id FROM teams WHERE room_id=tj.room_id) AND tj.task_id=? AND j.status IN ('queued','working')", (room_id, task["id"])).fetchone():
                 continue
             if task["status"] == "review":
-                # A partner never reviews what one of its own parallel sessions made: they are the same partner.
+                # Another partner reviews when there is one. With nobody else, another session of the
+                # same partner reads the result fresh; only when it cannot open one does the session
+                # that made the result check it itself. A review never waits for a partner that is not here.
                 choices = roles.prefer([provider for provider in members if provider != partner_of(task["owner"])], "review",
                                        self._abilities(db, room_id))
-                self_check = (not choices and objective is not None
-                              and self.objectives.session_available(db, room_id, task["owner"]))
-                if self_check:
-                    choices = [task["owner"]]
+                review_kind = "independent_review"
+                if not choices:
+                    clone = self._clone_reviewer(db, room_id, task)
+                    if clone is not None:
+                        choices, review_kind = [clone], "clone_review"
+                    elif self.objectives.session_available(db, room_id, task["owner"]):
+                        choices, review_kind = [task["owner"]], "self_check"
+                self_check = review_kind != "independent_review"
                 order = self._fair_order(db, room_id, choices)
                 # An account down to its reserve waits out a busy reviewer instead of taking the review.
                 spared = [provider for provider in order if provider not in self._reserved(db, room_id)]
                 for provider in spared or order:
                     db.execute("UPDATE shared_tasks SET review_kind=? WHERE room_id=? AND run_id=? AND id=?",
-                               ("self_check" if self_check else "independent_review", room_id, team["current_run_id"], task["id"]))
+                               (review_kind, room_id, team["current_run_id"], task["id"]))
                     task = self.task(db, room_id, task["id"])
                     if self._queue(db, room_id, provider, "review", task=task):
                         db.execute("UPDATE shared_tasks SET reviewer=? WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?", (provider, room_id, task["id"]))
@@ -3862,6 +3879,24 @@ class TeamStore:
                        (room_id, lane, row["name"], row["adapter"], row["bean_style"]))
             return lane, False
         return None, False
+
+    def _clone_reviewer(self, db, room_id, task):
+        """A free session of the partner that made the result, other than the one that made it.
+
+        An existing one first; else a new one when the partner may run one more session
+        (its limit, its quota, its share). None when it cannot."""
+        partner = partner_of(task["owner"])
+        sessions = [partner] + [row[0] for row in db.execute("SELECT provider FROM members WHERE room_id=? ORDER BY rowid", (room_id,))
+                                if is_lane(row[0]) and partner_of(row[0]) == partner]
+        for session in sessions:
+            if (session != task["owner"] and self.objectives.session_available(db, room_id, session)
+                    and not self._busy(db, room_id, session)):
+                return session
+        room = self._parallel_room(db, room_id, [partner])
+        if partner not in room:
+            return None
+        lane, _ = self._lane_for(db, room_id, partner, task, {}, room[partner][0])
+        return lane if lane != task["owner"] else None
 
     def _review_in_parallel(self, db, room_id, task, reviewers):
         """Hand a review nobody free could take to a parallel session of a partner allowed to review it.

@@ -328,7 +328,8 @@ def _native_command(candidate, index, allowed_kinds, transport_fields, nonempty_
         issue.update(operation="unsupported", allowed_operations=sorted(allowed_kinds))
         return None, issue
     required = _COMMAND_FIELDS[kind]
-    optional = {"repair_paths"} if kind == "request_help" else {"cause"} if kind == "block" else set()
+    optional = ({"repair_paths"} if kind == "request_help" else {"cause"} if kind == "block"
+                else {"request_review"} if kind == "complete" else set())
     missing = sorted((required - optional - set(candidate))
                      | {key for key in nonempty_fields & required
                         if key in candidate and (not isinstance(candidate[key], str) or not candidate[key])})
@@ -340,6 +341,8 @@ def _native_command(candidate, index, allowed_kinds, transport_fields, nonempty_
         issue.update(operation=kind, missing_fields=missing, unused_fields=unused, unknown_field_count=unknown)
         return None, issue
     command = {key: candidate.get(key) for key in required}
+    if kind == "complete" and "request_review" not in candidate:
+        del command["request_review"]  # a schema from before the field: the result is reviewed, as it was then
     if kind in {"checkpoint", "complete", "review"} and candidate.get(STABLE_ONLY_FIELD) is not None:
         command[STABLE_ONLY_FIELD] = candidate[STABLE_ONLY_FIELD]
     return command, None
@@ -415,9 +418,10 @@ def _response(text: str, provider: str, members: tuple[str, ...] = (), *, projec
                     commands.append(command)
                 continue
             # Preserve static adapters' existing full transport compatibility.
+            absent = isinstance(candidate, dict) and "request_review" not in candidate
             if isinstance(candidate, dict):
                 missing = transport_fields - set(candidate)
-                compatible = {"cause", "repair_paths", "shares"}
+                compatible = {"cause", "repair_paths", "shares", "request_review"}
                 if missing and missing <= compatible and set(candidate) == transport_fields - missing:
                     candidate = {**candidate, **{key: None for key in missing}}
             if isinstance(candidate, dict) and set(candidate) == transport_fields:
@@ -427,7 +431,8 @@ def _response(text: str, provider: str, members: tuple[str, ...] = (), *, projec
                 required = _COMMAND_FIELDS[kind]
                 if any(candidate[key] is not None for key in transport_fields - required):
                     raise RoomError("invalid_team_commands")
-                candidate = {key: candidate[key] for key in required}
+                # A shape from before request_review existed: the result is reviewed, as it was then.
+                candidate = {key: candidate[key] for key in required if not (absent and key == "request_review")}
             commands.append(candidate)
         if command_issues:
             raise ResponseValidationError("invalid_team_commands", {"commands": command_issues})
@@ -3533,12 +3538,12 @@ class RoomService(RoomPromptMixin):
     @staticmethod
     def _native_receipt_schema_matches(actual, context, provider, phase, *, can_propose=False):
         from itertools import combinations
-        from .room_response_schema import ADDED_COMMAND_KINDS, ADDED_PHASE_KINDS, response_schema
+        from .room_response_schema import ADDED_COMMAND_KINDS, ADDED_FIELDS, ADDED_PHASE_KINDS, response_schema
         common = dict(project=True, native=True, collaboration=True,
                       member_ids=tuple(member["id"] for member in context["members"]), provider=provider)
         # A receipt may predate the stable schema, or command kinds added since
         # its call was made (an upgrade mid-run); each of those remains genuine.
-        added = tuple(dict.fromkeys(ADDED_COMMAND_KINDS + ADDED_PHASE_KINDS.get(phase, ())))
+        added = tuple(dict.fromkeys(ADDED_COMMAND_KINDS + ADDED_PHASE_KINDS.get(phase, ()) + ADDED_FIELDS))
         omitted = [frozenset(group) for size in range(len(added) + 1) for group in combinations(added, size)]
         expected = [schema for omit in omitted for schema in (
             response_schema(**common, team_phase=phase, can_propose=can_propose, omit_kinds=omit),

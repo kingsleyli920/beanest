@@ -1,0 +1,105 @@
+"""The partner that finishes a task decides whether anyone reviews it.
+
+Not asked: the task counts as done at once, marked as not shown to anyone. Asked: another partner
+reviews it, or, when there is none, another session of the same partner. Real SQLite task boards,
+private trees and the real native room service; provider transport is fake.
+"""
+import unittest
+from uuid import uuid4
+
+from tests import test_native_room_service as native
+
+
+def proposal(task_id, path):
+    return {"type": "propose", "id": task_id, "title": "Task " + task_id, "description": "Change " + path + ".",
+            "acceptance": path + " is changed.", "dependencies": [], "write_paths": [path], "capability": "python"}
+
+
+class ReviewOnRequestTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = native.NativeRoomServiceTests.asyncSetUp
+    asyncTearDown = native.NativeRoomServiceTests.asyncTearDown
+    settle = native.NativeRoomServiceTests.settle
+    handler = native.NativeRoomServiceTests.handler
+
+    def partner(self, calls, requests):
+        """requests: task id -> the request_review value its complete carries."""
+        def handler(agent, context, cwd):
+            phase, board, task = context["job"]["job_phase"], context["team"], context["task"]
+            calls.append((phase, agent, task["id"] if task else None))
+            if phase in {"plan", "coordinate"}:
+                if agent == board["plan_author"] and not board["tasks"]:
+                    return native.native_reply(context, [proposal(task_id, path) for task_id, path in
+                                                         (("T1", "main.py"), ("T2", "notes.md"))[:len(requests)]])
+                return native.native_reply(context)
+            if phase == "work":
+                path = task["write_paths"][0]
+                (cwd / path).write_text("changed by " + task["id"] + "\n")
+                return native.native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Changed " + path + ".",
+                                                      "request_review": requests[task["id"]]}])
+            if phase == "review":
+                return native.native_reply(context, [{"type": "review", "task_id": task["id"], "verdict": "accept",
+                                                      "reason": "Read the delivered file."}])
+            if phase == "checkpoint":
+                return native.native_reply(context, [{"type": "checkpoint", "decision": "complete", "summary": "Done.",
+                    "next_goal": None, "scope_reference": context["objective"]["original_goal"], "question": None}])
+            if phase == "checkpoint_review":
+                return native.native_reply(context, [{"type": "checkpoint_review", "verdict": "accept", "reason": "Matches.",
+                    "proposal_digest": context["objective"]["checkpoint_proposal"]["proposal_digest"]}])
+            self.fail(phase)
+        return handler
+
+    async def room(self, participants, *, objective):
+        created = await self.service.create_room(
+            "Update the existing value and preserve notes.", participants[0], str(uuid4()), mode="native_project",
+            project_id=self.registration["project"]["id"], participants=participants, work_mode="build",
+            runtime_settings={"permission": "full_access", "members": {}},
+            **({"execution_policy": {"mode": "autonomous"}} if objective else {}))
+        await self.settle()
+        return await self.service.read_room(created["room"]["id"])
+
+    async def test_a_lone_partner_without_a_goal_settles_a_task_nobody_was_asked_to_review(self):
+        # Catches the stuck review: in a room with no goal and nobody else to review, every finished
+        # task sat in review forever because only a goal allowed a self-check.
+        calls = []
+        self.fake.handler = self.partner(calls, {"T1": None})
+        final = await self.room(["claude"], objective=False)
+        self.assertIsNone(final["objective"])
+        self.assertEqual([(task["id"], task["status"], task["review_kind"]) for task in final["team"]["tasks"]],
+                         [("T1", "self_checked", "not_requested")])
+        self.assertEqual([call for call in calls if call[0] == "review"], [])
+        self.assertEqual(final["team"]["phase"], "ready_for_user")
+
+    async def test_a_lone_partner_that_asks_for_a_review_gets_another_session_of_its_own(self):
+        # Catches a requested review waiting for a partner that is not there, or the same session
+        # that made the result reviewing it.
+        calls = []
+        self.fake.handler = self.partner(calls, {"T1": True})
+        self.service.store.parallel_limits = lambda: {"claude": 3}  # the product's default: three sessions at once
+        final = await self.room(["claude"], objective=False)
+        self.assertEqual([(task["id"], task["status"], task["review_kind"]) for task in final["team"]["tasks"]],
+                         [("T1", "accepted", "clone_review")])
+        self.assertEqual([call for call in calls if call[0] in {"work", "review"}],
+                         [("work", "claude", "T1"), ("review", "claude", "T1")])
+        # What leaves the host reads as the partner; inside, the review ran in a second session of it.
+        jobs = self.service.store.snapshot(final["room"]["id"], events=False)["jobs"]
+        self.assertEqual([(job["kind"], job["provider"]) for job in jobs if job["kind"] in {"team_work", "team_review"}],
+                         [("team_work", "claude"), ("team_review", "claude~x2")])
+        self.assertEqual(final["team"]["phase"], "ready_for_user")
+
+    async def test_only_a_requested_review_goes_to_the_other_partner(self):
+        # Catches every result being sent for review whatever its author asked, or a requested one skipped.
+        calls = []
+        self.fake.handler = self.partner(calls, {"T1": True, "T2": False})
+        final = await self.room(["claude", "codex"], objective=True)
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+        tasks = {task["id"]: task for task in final["team"]["tasks"]}
+        self.assertEqual({key: (task["status"], task["review_kind"]) for key, task in tasks.items()},
+                         {"T1": ("accepted", "independent_review"), "T2": ("self_checked", "not_requested")})
+        reviews = [call for call in calls if call[0] == "review"]
+        self.assertEqual([call[2] for call in reviews], ["T1"])
+        self.assertNotEqual(reviews[0][1], tasks["T1"]["owner"])
+        self.assertIn(reviews[0][1], {"claude", "codex"})
+
+
+if __name__ == "__main__":
+    unittest.main()

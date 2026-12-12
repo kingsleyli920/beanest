@@ -14,6 +14,7 @@ from uuid import uuid4
 from local_agent_coordinator.room_store import RoomError, RoomStore
 from tests import test_native_room_service as native
 from test_team_store import proposal
+from fixtures.retired_nonwork_host import work_after_every_planner
 
 native_reply = native.native_reply
 
@@ -183,7 +184,8 @@ class ScopeExtensionService(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         await native.NativeRoomServiceTests.asyncSetUp(self)
-        native.planned_owners(self.service)
+        # codex claims T2 while planning; its call waits for the author's list so the claim can name T2.
+        native.planned_owners(self.service, after_the_author=True)
         self.fake.handler = self.handler
         self.plan = [("T1", "claude", ["main.py"], []), ("T2", "codex", ["notes.md"], ["T1"])]
         self.work = {}
@@ -270,6 +272,9 @@ class ScopeExtensionService(unittest.IsolatedAsyncioTestCase):
                 return native_reply(context, [complete("T1")])
             return ScopeExtensionService.do_work(self, task, cwd, attempt, context)
         self.do_work = work
+        # T2 must be codex's when T1 runs. Work now starts on the author's list while codex is still
+        # planning, so T1's call could otherwise take the file from a task nobody holds yet.
+        self.enterContext(work_after_every_planner(self.service))
         room_id, state = await self.run_room()
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
         tasks = {task["id"]: task for task in state["team"]["tasks"]}

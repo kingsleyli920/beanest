@@ -34,6 +34,8 @@ PLAN_AUTHOR_COMMANDS = frozenset({"propose", "adjust"})
 # Command kinds added after release; a call made by an older release sent a
 # schema without them, and its receipt must still prove itself after upgrade.
 ADDED_COMMAND_KINDS = ("adjust", "extend", "allocate")
+# Fields a command gained after release; a call made by an older release sent a schema without them.
+ADDED_FIELDS = ("request_review",)
 # Kinds a phase gained after release, though the kind itself existed elsewhere; a call made by an
 # older release sent that phase's schema without them.
 ADDED_PHASE_KINDS = {"work": ("propose", "adjust"), "checkpoint": ("propose",)}
@@ -146,7 +148,7 @@ def response_schema(*, project: bool, member_ids: tuple[str, ...], provider: str
         if omit_kinds and native:
             # The schema an older release sent, before these command kinds existed.
             kinds = [kind for kind in kinds if kind not in omit_kinds]
-            fields = set().union(*(_COMMAND_FIELDS[kind] for kind in kinds)) | ({STABLE_ONLY_FIELD} if stable else set())
+            fields = (set().union(*(_COMMAND_FIELDS[kind] for kind in kinds)) | ({STABLE_ONLY_FIELD} if stable else set())) - set(omit_kinds)
         command_properties = {"type": {"type": "string", "enum": kinds}}
         command_properties.update({field: {"type": ["string", "null"]}
                                    for field in sorted(fields - {"type"})})
@@ -187,6 +189,14 @@ def response_schema(*, project: bool, member_ids: tuple[str, ...], provider: str
                               "decision": ["continue", "complete", "needs_user", None], "to": [*peers, None]}.items():
             if field in fields:
                 command_properties[field] = {"type": ["string", "null"], "enum": values}
+        if "request_review" in fields:
+            command_properties["request_review"] = {
+                "type": ["boolean", "null"],
+                "description": ("For complete, your call: true asks another partner to review this result before it "
+                                "counts as done; ask when the change is risky or large or you are not sure of it. "
+                                "false or null and it counts as done now, shown as not reviewed by anyone. "
+                                "For every other command, use null."),
+            }
         if "cause" in fields:
             command_properties["cause"] = {
                 "type": ["string", "null"],

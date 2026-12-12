@@ -20,7 +20,11 @@ class RoomError(RuntimeError):
 COMMAND_FIELDS = {
     "propose": {"type", "id", "title", "description", "acceptance", "dependencies", "write_paths", "capability"},
     "claim": {"type", "task_id"},
-    "complete": {"type", "task_id", "result"},
+    # request_review: the partner that did the work asks another partner (or, with nobody
+    # else, another session of its own) to look at the result before it counts as done.
+    # false or null settles it at once; a command without the field asks, as every
+    # result used to.
+    "complete": {"type", "task_id", "result", "request_review"},
     "block": {"type", "task_id", "reason", "cause"},
     "review": {"type", "task_id", "verdict", "reason"},
     "request_help": {"type", "task_id", "to", "text", "capability", "repair_paths"},

@@ -264,7 +264,8 @@ class TeamProtocolParsingTests(unittest.TestCase):
         secret = "fixture-token-abcdefghijklmnop"
         command = {"type": "complete", "task_id": "main", "result": "Bearer " + secret}
         parsed = _response(json.dumps(native_response([command])), "claude", MEMBERS, team=True)
-        self.assertEqual(set(parsed["commands"][0]), {"type", "task_id", "result"})
+        # request_review is in the flat shape as null: not sent for review.
+        self.assertEqual(set(parsed["commands"][0]), {"type", "task_id", "result", "request_review"})
         self.assertNotIn(secret, json.dumps(parsed))
         self.assertIn("[redacted]", parsed["commands"][0]["result"])
 
