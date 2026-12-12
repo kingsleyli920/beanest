@@ -690,7 +690,7 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "{p0}：{p1}": "{p0}: {p1}",
   "需要权限确认：这一步要用到当前权限以外的操作。同意就按原计划做，不同意伙伴会换一种做法。": "Permission needed: this step needs something beyond the current permission. Approve to keep the plan, or decline and the partner will try another way.",
   "伙伴需要你定一个方向，具体问题见“讨论”。": "A partner needs you to pick a direction; the question is in Discussion.",
-  "在等外部条件，满足后点“继续”接着做。": "Waiting on an outside condition; click Continue once it is met.",
+  "在等这个任务之外的条件，豆窝会定时让负责的伙伴复查。": "Waiting on something outside this task; Beanest has the partner in charge check again from time to time.",
   "同意，按原计划做": "Approve, keep the plan",
   "同意「{p0}」需要的权限，按原计划继续。": "Approve the permission “{p0}” needs and continue as planned.",
   "不同意，换个做法": "Decline, try another way",
