@@ -330,6 +330,10 @@ class RoomStore:
                 # no row means the shared local login (all older sessions).
                 db.execute("CREATE TABLE IF NOT EXISTS native_session_homes (room_id TEXT NOT NULL, provider TEXT NOT NULL, "
                            "session_id TEXT NOT NULL, account_home TEXT NOT NULL, PRIMARY KEY(room_id,provider,session_id))")
+                # What a native session holds word for word (rule blocks, list entries), written
+                # only by a call that ended cleanly with no compaction; see prompt_session.
+                db.execute("CREATE TABLE IF NOT EXISTS prompt_sessions (room_id TEXT NOT NULL, provider TEXT NOT NULL, "
+                           "session_id TEXT NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY(room_id,provider,session_id))")
                 if "team_run_id" not in {column[1] for column in db.execute("PRAGMA table_info(executions)")}:
                     db.execute("BEGIN IMMEDIATE")
                     try:
@@ -1545,6 +1549,33 @@ class RoomStore:
             return {row[0]: row[1] for row in db.execute(
                 "SELECT session_id,account_home FROM native_session_homes WHERE room_id=?", (room_id,))}
 
+    def prompt_session(self, room_id, provider, session_id, job_id):
+        """(what this session holds word for word, or None; this call's claim seq).
+
+        The record counts only when the call that wrote it is this partner's
+        call right before the current one. A later call that ended any other
+        way (failed, cancelled, compacted, unknown) wrote nothing, so the
+        record no longer matches and everything goes out in full again.
+        """
+        with self._connection() as db:
+            claims = db.execute("SELECT seq,json_extract(value_json,'$.job_id') FROM events WHERE room_id=? "
+                                "AND json_extract(value_json,'$.sender')=? AND json_extract(value_json,'$.kind')='job_claimed' "
+                                "ORDER BY seq DESC LIMIT 2", (room_id, provider)).fetchall()
+            if not claims or claims[0][1] != job_id:
+                return None, None
+            row = (db.execute("SELECT record_json FROM prompt_sessions WHERE room_id=? AND provider=? AND session_id=?",
+                              (room_id, provider, session_id)).fetchone() if session_id else None)
+            record = json.loads(row[0]) if row is not None else None
+            if record is None or len(claims) < 2 or record.get("claim_seq") != claims[1][0]:
+                record = None
+            return record, claims[0][0]
+
+    def keep_prompt_session(self, room_id, provider, session_id, record):
+        with self._connection(write=True) as db:
+            db.execute("INSERT INTO prompt_sessions(room_id,provider,session_id,record_json) VALUES (?,?,?,?) "
+                       "ON CONFLICT(room_id,provider,session_id) DO UPDATE SET record_json=excluded.record_json",
+                       (room_id, provider, session_id, json.dumps(record, sort_keys=True)))
+
     def provider_working(self, provider):
         with self._connection() as db:
             return db.execute("SELECT 1 FROM jobs WHERE provider=? AND status='working' LIMIT 1", (provider,)).fetchone() is not None
@@ -1654,7 +1685,8 @@ class RoomStore:
         for table in ("partner_load", "partner_phase_load", "project_inspections", "native_executions", "executions", "team_jobs", "shared_tasks", "team_members"):
             db.execute("DELETE FROM " + table + " WHERE room_id=?", (room_id,))
         db.execute("DELETE FROM objective_progress WHERE objective_id IN (SELECT id FROM objectives WHERE room_id=?)", (room_id,))
-        for table in ("native_workspaces", "native_handoffs", "native_handoff_exports", "native_session_history", "native_session_homes", "requests",
+        for table in ("native_workspaces", "native_handoffs", "native_handoff_exports", "native_session_history", "native_session_homes",
+                      "prompt_sessions", "requests",
                       "events", "jobs", "members", "team_runs", "objectives", "teams", "rooms"):
             db.execute("DELETE FROM " + table + " WHERE " + ("id" if table == "rooms" else "room_id") + "=?", (room_id,))
 

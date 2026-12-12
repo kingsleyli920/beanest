@@ -7206,7 +7206,9 @@ class RoomService(RoomPromptMixin):
                             await self._wait_for_connection(job, outages)
                             timeout = seconds_available(job["deadline"], self.clock())
                             job["session_id"] = result["session_id"]
-                            if outages == 1:
+                            if self._retry_in_full(job, result):
+                                prompt = CONNECTION_RESTORED_NOTICE + job.pop("prompt_in_full")
+                            elif outages == 1:
                                 prompt = CONNECTION_RESTORED_NOTICE + prompt
                             self.store.record_call_retry(job["id"], outages, "connection_restored")
                             continue
@@ -7217,6 +7219,8 @@ class RoomService(RoomPromptMixin):
                         if died or limited:
                             attempts += 1
                             invoked, cleanup_confirmed = False, True
+                            if self._retry_in_full(job, result):
+                                prompt = job.pop("prompt_in_full")
                             if native and limited:
                                 # Only so a room purge can find the session the refused call opened.
                                 self._retain_native_session_identity(job, result["native_execution"], result.get("session_id"))
@@ -7539,6 +7543,7 @@ class RoomService(RoomPromptMixin):
         return {"revision": current["revision"], "digest": _project_digest(current), "files": files}
 
     def _finish(self, job, result):
+        self._keep_prompt_session(job, result)
         partner_operation = self.store.partner_interruption(job["id"])
         if partner_operation:
             self.store.finish_partner_interruption(job["id"], partner_operation["id"], invoked=True)
