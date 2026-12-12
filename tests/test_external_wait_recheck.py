@@ -172,5 +172,45 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
                           "T2": ("blocked", "user_decision", "Pick A or B.")})
         self.assertEqual(len(self.events(after, "objective_decision_required")), asked)
 
+    async def test_work_that_waits_behind_the_outside_condition_runs_once_it_holds(self):
+        # Catches: a task that only depended on the waiting one being frozen by the stop and
+        # never handed out again, so the room stayed unfinished after the condition held.
+        original = self.handler
+        state = {"free": False, "calls": []}
+
+        def handler(agent, context, cwd):
+            phase, task, board = context["job"]["job_phase"], context["task"], context["team"]
+            if phase in {"work", "review"}:
+                state["calls"].append((phase, task["id"]))
+            if phase in {"plan", "coordinate"} and not board["tasks"] and agent == board["plan_author"]:
+                return native.native_reply(context, [
+                    native.proposal("T1", paths=["main.py", "notes.md"], capability="python"),
+                    native.proposal("T2", paths=["after.md"], capability="python", dependencies=["T1"]), {"type": "plan_ready"}])
+            if phase == "work" and task["id"] == "T1" and not state["free"]:
+                return native.native_reply(context, [{"type": "block", "task_id": "T1", "cause": "external_dependency",
+                                                      "reason": "Another room still holds the exclusive lease."}])
+            if phase == "work" and task["id"] == "T2":
+                return native.native_reply(context, [{"type": "complete", "task_id": "T2", "result": "Did the step that came after."}])
+            if phase == "review" and task["id"] == "T2":
+                return native.native_reply(context, [{"type": "review", "task_id": "T2", "verdict": "accept", "reason": "Read it."}])
+            return original(agent, context, cwd)
+        self.fake.handler = handler
+        room = (await self.create())["room"]["id"]
+        await self.settle()
+        stopped = await self.service.read_room(room)
+        self.assertEqual({task["id"]: (task["status"], task["block_cause"], task["blocked_reason"]) for task in stopped["team"]["tasks"]},
+                         {"T1": ("blocked", "external_dependency", "Another room still holds the exclusive lease."),
+                          "T2": ("blocked", None, "external_dependency_waiting")})
+        state["calls"].clear()
+        await self.retry(room)
+        self.assertEqual(state["calls"], [("work", "T1")])
+        state["calls"].clear()
+        state["free"] = True
+        await self.retry(room)
+        done = await self.service.read_room(room)
+        self.assertEqual(sorted(state["calls"]), [("review", "T1"), ("review", "T2"), ("work", "T1"), ("work", "T2")])
+        self.assertEqual((done["objective"]["status"], {task["id"]: task["status"] for task in done["team"]["tasks"]}),
+                         ("complete", {"T1": "accepted", "T2": "accepted"}))
+
 if __name__ == "__main__":
     unittest.main()

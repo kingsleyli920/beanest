@@ -2993,11 +2993,10 @@ class TeamStore:
         return set(json.loads(row[0])["task_ids"]) if row else set()
 
     def _outside_waits(self, db, room_id, blocked):
-        """Blocked tasks that wait for something outside the room and have nothing to replan:
+        """Blocked tasks that wait for something outside the room with no replan asked for:
         their owners looked in this run and it was still missing."""
-        rechecked = self._rechecked_outside_waits(db, room_id)
         return {task["id"] for task in blocked if task["block_cause"] == "external_dependency"
-                and task["internal_replan_revision"] is None and task["id"] in rechecked}
+                and task["internal_replan_revision"] is None}
 
     def _wait_outside(self, db, room_id, outside):
         # Nothing is left but what the room cannot bring about. The run ends saying so; the
