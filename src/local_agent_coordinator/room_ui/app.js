@@ -61,8 +61,6 @@ const executionLabels = localizedLabels({
   deadline_exceeded: '本轮期限已到，执行结果仍需核对。',
   objective_calls_exhausted: '本目标的调用上限已到，进度已保留，没有继续派发。',
   objective_deadline_exceeded: '本目标的时限已到，进度已保留，没有重新计时。',
-  objective_stage_limit: '本目标已达到阶段上限，成果和记录仍保留。',
-  objective_checkpoint_disagreed: '伙伴对下一步的判断不一致，需要你决定。',
   objective_scope_confirmation: '下一步可能超出原目标，需要你明确安排。',
   objective_decision_required: '等待你的回复，具体问题见聊天。',
   all_partners_quota_exhausted: '伙伴的额度都用完了，进度已保留。有伙伴额度恢复后会自动继续。',
@@ -150,7 +148,6 @@ const errorLabels = localizedLabels({
   native_recovery_diagnostic_unconfirmed: '现场记录暂时对不上，已保留文件和记录；核对后再继续。',
   objective_calls_exhausted: '本目标的调用上限已到，成果和记录保留。',
   objective_deadline_exceeded: '本目标的时限已到，没有重新计时。',
-  objective_stage_limit: '本目标的阶段上限已到，已有成果和记录保留。',
   all_partners_quota_exhausted: '伙伴的额度都用完了，正在等额度恢复，进度已保留。想让某位伙伴现在就试，把消息单独发给它。',
   invalid_execution_policy: '任务设置与当前服务不兼容，请更新本地服务后继续。',
   invalid_runtime_settings: '运行设置不符合要求，请重新选择权限、模型和思考强度。',
@@ -371,8 +368,7 @@ const selfCorrectedCodes = new Set([...replyCorrectedCodes, 'team_scope_conflict
 // continues every other stop of an autonomous objective, again and again
 // with a growing pause; it never gives one up to the user.
 const userStopCodes = new Set(['cancel_requested', 'lifecycle_requested', 'explicit_new_attempt',
-  'objective_calls_exhausted', 'objective_deadline_exceeded', 'objective_stage_limit',
-  'objective_decision_required', 'objective_checkpoint_disagreed',
+  'objective_calls_exhausted', 'objective_deadline_exceeded', 'objective_decision_required',
   'partner_account_home_changed']);
 const keepSceneCodes = new Set(['project_commit_unconfirmed', 'native_cleanup_unconfirmed', 'team_cleanup_unconfirmed',
   'native_recovery_cleanup_unconfirmed', 'session_identity_changed', 'session_identity_unknown',
