@@ -74,7 +74,8 @@ class CheckpointRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(revisions), 1)
         self.assertEqual(revisions[0]["feedback"]["proposal_digest"], digests[0])
         self.assertEqual(revisions[0]["feedback"]["proposal"]["decision"], "continue")
-        self.assertFalse(any(event["kind"] == "objective_checkpoint_finished" and event.get("code") == "objective_checkpoint_disagreed" for event in final["events"]))
+        # A returned review never ends the checkpoint on a stop for the user.
+        self.assertFalse(any(event["kind"] == "objective_checkpoint_finished" and event.get("code") for event in final["events"]))
         self.assertTrue(all(job["status"] == "completed" for job in final["jobs"]))
         self.assertEqual(self.service._project(room).files_for_paths(["main.py"])[0]["content"], "VALUE = 3\n")
 
@@ -98,7 +99,7 @@ class CheckpointRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(observed["work"]), 2)
         self.assertEqual([event["decision"] for event in final["events"] if event["kind"] == "objective_checkpoint_finished"],
                          ["continue", "complete"])
-        self.assertFalse(any(event.get("code") == "objective_checkpoint_disagreed" for event in final["events"]))
+        self.assertFalse(any(event["kind"] == "objective_checkpoint_finished" and event.get("code") for event in final["events"]))
 
     async def test_pause_preserves_feedback_and_resume_queues_the_revision_once(self):
         base, observed = self.revision_scenario()
@@ -153,7 +154,8 @@ class CheckpointRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({context["objective"]["checkpoint_proposal"]["proposal_digest"] for context in reviews}), 1)
         self.assertEqual(final["objective"]["stage"], 1)
         self.assertEqual(len([call for call in self.fake.calls if call["context"]["job"]["job_phase"] == "work"]), 1)
-        self.assertFalse(any(event["kind"] == "objective_checkpoint_finished" and event.get("code") == "objective_checkpoint_disagreed" for event in final["events"]))
+        # A returned review never ends the checkpoint on a stop for the user.
+        self.assertFalse(any(event["kind"] == "objective_checkpoint_finished" and event.get("code") for event in final["events"]))
 
     async def test_four_distinct_assessment_revisions_continue_on_the_same_delivered_file_evidence(self):
         base, observed = self.revision_scenario()
@@ -337,5 +339,5 @@ class CheckpointRevisionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(revisions[0]["feedback"]["proposal"]["decision"], decision)
                 self.assertNotEqual(observed["reviews"][0]["objective"]["checkpoint_proposal"]["proposal_digest"],
                                     observed["reviews"][1]["objective"]["checkpoint_proposal"]["proposal_digest"])
-                self.assertFalse(any(event.get("code") in {"objective_checkpoint_disagreed", "objective_scope_confirmation", "objective_decision_required"}
+                self.assertFalse(any(event.get("code") in {"objective_scope_confirmation", "objective_decision_required"}
                                      for event in final["events"]))

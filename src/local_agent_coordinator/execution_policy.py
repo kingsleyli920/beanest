@@ -52,11 +52,6 @@ def calls_available(remaining, minimum=1):
     return remaining is None or remaining >= minimum
 
 
-def stage_available(policy, stage):
-    """Stage counts are observations, never a reason to stop useful work."""
-    return True
-
-
 def public_deadline(stored_deadline):
     """Zero stores an explicitly omitted autonomous deadline in legacy columns."""
     return stored_deadline if stored_deadline else None

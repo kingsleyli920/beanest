@@ -3,8 +3,9 @@ from pathlib import Path
 import re
 import unittest
 
+from local_agent_coordinator.collaboration_view import _REASONS
 from local_agent_coordinator.native_outcome import FORMAT_ERRORS
-from local_agent_coordinator.stop_policy import KEEP_SCENE, USER_STOPS, continues_automatically
+from local_agent_coordinator.stop_policy import KEEP_SCENE, OWN_RECOVERY, USER_STOPS, continues_automatically
 
 APP = Path(__file__).resolve().parent.parent / "src/local_agent_coordinator/room_ui/app.js"
 
@@ -24,6 +25,15 @@ def js_set(name, source=None):
         else:
             raise AssertionError(f"{name} holds an entry this check cannot read: {item!r}")
     return literals, spreads
+
+
+def js_label_keys(name):
+    """The codes of `const name = localizedLabels({ code: '…', … });`."""
+    found = re.findall(r"const " + re.escape(name) + r" = localizedLabels\(\{(.*?)\n\}\);", APP.read_text(encoding="utf-8"), re.S)
+    if len(found) != 1:
+        raise AssertionError(f"expected exactly one label table named {name}, found {len(found)}")
+    # A key starts a line or follows a comma (several short entries can share a line).
+    return set(re.findall(r"(?:^|,)\s*([a-z][a-z0-9_]*):\s", found[0], re.M))
 
 
 class CodeSetMirrorTests(unittest.TestCase):
@@ -48,6 +58,17 @@ class CodeSetMirrorTests(unittest.TestCase):
         # Catches the page disagreeing with the host about which stops wait for the user.
         self.assertEqual(js_set("userStopCodes"), (set(USER_STOPS), set()))
         self.assertEqual(js_set("keepSceneCodes"), (set(KEEP_SCENE), set()))
+
+    def test_every_stop_the_policy_names_has_its_own_words_on_both_sides(self):
+        # Catches a stop code that only shows the generic fallback ("本轮结果需要核对。" on the
+        # page, "协作因异常停止" in the outcome), and copy for the two stops nothing can
+        # produce any more coming back.
+        codes = USER_STOPS | KEEP_SCENE | OWN_RECOVERY
+        page = js_label_keys("executionLabels") | js_label_keys("errorLabels")
+        self.assertEqual(sorted(codes - page), [])
+        self.assertEqual(sorted(codes - set(_REASONS)), [])
+        for retired in ("objective_stage_limit", "objective_checkpoint_disagreed"):
+            self.assertNotIn(retired, page | set(_REASONS))
 
     def test_reader_refuses_an_entry_it_cannot_understand(self):
         # Catches the check going blind if a Set is rewritten in a form it cannot parse.
