@@ -4082,8 +4082,10 @@ class RoomService(RoomPromptMixin):
         if (candidate.get("inspection_observation") is not None
                 and observation["files"] != candidate["inspection_observation"]["files"]):
             raise RoomError("native_recovery_unpublished_changes")
+        # The refused reply's record, or what the host wrote to those files since (held_work_merged).
         rejection = next((event["observation"] for event in reversed(snapshot["events"])
-                          if event["kind"] == "native_submission_rejected" and event.get("job_id") == candidate["job_id"]), None)
+                          if event["kind"] == "native_submission_rejected" and event.get("job_id") == candidate["job_id"]
+                          or event["kind"] == "held_work_merged" and event.get("source_job_id") == candidate["job_id"]), None)
         if rejection is not None and observation["files"] != rejection["files"]:
             raise RoomError("native_recovery_unpublished_changes")
         # Read again to catch changes during the filesystem audit itself. A
@@ -6696,7 +6698,14 @@ class RoomService(RoomPromptMixin):
             else:
                 # Unpublished work that meets a newer shared version is merged as git
                 # merges, except files the host holds frozen for an audit of exact bytes.
-                frozen = set(self.store.partner_retained_files(job["room_id"], job["provider"]))
+                # A held-back task's kept edits merge too, while they are still exactly
+                # what the host recorded: the host then records what it wrote. Its
+                # partner may have to review a result on those files, and kept frozen
+                # they would read as neither that result nor a recorded state.
+                held = [item for item in self.store.held_retained_work(job["room_id"], job["provider"], job["team"]["task_id"])
+                        if all(self._private_digest(state, path) == file["sha256"] for path, file in item["files"].items())]
+                frozen = set(self.store.partner_retained_files(job["room_id"], job["provider"])) - {
+                    path for item in held for path in item["files"]}
                 if directed_retained:
                     frozen.update(file["path"] for file in directed_retained["observation"]["files"])
                 if job["team"]["job_phase"] == "plan":
@@ -6704,6 +6713,7 @@ class RoomService(RoomPromptMixin):
                     frozen.update(earlier["write_paths"] if earlier else [])
                 state = native_workspace.sync_workspace(state["project"], state, export, incoming, cancelled=cancelled,
                                                         merge=True, frozen=frozen)
+                self._record_held_merges(job, state, held)
             state.update(revision=incoming["revision"], index_sha256=incoming["index_sha256"], blocked=[])
             if directed_retained and state["project"] == directed_retained["source_project"]:
                 paths = [file["path"] for file in directed_retained["observation"]["files"]]
@@ -6744,6 +6754,28 @@ class RoomService(RoomPromptMixin):
             if export.exists():
                 import shutil
                 shutil.rmtree(export)
+
+    def _record_held_merges(self, job, state, held):
+        """Record what a held-back task's kept files hold after this call's start synced them.
+
+        Each changed file keeps the task's edit: merged with the newer shared
+        version, or, where both changed the same lines, between git's markers with
+        the kept bytes under the conflict's yours_path; that conflict goes back
+        with the task. The record is what the host audits those files against
+        until the task works again (_audited_native_changes)."""
+        manifest = {entry["path"]: entry["sha256"] for entry in state["files"]}
+        conflicts = {item["path"] for item in state.get("conflicts", [])}
+        changed = []
+        for item in held:
+            files = [{"path": path, "previous_sha256": manifest.get(path), "sha256": self._private_digest(state, path)}
+                     for path in sorted(item["files"])]
+            if all((file["previous_sha256"], file["sha256"]) == (item["files"][file["path"]].get("previous_sha256"),
+                                                                item["files"][file["path"]]["sha256"]) for file in files):
+                continue
+            changed.append({**{key: item[key] for key in ("task_id", "run_id", "assignment_epoch", "result_version", "source_job_id")},
+                            "files": files, "conflict_paths": sorted(path for path in item["files"] if path in conflicts)})
+        if changed:
+            self.store.record_held_work_merged(job["id"], changed)
 
     async def _native_workspace_for_job(self, job):
         stop = threading.Event()
@@ -7210,9 +7242,14 @@ class RoomService(RoomPromptMixin):
         held = {path: file for path, file in held.items() if path not in allowed}
         changes = native_workspace.collect_changes(state["project"], state, sorted(set(allowed) | set(held)), resolved_conflicts=resolved)
         observed = self._native_metadata_observation(state, changes, list(held), [])
-        if any(file["sha256"] != held[file["path"]]["sha256"] for file in observed["files"]):
+        # A kept file still in conflict with a newer shared version is never collected; its
+        # bytes are what is kept, and the conflict is that task's, not this call's.
+        conflicted = {item["path"] for item in changes["blocked"] if item["path"] in held}
+        if any((self._private_digest(state, file["path"]) if file["path"] in conflicted else file["sha256"])
+               != held[file["path"]]["sha256"] for file in observed["files"]):
             raise RoomError("native_recovery_unpublished_changes")
         return {**changes, "files": [file for file in changes["files"] if file["path"] in allowed],
+                "blocked": [item for item in changes["blocked"] if item["path"] not in held],
                 "retained_files": [{"path": path, "sha256": held[path]["sha256"]} for path in sorted(held)]}
 
     def _finish_partner_handoff_inspection(self, job, parsed, identity, usage, observation):

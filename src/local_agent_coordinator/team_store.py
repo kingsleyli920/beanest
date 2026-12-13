@@ -3952,9 +3952,15 @@ class TeamStore:
                         choices, review_kind = [task["owner"]], "self_check"
                 self_check = review_kind != "independent_review"
                 order = self._fair_order(db, room_id, choices)
+                # A partner whose private copy keeps a held-back task's edits to a file this result
+                # changed would read them merged into it: another partner reviews first, then another
+                # session of that partner, and it reviews itself only when there is neither.
+                keeping = [] if self_check else [provider for provider in order if self._keeps_held_edits(db, room_id, provider, task)]
+                clear = [provider for provider in order if provider not in keeping]
                 # An account down to its reserve waits out a busy reviewer instead of taking the review.
-                spared = [provider for provider in order if provider not in self._reserved(db, room_id)]
-                for provider in spared or order:
+                reserved = self._reserved(db, room_id)
+                spared = [provider for provider in clear if provider not in reserved]
+                for provider in spared or clear:
                     db.execute("UPDATE shared_tasks SET review_kind=? WHERE room_id=? AND run_id=? AND id=?",
                                (review_kind, room_id, team["current_run_id"], task["id"]))
                     task = self.task(db, room_id, task["id"])
@@ -3963,7 +3969,11 @@ class TeamStore:
                         changed = True
                         break
                 else:
-                    changed = (not self_check and self._review_in_parallel(db, room_id, task, spared or order)) or changed
+                    if not self_check and clear and self._review_in_parallel(db, room_id, task, spared or clear):
+                        changed = True
+                    elif keeping and (self._review_in_other_session(db, room_id, task, keeping)
+                                      or not clear and self._review_keeping_held_edits(db, room_id, task, keeping, reserved)):
+                        changed = True
             elif task["status"] == "waiting_peer":
                 changed = self._queue(db, room_id, task["help_to"], "help", task=task) or changed
             elif task["status"] == "assigned":
@@ -4242,6 +4252,52 @@ class TeamStore:
                                   task_id=task["id"], reviewer=lane, parallel_session=parallel_sessions.lane_number(lane))
                 return True
         return False
+
+    def _keeps_held_edits(self, db, room_id, member, task):
+        """Whether member's private copy may keep a held-back task's unpublished edits to a file
+        this result changed: the files its own blocked task lists (_set_aside_paths) and those a
+        refused reply of that task left kept for the host's audit (RoomStore.held_retained_work)."""
+        paths = {path.casefold() for path in json.loads(task["write_paths_json"])}
+        paths |= {file["path"].casefold() for file in json.loads(task["result_files_json"] or "[]") or []}
+        kept = self._set_aside_paths(db, room_id, task["run_id"], member)
+        kept |= {file["path"].casefold() for _, event in self.store._retained_records(db, room_id, member, held_only=True)
+                 for file in event["observation"]["files"]}
+        return bool(paths & kept)
+
+    def _assign_review(self, db, room_id, task, reviewer):
+        db.execute("UPDATE shared_tasks SET review_kind='independent_review' WHERE room_id=? AND run_id=? AND id=?",
+                   (room_id, task["run_id"], task["id"]))
+        if not self._queue(db, room_id, reviewer, "review", task=self.task(db, room_id, task["id"])):
+            return False
+        db.execute("UPDATE shared_tasks SET reviewer=? WHERE room_id=? AND run_id=? AND id=?",
+                   (reviewer, room_id, task["run_id"], task["id"]))
+        return True
+
+    def _review_in_other_session(self, db, room_id, task, keeping):
+        """Hand a review to another session of a partner whose own private copy keeps held-back edits to its files.
+
+        That session has a private copy of its own, which must keep no such edits
+        either; the same rules decide whether the partner may run one more session
+        (its limit, its quota, its share)."""
+        room = self._parallel_room(db, room_id, list(keeping))
+        for partner in keeping:
+            if partner not in room:
+                continue
+            lane, _ = self._lane_for(db, room_id, partner, task, {}, room[partner][0])
+            if lane is None or lane == partner or self._keeps_held_edits(db, room_id, lane, task):
+                continue
+            if self._assign_review(db, room_id, task, lane):
+                self.store._event(db, room_id, "review_taken_in_parallel", sender="system", run_id=task["run_id"],
+                                  task_id=task["id"], reviewer=lane, parallel_session=parallel_sessions.lane_number(lane))
+                return True
+        return False
+
+    def _review_keeping_held_edits(self, db, room_id, task, keeping, reserved):
+        """Nobody else can review the result: a partner keeping held-back edits to its files does.
+        Its call's start merges them with the result as git merges, and the host records what
+        it wrote (RoomService._record_held_merges); a conflict goes back with the held task."""
+        spared = [provider for provider in keeping if provider not in reserved]
+        return any(self._assign_review(db, room_id, task, provider) for provider in spared or keeping)
 
     def _take_in_parallel(self, db, room_id, members, ready, by_id):
         """Hand ready tasks no free partner took to partners that can work on one more at once.
