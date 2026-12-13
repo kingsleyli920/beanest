@@ -5156,16 +5156,23 @@ class RoomStore:
             self._settle(db, room_id)
             return result
 
-    def answer_task(self, room_id, request_id, *, run_id, task_id, text):
-        """Record the user's answer to one waiting task once per request; a repeated request changes nothing."""
-        text = checked_message(text)
-        parameters = ["answer_task", room_id, run_id, task_id, text]
+    def answer_task(self, room_id, request_id, *, run_id, task_id, text, option=None):
+        """Record the user's answer to one waiting task once per request; a repeated request changes nothing.
+
+        option, the label of one of the options the task offers, is an answer by itself; text then
+        adds the user's own words and may be empty."""
+        if option is None:
+            text = checked_message(text)
+        else:
+            option = checked_text(option)
+            text = checked_message(text) if isinstance(text, str) and text.strip() else ""
+        parameters = ["answer_task", room_id, run_id, task_id, text, *([option] if option is not None else [])]
         with self._connection(write=True) as db:
             self._require_active(self._room(db, room_id))
             key, fingerprint, previous = self._request(db, request_id, parameters)
             if previous is not None:
                 return False
-            self._team.answer_blocked_task(db, room_id, checked_id(run_id), task_id, text)
+            self._team.answer_blocked_task(db, room_id, checked_id(run_id), task_id, text, option)
             self._remember_request(db, key, fingerprint, room_id)
             db.execute("UPDATE rooms SET blocked_reason=NULL WHERE id=? AND blocked_reason='needs_user'", (room_id,))
             self._settle(db, room_id)
@@ -6513,8 +6520,8 @@ class RoomStore:
                 self._event(db, room_id, "message", sender=provider, recipient="all", job_id=job_id,
                             text=question, native_question=True)
                 if is_team and team_context["task_id"] is not None:
-                    db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause='permission_required' "
-                               "WHERE room_id=? AND run_id=? AND id=?",
+                    db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause='permission_required',"
+                               "block_ask_json=NULL WHERE room_id=? AND run_id=? AND id=?",
                                (question, room_id, team_context["run_id"], team_context["task_id"]))
                     self._team.reconcile(db, room_id)
                 db.execute("UPDATE members SET status='needs_user' WHERE room_id=? AND provider=?", (room_id, provider))

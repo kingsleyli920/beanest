@@ -1363,5 +1363,10 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "登录失效、密钥被拒或订阅没有权限，房间里没有别的伙伴能接着做。处理好它的账号后，说一声或点“继续”，豆窝会再试它一次。": "Its login expired, its key was rejected, or its subscription has no access, and no other partner in this room can carry on. Once its account is sorted out, say so or press Continue and Beanest will try it once more.",
   "{p0}的账号拒绝了调用，需要你处理它的账号。": "{p0}: the account refused its calls; please sort out that account.",
   "{p0} 的账号拒绝了调用（登录失效、密钥被拒或订阅没有权限），房间里没有别的伙伴能接着做。": "{p0}'s account refused the call (expired login, rejected key or a subscription without access), and no other partner in this room can carry on.",
-  "处理好 {p0} 的账号后，说一声或点“继续”，豆窝会再试它一次。": "Once {p0}'s account is sorted out, say so or press Continue and Beanest will try it once more."
+  "处理好 {p0} 的账号后，说一声或点“继续”，豆窝会再试它一次。": "Once {p0}'s account is sorted out, say so or press Continue and Beanest will try it once more.",
+  "推荐": "Recommended",
+  "展开全文": "Show all",
+  "「{p0}」：{p1}": "\"{p0}\": {p1}",
+  "想补充的话（可不填），或不选上面的，直接写你的决定": "Anything to add (optional), or skip the options and write your own decision",
+  "伙伴刚换了问题或选项，看看最新的再选。": "The partner just changed the question or its options. Check the latest ones and choose again.",
 });

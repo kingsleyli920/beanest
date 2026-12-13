@@ -134,7 +134,7 @@ ERROR_STATUS = {
     "objective_reassessment_unavailable":409,
     "team_task_not_found":404, "task_already_withdrawn":409, "task_withdraw_finished":409,
     "task_withdraw_busy":409, "task_withdraw_dependents":409, "task_withdrawal_pending":409, "task_withdraw_unconfirmed":409,
-    "user_task_withdraw_required":403, "task_answer_unavailable":409, "user_task_answer_required":403,
+    "user_task_withdraw_required":403, "task_answer_unavailable":409, "task_answer_option_changed":409, "user_task_answer_required":403,
 }
 
 
@@ -813,12 +813,20 @@ class _RoomHandler(_Handler):
         if match and match[2] == "answer-task":
             if mcp:
                 raise _HTTPError(403, "user_task_answer_required")
-            if (set(body) != {"request_id", "run_id", "task_id", "text"} or not self._text(body.get("request_id"), 512)
+            # option: the label of the option the user clicked, an answer by itself; text then adds their words, if any.
+            chosen = "option" in body
+            if (set(body) - {"option"} != {"request_id", "run_id", "task_id", "text"} or not self._text(body.get("request_id"), 512)
                     or not isinstance(body.get("run_id"), str) or re.fullmatch(TASK_ID, body["run_id"]) is None
                     or not isinstance(body.get("task_id"), str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", body["task_id"]) is None
-                    or not self._message_text(body.get("text"))):
+                    or chosen and (not isinstance(body["option"], str) or not body["option"].strip())
+                    or not isinstance(body.get("text"), str)):
                 raise _HTTPError(400, "invalid_arguments")
-            return await service.answer_task(match[1], body["request_id"], run_id=body["run_id"], task_id=body["task_id"], text=body["text"])
+            if chosen:
+                self._message_text(body["option"])
+            if not chosen or body["text"].strip():
+                self._message_text(body["text"])
+            return await service.answer_task(match[1], body["request_id"], run_id=body["run_id"], task_id=body["task_id"],
+                                             text=body["text"], option=body.get("option"))
         raise _HTTPError(404, "route_not_found")
 
 
