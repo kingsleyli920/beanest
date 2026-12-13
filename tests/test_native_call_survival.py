@@ -62,6 +62,12 @@ class NativeCallSurvivalTests(unittest.IsolatedAsyncioTestCase):
         self.cleanup_pids = []
 
     def tearDown(self):
+        # Whatever a test left running (a detached call nobody resumed).
+        for directory in (self.root / 'calls').glob('*'):
+            for _ in range(100):
+                if not native.end_native_call(directory):
+                    break
+                time.sleep(0.05)
         for pid in self.cleanup_pids:
             try:
                 os.killpg(pid, signal.SIGKILL)

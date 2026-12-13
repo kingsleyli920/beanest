@@ -135,6 +135,12 @@ _QUOTA_REFUSALS = frozenset({"all_partners_quota_exhausted", "agent_quota_exhaus
 # A recoverable stop is continued after this pause, so cleanup receipts and
 # the dedicated quota recoveries settle first.
 _AUTO_CONTINUE_DELAY_SECONDS = 15
+# A call record (job.json in a native call's directory) of this version lets the
+# next service follow the call; one it does not know is not followed.
+_CALL_RECORD_VERSION = 1
+# How long a stopping service waits for a room's workers to all be in calls
+# that can run on without it (one preparing its call is about to be).
+_DETACH_WAIT_SECONDS = 2
 # A stop that comes back with no progress is continued again, after a pause
 # that grows with each repeat. The host never gives the stop up to the user:
 # a failure it cannot fix at once (a provider outage, a broken tool) usually
@@ -338,6 +344,14 @@ def _accepts_keyword(function, name):
     except (TypeError, ValueError):
         return False
     return any(item.name == name or item.kind is item.VAR_KEYWORD for item in parameters)
+
+
+def _names_keyword(function, name):
+    """Whether a transport names this keyword itself (one taking any keyword may ignore it)."""
+    try:
+        return name in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _native_command(candidate, index, allowed_kinds, transport_fields, nonempty_fields=frozenset()):
@@ -569,6 +583,9 @@ class RoomService(RoomPromptMixin):
         self.invoke = invoke
         self.native_invoke = native_invoke or native_adapters.invoke_native
         self._native_names_language = _accepts_keyword(self.native_invoke, "user_language")
+        # A transport that can keep its call running past this service (native_adapters.NativeCall).
+        self._native_durable = _names_keyword(self.native_invoke, "durable")
+        self.native_resume = native_adapters.resume_native
         self.route_available = network_state.route_available  # replaced in tests
         self.store = RoomStore(state_path, clock=clock,
                                agents={item["id"]: item["name"] for item in self.registry.describe()},
@@ -582,8 +599,13 @@ class RoomService(RoomPromptMixin):
             self.store.parallel_limits = self._parallel_limits
         self.user_outbox_scope = self.store.user_outbox_scope(hashlib.sha256(str(self.workspace.resolve()).encode()).hexdigest())
         self._outbox_submissions = set()
+        self._native_calls_dir = self.workspace.parent / "native-calls"
+        self._native_calls = {}     # job id -> the NativeCall of its running call
+        self._worker_calls = {}     # (room, member) -> the NativeCall its worker is in
         try:
-            self.store.recover()
+            self._resumable, self._abandoned_calls, kept = self._find_resumable_calls()
+            self.store.recover(keep=kept)
+            self._sweep_abandoned_calls()
         except BaseException:
             self.store.close()
             raise
@@ -6385,6 +6407,9 @@ class RoomService(RoomPromptMixin):
     def _wake_room(self, room_id):
         if self._closed or room_id in self._captures:
             return
+        if self._resumable:
+            # Before anything else reads the room: its calls are still running.
+            self._resume_detached_calls(room_id)
         self._resume_partner_operations()
         self._schedule_quota_handoff(room_id)
         current = self.store.snapshot(room_id)
@@ -7267,16 +7292,21 @@ class RoomService(RoomPromptMixin):
             raise RoomError("native_recovery_unpublished_changes")
         self.store.finish_job(job["id"], session_id=identity, message=parsed["message"], usage=usage, team_commands=[])
 
-    async def _with_progress_channel(self, job, invoke):
+    async def _with_progress_channel(self, job, invoke, existing=False, path=None):
         """Run one native call with its display-only progress file watched.
 
         Nothing here may change the call's outcome. In particular the cleanup
         awaits nothing, so a second cancellation cannot replace the transport's
-        CancelledError and lose its cleanup receipt.
+        CancelledError and lose its cleanup receipt. A call followed again
+        after a restart (existing) keeps the file it was started with, and a
+        call left running for the next service keeps its file.
         """
-        try:
-            path = job_progress.create_progress_file(self.workspace.parent / "native-progress")
-        except (OSError, ValueError):
+        if not existing:
+            try:
+                path = job_progress.create_progress_file(self.workspace.parent / "native-progress")
+            except (OSError, ValueError):
+                return await invoke({})
+        elif path is None:
             return await invoke({})
         watcher = asyncio.create_task(self._watch_progress_file(job, path))
         team = job.get("team") or {}
@@ -7285,12 +7315,260 @@ class RoomService(RoomPromptMixin):
                                              "phase": team.get("job_phase"), "task_id": team.get("task_id")}
             # Whatever arrived for this task's holder while nothing of it was running.
             self._carry_requests_to_holders(job["room_id"])
+        detached = False
         try:
             return await invoke({"progress_file": path})
+        except asyncio.CancelledError as error:
+            detached = getattr(error, "native_detached", False) is True
+            raise
         finally:
             self._call_inboxes.pop(job["id"], None)
             watcher.cancel()
-            job_progress.remove_progress_file(path)
+            if not detached:
+                job_progress.remove_progress_file(path)
+
+    def _read_call_record(self, directory):
+        """What this service wrote about a call it launched (job.json), or None."""
+        try:
+            info = os.lstat(directory / "job.json")
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            record = json.loads((directory / "job.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return None
+        if (not isinstance(record, dict) or record.get("version") != _CALL_RECORD_VERSION
+                or not all(isinstance(record.get(key), str) for key in ("job_id", "room_id", "provider", "prompt", "cwd"))
+                or not isinstance(record.get("job"), dict) or record["job"].get("id") != record["job_id"]
+                or record["job"].get("mode") != "native_project" or not isinstance(record["job"].get("team"), dict)
+                or not (record.get("progress_file") is None or isinstance(record["progress_file"], str))
+                or not isinstance(record.get("counters"), dict)):
+            return None
+        return {**record, "directory": directory}
+
+    def _find_resumable_calls(self):
+        """The calls the previous service left running that this one can follow again.
+
+        Returns ({(room, member): record}, [call directories to end and remove],
+        rooms to keep). A room is kept running only when every call working in
+        it can be followed and nothing else of it was under way; any other room
+        is settled by store.recover as before, and its calls are ended.
+        """
+        try:
+            directories = list(self._native_calls_dir.iterdir())
+        except OSError:
+            return {}, [], frozenset()
+        unfinished = self.store.unfinished_work()
+        jobs = unfinished["jobs"]
+        found, abandoned, doubled = {}, [], set()
+        for directory in directories:
+            record = self._read_call_record(directory)
+            job = jobs.get(record["job_id"]) if record is not None else None
+            if (job is None or job["status"] != "working" or (job["room_id"], job["provider"]) != (record["room_id"], record["provider"])
+                    or native_adapters.inspect_native_call(directory) is None):
+                abandoned.append(directory)
+            elif record["job_id"] in found or record["job_id"] in doubled:
+                # Two launches for one job: which came last is not known.
+                doubled.add(record["job_id"])
+                abandoned.append(directory)
+            else:
+                found[record["job_id"]] = record
+        for job_id in doubled:
+            abandoned.append(found.pop(job_id)["directory"])
+        working = {}
+        for job_id, job in jobs.items():
+            if job["status"] == "working":
+                working.setdefault(job["room_id"], []).append(job_id)
+        kept = frozenset(room for room, ids in working.items()
+                         if room not in unfinished["executing"] and all(job_id in found for job_id in ids))
+        resumable = {}
+        for record in found.values():
+            if record["room_id"] in kept:
+                resumable[(record["room_id"], record["provider"])] = record
+            else:
+                abandoned.append(record["directory"])
+        return resumable, abandoned, kept
+
+    def _sweep_abandoned_calls(self):
+        """End what calls no service will follow left running, then remove their records."""
+        remaining = []
+        for directory in self._abandoned_calls:
+            try:
+                alive = native_adapters.end_native_call(directory)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                alive = True
+            if alive:
+                remaining.append(directory)
+                continue
+            record = self._read_call_record(directory)
+            if record is not None and record["progress_file"] is not None:
+                progress = Path(record["progress_file"])
+                if progress.parent == self.workspace.parent / "native-progress":
+                    job_progress.remove_progress_file(progress)
+            native_adapters.remove_native_call(directory)
+        self._abandoned_calls = remaining
+
+    def _resume_detached_calls(self, room_id=None):
+        """Start following again the calls the previous service left running (all, or one room's)."""
+        rooms = set()
+        for key, record in list(self._resumable.items()):
+            task = self._workers.get(key)
+            if (room_id is not None and key[0] != room_id) or (task is not None and not task.done()):
+                continue
+            del self._resumable[key]
+            task = asyncio.create_task(self._work(key[0], key[1], resume=record))
+            self._workers[key] = task
+            task.add_done_callback(self._worker_done)
+            rooms.add(key[0])
+        if room_id is None:
+            for room in rooms:
+                # The other members go on as after any finished call.
+                self._wake(room)
+        return rooms
+
+    def _durable_kwargs(self, job, adapter, prompt, cwd, progress_kwargs, counters):
+        """A record that lets the next service follow this call, as invoke_native's durable; {} for none.
+
+        Kimi and other ACP partners answer their CLI's requests while it runs,
+        so their calls cannot go on without this service and are not recorded.
+        """
+        if not self._native_durable or adapter not in {"claude", "codex"}:
+            return {}
+        self._release_native_call(job)  # The last launch's result has been taken.
+        directory = None
+        try:
+            self._native_calls_dir.mkdir(mode=0o700, exist_ok=True)
+            info = os.lstat(self._native_calls_dir)
+            if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+                return {}
+            directory = self._native_calls_dir / str(uuid4())
+            directory.mkdir(mode=0o700)
+            progress = progress_kwargs.get("progress_file")
+            # Strict JSON: a call whose job cannot be written whole is not one to follow later.
+            text = json.dumps({"version": _CALL_RECORD_VERSION, "job_id": job["id"], "room_id": job["room_id"],
+                               "provider": job["provider"], "job": job, "prompt": prompt, "cwd": str(cwd),
+                               "progress_file": str(progress) if progress is not None else None,
+                               "counters": counters}, ensure_ascii=False, allow_nan=False)
+            descriptor = os.open(directory / "job.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                file.write(text)
+        except (OSError, TypeError, ValueError):
+            if directory is not None:
+                native_adapters.remove_native_call(directory)
+            return {}
+        call = native_adapters.NativeCall(directory)
+        self._native_calls[job["id"]] = call
+        self._worker_calls[(job["room_id"], job["provider"])] = call
+        return {"durable": call}
+
+    def _release_native_call(self, job):
+        """Forget the record of a call whose result was taken: what of it still runs is ended, then it is removed."""
+        call = self._native_calls.pop(job["id"], None)
+        if call is None:
+            return
+        key = (job.get("room_id"), job.get("provider"))
+        if self._worker_calls.get(key) is call:
+            del self._worker_calls[key]
+        self._abandoned_calls.append(call.directory)
+        self._sweep_abandoned_calls()
+
+    def _resumed_call(self, job, record, provider):
+        """What a call followed again needs to go on as if this service had launched it."""
+        call = native_adapters.NativeCall(record["directory"])
+        self._native_calls[job["id"]] = call
+        self._worker_calls[(job["room_id"], job["provider"])] = call
+        spec = self.registry.get(provider)
+        if spec is None or spec.adapter != job.get("adapter"):
+            # Its result could not be read as this partner's: what it left running is ended.
+            raise RoomError("agent_unavailable")
+        settings = job.get("runtime_settings")
+        choice = model_choice(settings["members"][partner_of(provider)]) if settings else None
+        runtime_kwargs = ({"runtime_settings": choice} if choice and choice.get("model") is not None else {})
+        if job["team"]["job_phase"] == "work":
+            key = (job["room_id"], job["provider"], job["team"]["run_id"], job["team"]["task_id"])
+            self._task_leftovers[key] = job.get("native_leftover") or {}
+        return spec, Path(record["cwd"]), record["prompt"], seconds_available(job["deadline"], self.clock()), runtime_kwargs
+
+    def _resume_operation(self, job, record):
+        """Follow again a call the previous service launched; its result is the call's result."""
+        call = self._native_calls[job["id"]]
+        self.store.record_native_call_resumed(job["id"])
+        progress = Path(record["progress_file"]) if record["progress_file"] is not None else None
+        if progress is not None and progress.parent != self.workspace.parent / "native-progress":
+            progress = None
+
+        async def follow(_progress_kwargs):
+            try:
+                return await self.native_resume(
+                    call, on_activity=lambda event, bound_job=job: self._record_native_event(bound_job, event))
+            except native_adapters.NativeCallLost:
+                # It could be followed when this service started and is gone now:
+                # its outcome is unknown, as for a process that died.
+                confirmed = await asyncio.to_thread(self._end_lost_call, call.directory)
+                observation = {"agent": job.get("adapter"), "permission": self._native_permission(job),
+                               "tool_calls": 0, "tool_results": 0, "side_effects_possible": True,
+                               "cleanup_confirmed": confirmed, "exit_code": None, "receipt_path": None}
+                return {"session_id": job["session_id"], "status": "failed", "failure_code": "native_process_or_protocol_failure",
+                        "text": "", "usage": None, "events": [], "cleanup_confirmed": confirmed, "native_execution": observation}
+        return self._with_progress_channel(job, follow, existing=True, path=progress)
+
+    @staticmethod
+    def _end_lost_call(directory):
+        for _ in range(50):
+            try:
+                if not native_adapters.end_native_call(directory):
+                    return True
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+            time.sleep(0.2)
+        return False
+
+    def _room_detachable(self, room_id):
+        """Every running worker of the room is in a call that can go on without this service, and nothing else runs."""
+        execution, capture = self._executions.get(room_id), self._captures.get(room_id)
+        handoff = self._quota_handoff_tasks.get(room_id)
+        if ((execution is not None and not execution.done()) or (capture is not None and not capture[0].done())
+                or (handoff is not None and not handoff.done())):
+            return False
+        workers = [key for key, task in self._workers.items() if key[0] == room_id and not task.done()]
+        return bool(workers) and all(self._worker_calls.get(key) is not None and self._worker_calls[key].following
+                                     for key in workers)
+
+    def _room_launching(self, room_id):
+        """Every running worker of the room has a call that can run on, and one is still starting."""
+        workers = [key for key, task in self._workers.items() if key[0] == room_id and not task.done()]
+        return bool(workers) and all(self._worker_calls.get(key) is not None for key in workers)
+
+    async def _detach_native_calls(self):
+        """Leave the calls of rooms that can go on without this service running; the rooms they are in."""
+        candidates = {key[0] for key, task in self._workers.items()
+                      if not task.done() and self._worker_calls.get(key) is not None}
+        if not candidates:
+            return set()
+        try:
+            executing = self.store.unfinished_work()["executing"]
+        except Exception:
+            return set()
+        # A room with any other work under way is stopped as before: the next
+        # service would not take it up again (see _find_resumable_calls).
+        candidates -= executing
+        limit = time.monotonic() + _DETACH_WAIT_SECONDS
+        while True:
+            ready = {room_id for room_id in candidates if self._room_detachable(room_id)}
+            if (time.monotonic() >= limit
+                    or not any(self._room_launching(room_id) for room_id in candidates - ready)):
+                break
+            await asyncio.sleep(0.05)
+        tasks = []
+        for key, task in list(self._workers.items()):
+            if key[0] in ready and not task.done():
+                call = self._worker_calls.get(key)
+                if call is not None:
+                    call.detach()
+                task.cancel()
+                tasks.append(task)
+        if tasks:
+            await asyncio.wait(tasks, timeout=10)
+        return ready
 
     def _hand_to_running_calls(self, room_id, partners, heading, text, *, kind, author, key=None, task_id=None):
         """Append something to the inbox of each of these partners' running work calls. Never raises."""
@@ -7369,92 +7647,105 @@ class RoomService(RoomPromptMixin):
             self.store.record_tool_interrupted(job["id"], reason="idle", commands=1,
                                                idle_seconds=idle if type(idle) is int and idle >= 0 else None)
 
-    async def _work(self, room_id, provider):
+    async def _work(self, room_id, provider, resume=None):
         while not self._closed:
-            if not self.store.queued_for(room_id, provider):
-                self._maybe_execute(room_id)
-                return
-            try:
-                await self._guard_availability([partner_of(provider)])
-            except RoomError as error:
-                if error.code not in {"agent_quota_exhausted", "agent_quota_unconfirmed"}:
-                    raise
-                if not self._retire_quota(room_id, provider, error.code):
-                    self.store.block_dispatch(room_id, provider, error.code)
-                else:
-                    self._wake(room_id)
-                return
-            bound_identity = self.partner_manager.account_identity(provider) if self.partner_manager is not None else None
-            home = self._partner_home(provider)
-            endpoint = self._partner_endpoint(provider)
-            job = self.store.claim(room_id, provider)
-            if job is None:
-                self._maybe_execute(room_id)
-                return
-            if job.get("mode") == "native_project":
-                job["partner_handoff_inspection"] = self.store.partner_inspection(job["id"])
+            record, resume = resume, None
+            if record is None:
+                if not self.store.queued_for(room_id, provider):
+                    self._maybe_execute(room_id)
+                    return
+                try:
+                    await self._guard_availability([partner_of(provider)])
+                except RoomError as error:
+                    if error.code not in {"agent_quota_exhausted", "agent_quota_unconfirmed"}:
+                        raise
+                    if not self._retire_quota(room_id, provider, error.code):
+                        self.store.block_dispatch(room_id, provider, error.code)
+                    else:
+                        self._wake(room_id)
+                    return
+                bound_identity = self.partner_manager.account_identity(provider) if self.partner_manager is not None else None
+                home = self._partner_home(provider)
+                endpoint = self._partner_endpoint(provider)
+                job = self.store.claim(room_id, provider)
+                if job is None:
+                    self._maybe_execute(room_id)
+                    return
+                if job.get("mode") == "native_project":
+                    job["partner_handoff_inspection"] = self.store.partner_inspection(job["id"])
+            else:
+                # A call the previous service left running: its job was claimed then.
+                bound_identity = self.partner_manager.account_identity(provider) if self.partner_manager is not None else None
+                home = self._partner_home(provider)
+                endpoint = self._partner_endpoint(provider)
+                job = record["job"]
             invoked = False
             cleanup_confirmed = True
             retire_reason = None
             native = job.get("mode") == "native_project"
+            detached = False
             try:
-                cwd = self.workspace / room_id / provider
-                if cwd.is_symlink() or cwd.parent.is_symlink():
-                    raise RoomError("invalid_workspace")
-                cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
-                remaining = seconds_available(job["deadline"], self.clock())
-                timeout = remaining
-                if timeout is not None and timeout <= 0:
-                    raise RoomError("deadline_exceeded")
-                spec = self.registry.get(provider)
-                if spec is None or (job.get("adapter") and job["adapter"] != spec.adapter):
-                    raise RoomError("agent_unavailable")
-                if job["session_id"] and self._session_home(room_id, provider, job["session_id"]) != home:
-                    # The session lives in the other login's home. Resuming it
-                    # under this account would fail or cross accounts.
-                    raise RoomError("partner_account_home_changed")
-                settings = job.get("runtime_settings")
-                choice = model_choice(settings["members"][partner_of(provider)]) if settings else None
-                runtime_kwargs = ({"runtime_settings": choice} if choice and choice.get("model") is not None else {})
-                if runtime_kwargs and not spec.supports_runtime_settings:
-                    raise RoomError("runtime_settings_unsupported")
-                prompt = self._prompt(job)
-                if native:
-                    job["native_partial_inspection"] = self.store.native_partial_inspection(job["id"])
-                    job["native_readonly_discussion"] = next((event["observation"] for event in reversed(
-                        self.store.snapshot(room_id)["events"]) if event["kind"] == "native_readonly_discussion"
-                        and event.get("job_id") == job["id"]), None)
-                    job["native_base_revision"] = job["artifact_base_revision"]
-                    workspace = await self._native_workspace_for_job(job)
-                    # One task's work may take several calls in a run (a corrected
-                    # reply, a resume after help): what the first of them found
-                    # already changed is what none of them made.
-                    key = (room_id, job["provider"], job["team"]["run_id"], job["team"]["task_id"])
-                    if job["team"]["job_phase"] != "work" or key not in self._task_leftovers:
-                        leftover = await asyncio.to_thread(self._native_leftover, workspace)
-                        if job["team"]["job_phase"] == "work":
-                            if len(self._task_leftovers) > 2000:
-                                self._task_leftovers.clear()
-                            self._task_leftovers[key] = leftover
-                    job["native_leftover"] = self._task_leftovers[key] if job["team"]["job_phase"] == "work" else leftover
-                    cwd = Path(workspace["project"])
-                    prompt = self._prompt(job)
-                    task = next((item for item in self.store.snapshot(room_id, events=False)["team"]["tasks"] if item["id"] == job["team"]["task_id"]), None)
-                    selected = set(task["write_paths"]) if task else set()
-                    job["native_binding"] = {"revision": job["artifact_inspected_revision"],
-                        "digest": _project_digest(self._project(room_id).snapshot(revision=job["artifact_inspected_revision"])),
-                        "index_sha256": workspace["index_sha256"], "task_id": job["team"]["task_id"],
-                        "result_version": job["team"]["result_version"],
-                        "files": [{"path": entry["path"], "sha256": entry["sha256"]} for entry in workspace["files"] if entry["path"] in selected]}
+                if record is None:
+                    cwd = self.workspace / room_id / provider
+                    if cwd.is_symlink() or cwd.parent.is_symlink():
+                        raise RoomError("invalid_workspace")
+                    cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
                     remaining = seconds_available(job["deadline"], self.clock())
-                    if remaining is not None and remaining <= 0:
-                        raise RoomError("deadline_exceeded")
                     timeout = remaining
-                if job.get("checkpoint_context") is not None:
-                    self.store.bind_checkpoint_context(job["id"], job["checkpoint_context"])
-                if not native:
-                    invoked = True
-                    cleanup_confirmed = False
+                    if timeout is not None and timeout <= 0:
+                        raise RoomError("deadline_exceeded")
+                    spec = self.registry.get(provider)
+                    if spec is None or (job.get("adapter") and job["adapter"] != spec.adapter):
+                        raise RoomError("agent_unavailable")
+                    if job["session_id"] and self._session_home(room_id, provider, job["session_id"]) != home:
+                        # The session lives in the other login's home. Resuming it
+                        # under this account would fail or cross accounts.
+                        raise RoomError("partner_account_home_changed")
+                    settings = job.get("runtime_settings")
+                    choice = model_choice(settings["members"][partner_of(provider)]) if settings else None
+                    runtime_kwargs = ({"runtime_settings": choice} if choice and choice.get("model") is not None else {})
+                    if runtime_kwargs and not spec.supports_runtime_settings:
+                        raise RoomError("runtime_settings_unsupported")
+                    prompt = self._prompt(job)
+                    if native:
+                        job["native_partial_inspection"] = self.store.native_partial_inspection(job["id"])
+                        job["native_readonly_discussion"] = next((event["observation"] for event in reversed(
+                            self.store.snapshot(room_id)["events"]) if event["kind"] == "native_readonly_discussion"
+                            and event.get("job_id") == job["id"]), None)
+                        job["native_base_revision"] = job["artifact_base_revision"]
+                        workspace = await self._native_workspace_for_job(job)
+                        # One task's work may take several calls in a run (a corrected
+                        # reply, a resume after help): what the first of them found
+                        # already changed is what none of them made.
+                        key = (room_id, job["provider"], job["team"]["run_id"], job["team"]["task_id"])
+                        if job["team"]["job_phase"] != "work" or key not in self._task_leftovers:
+                            leftover = await asyncio.to_thread(self._native_leftover, workspace)
+                            if job["team"]["job_phase"] == "work":
+                                if len(self._task_leftovers) > 2000:
+                                    self._task_leftovers.clear()
+                                self._task_leftovers[key] = leftover
+                        job["native_leftover"] = self._task_leftovers[key] if job["team"]["job_phase"] == "work" else leftover
+                        cwd = Path(workspace["project"])
+                        prompt = self._prompt(job)
+                        task = next((item for item in self.store.snapshot(room_id, events=False)["team"]["tasks"] if item["id"] == job["team"]["task_id"]), None)
+                        selected = set(task["write_paths"]) if task else set()
+                        job["native_binding"] = {"revision": job["artifact_inspected_revision"],
+                            "digest": _project_digest(self._project(room_id).snapshot(revision=job["artifact_inspected_revision"])),
+                            "index_sha256": workspace["index_sha256"], "task_id": job["team"]["task_id"],
+                            "result_version": job["team"]["result_version"],
+                            "files": [{"path": entry["path"], "sha256": entry["sha256"]} for entry in workspace["files"] if entry["path"] in selected]}
+                        remaining = seconds_available(job["deadline"], self.clock())
+                        if remaining is not None and remaining <= 0:
+                            raise RoomError("deadline_exceeded")
+                        timeout = remaining
+                    if job.get("checkpoint_context") is not None:
+                        self.store.bind_checkpoint_context(job["id"], job["checkpoint_context"])
+                    if not native:
+                        invoked = True
+                        cleanup_confirmed = False
+                else:
+                    invoked, cleanup_confirmed = True, False
+                    spec, cwd, prompt, timeout, runtime_kwargs = self._resumed_call(job, record, provider)
                 def begin_call():
                     if native:
                         from .room_response_schema import native_room_response_schema
@@ -7471,7 +7762,10 @@ class RoomService(RoomPromptMixin):
                             on_activity=lambda event, bound_job=job: self._record_native_event(bound_job, event),
                             on_process=lambda pid, bound_job=job: self.store.record_native_process(bound_job["id"], pid),
                             receipt_dir=receipt_dir,
-                            **progress_kwargs, **runtime_kwargs, **language_kwargs))
+                            **progress_kwargs, **runtime_kwargs, **language_kwargs,
+                            **self._durable_kwargs(job, spec.adapter, prompt, cwd, progress_kwargs, {
+                                "attempts": attempts, "outages": outages, "outage_work": outage_work,
+                                "provider_waits": provider_waits})))
                     elif self.invoke is not None:
                         operation = self.invoke(provider, prompt, cwd, session_id=job["session_id"], timeout=timeout, **runtime_kwargs)
                     elif spec.invoke_structured is not None:
@@ -7490,8 +7784,18 @@ class RoomService(RoomPromptMixin):
                     return self._with_account_home(spec.adapter, home, operation, endpoint)
                 attempts = 0
                 outages, outage_work, provider_waits = 0, None, 0
+                if record is not None:
+                    counters = record["counters"]
+                    attempts, outages, provider_waits = (
+                        value if type(value := counters.get(name)) is int and value >= 0 else 0
+                        for name in ("attempts", "outages", "provider_waits"))
+                    outage_work = counters["outage_work"] if isinstance(counters.get("outage_work"), dict) else None
+                following = record
                 while True:
-                    operation = begin_call()
+                    if following is not None:
+                        operation, following = self._resume_operation(job, following), None
+                    else:
+                        operation = begin_call()
                     # The transport owns any deadline the user set and its process-group
                     # cleanup. A second equal wait_for can erase its cancellation receipt.
                     invoked = True
@@ -7499,10 +7803,11 @@ class RoomService(RoomPromptMixin):
                     try:
                         result = await operation
                     except asyncio.CancelledError as error:
-                        if endpoint is not None:
+                        if endpoint is not None and getattr(error, "native_detached", False) is not True:
                             self._record_api_call(provider, error, runtime_kwargs)
                         raise
                     except Exception as error:
+                        self._release_native_call(job)
                         if endpoint is not None:
                             self._record_api_call(provider, error, runtime_kwargs)
                         # An unreadable key stays unreadable a moment later.
@@ -7511,6 +7816,7 @@ class RoomService(RoomPromptMixin):
                             raise
                         evidence = error.native_execution
                     else:
+                        self._release_native_call(job)
                         if endpoint is not None:
                             self._record_api_call(provider, result, runtime_kwargs)
                         if outage_work is not None and isinstance(result.get("native_execution"), dict):
@@ -7644,6 +7950,11 @@ class RoomService(RoomPromptMixin):
                     self._finish(job, result)
                     self._carry_requests_to_holders(room_id)
             except asyncio.CancelledError as error:
+                if getattr(error, "native_detached", False) is True:
+                    # The service is stopping and the call runs on: the next
+                    # service follows it and settles this job.
+                    detached = True
+                    raise
                 # invoke owns process-group termination; the caller awaits this task before confirmation.
                 if native and invoked:
                     observation = getattr(error, "native_execution", {})
@@ -7692,13 +8003,15 @@ class RoomService(RoomPromptMixin):
                     else:
                         self.store.finish_job(job["id"], error=NATIVE_PREFLIGHT_FAILED)
             finally:
-                if native and not invoked:
-                    # The host never called the adapter; no new native session
-                    # can exist for a failed/cancelled preparation or validation.
-                    self.store.record_native_execution(job["id"], {
-                        "never_started": True, "tool_calls": 0, "tool_results": 0,
-                        "side_effects_possible": False, "cleanup_confirmed": True}, "not_started")
-                self.store.record_job_cleanup(job["id"], confirmed=cleanup_confirmed)
+                if not detached:
+                    self._release_native_call(job)
+                    if native and not invoked:
+                        # The host never called the adapter; no new native session
+                        # can exist for a failed/cancelled preparation or validation.
+                        self.store.record_native_execution(job["id"], {
+                            "never_started": True, "tool_calls": 0, "tool_results": 0,
+                            "side_effects_possible": False, "cleanup_confirmed": True}, "not_started")
+                    self.store.record_job_cleanup(job["id"], confirmed=cleanup_confirmed)
             if retire_reason:
                 self._retire_quota(room_id, provider, retire_reason)
             await self._refresh_active_quota_members(room_id)
@@ -8287,6 +8600,10 @@ class RoomService(RoomPromptMixin):
         if self._closed:
             return
         self._resume_partner_operations()
+        if self._resumable:
+            self._resume_detached_calls()
+        if self._abandoned_calls:
+            self._sweep_abandoned_calls()
         for room in self.store.list_rooms()["rooms"]:
             # Every 2 s for every room, on the loop every request shares. A room
             # in the middle of a call is most of a working day, and nothing
@@ -8346,12 +8663,15 @@ class RoomService(RoomPromptMixin):
             task.cancel()
         await asyncio.gather(*partner_tasks, return_exceptions=True)
         try:
+            # Calls that can run on without this service are left running for
+            # the next one (an upgrade, the app quitting); the rest are stopped.
+            detached = await self._detach_native_calls()
             room_ids = {room_id for (room_id, _), task in self._workers.items() if not task.done()}
             room_ids.update(room_id for room_id, task in self._executions.items() if not task.done())
             room_ids.update(room_id for room_id, (task, _) in self._captures.items() if not task.done())
             room_ids.update(room_id for room_id, task in self._quota_handoff_tasks.items() if not task.done())
             await asyncio.gather(*(self._stop(room_id, code="service_shutdown", status="interrupted")
-                                   for room_id in room_ids))
+                                   for room_id in room_ids - detached))
         finally:
             pending = [task for task in self._workers.values() if not task.done()]
             pending.extend(task for task in self._executions.values() if not task.done())

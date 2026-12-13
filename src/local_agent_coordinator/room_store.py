@@ -2087,6 +2087,14 @@ class RoomStore:
                 self._event(db, job["room_id"], "native_process_started", sender="system", job_id=job_id,
                             provider=job["provider"], pid=pid)
 
+    def record_native_call_resumed(self, job_id):
+        """A call the previous service left running is followed again by this one."""
+        with self._connection(write=True) as db:
+            job = db.execute("SELECT room_id,provider FROM jobs WHERE id=? AND status='working'", (job_id,)).fetchone()
+            if job is not None:
+                self._event(db, job["room_id"], "native_call_resumed", sender="system", job_id=job_id,
+                            provider=job["provider"])
+
     def native_call_process(self, room_id, job_id):
         """The process of a native call still working in this room, or None."""
         with self._connection() as db:
@@ -6706,13 +6714,30 @@ class RoomStore:
         except sqlite3.Error:
             pass
 
-    def recover(self):
+    def unfinished_work(self):
+        """Queued and working jobs ({id: {room_id, provider, status}}) and the rooms with an unfinished execution."""
+        with self._connection() as db:
+            jobs = {row["id"]: {"room_id": row["room_id"], "provider": row["provider"], "status": row["status"]}
+                    for row in db.execute("SELECT id,room_id,provider,status FROM jobs WHERE status IN ('queued','working')")}
+            executing = {row[0] for row in db.execute(
+                "SELECT DISTINCT room_id FROM executions WHERE status IN ('queued','working')")}
+        return {"jobs": jobs, "executing": executing}
+
+    def recover(self, keep=frozenset()):
+        """Settle what a stopped service left unfinished.
+
+        Rooms in keep are left as they are: every call working in them goes on
+        under a native runner that the new service follows again (see
+        RoomService._find_resumable_calls).
+        """
         self.refresh_statistics()
         with self._connection(write=True) as db:
             rooms = db.execute("SELECT DISTINCT room_id FROM jobs WHERE status IN ('queued','working') "
                                "UNION SELECT room_id FROM executions WHERE status IN ('queued','working')").fetchall()
             for row in rooms:
                 room_id = row[0]
+                if room_id in keep:
+                    continue
                 # A collaborating reply-only call applies nothing before its reply is
                 # parsed; one the restart cut off is isolated below, not a doubt about
                 # who the partner is. Native work and plain chats keep the old rule.
@@ -6750,6 +6775,8 @@ class RoomStore:
             # session identity allow that.
             for row in db.execute("SELECT DISTINCT t.room_id FROM teams t JOIN team_runs r ON r.id=t.current_run_id "
                                   "JOIN objectives o ON o.id=r.objective_id WHERE o.status IN ('running','checkpoint')").fetchall():
+                if row[0] in keep:
+                    continue
                 self._team.stop(db, row[0], "service_restarted", status="interrupted")
                 self._settle(db, row[0])
 
