@@ -4402,6 +4402,25 @@ test('a suggested new goal stays separate from continue and needs an explicit ne
   assert.deepEqual(request.body.execution_policy, { mode: 'autonomous', max_seconds: null, max_calls: null, quota_failover: true }); assert.equal(saved.objective.deadline, 8200);
 });
 
+test('a task nobody was asked to review and one another session reviewed are labelled for what happened, in both languages', async () => {
+  // Catches a result its partner did not send for review shown as reviewed or self-checked, or a review by another
+  // session of the same partner shown as a different partner's.
+  const saved = objectiveSnapshot({ status: 'complete', decision: 'complete' });
+  const tasks = [{ id: 'T1', title: '改主流程', owner: 'claude', status: 'self_checked', review_kind: 'not_requested', result_files: [] },
+    { id: 'T2', title: '补说明', owner: 'claude', status: 'accepted', review_kind: 'clone_review', result_files: [] }];
+  saved.team = { run_id: saved.current_run.id, tasks };
+  saved.collaboration.tasks = tasks.map(({ result_files, ...task }) => task);
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  const plan = ui.get('collaboration-plan').textContent;
+  assert.match(plan, /改主流程已完成 · 未请别人看/);
+  assert.match(plan, /补说明已完成 · 同一家的另一个会话看过/);
+  assert.match(plan, /任务分工 · 2\/2 已完成 · 1 项没请别人看/);
+  assert.doesNotMatch(plan, /只做了自查/);
+  const english = await browser({ language: 'en', rooms: [saved.room], saved, executionPolicySupport: true });
+  const translated = english.get('collaboration-plan').textContent;
+  assert.match(translated, /Done · Not sent for review/);
+  assert.match(translated, /Done · Reviewed by another session of the same partner/);
+});
 test('single-partner self-check completion names its scope without a redundant automatic acceptance', async () => {
   const saved = objectiveSnapshot({ status: 'complete', decision: 'complete' });
   saved.team = { run_id: saved.current_run.id, tasks: [{ id: 'solo', title: '完成内容', owner: 'codex', status: 'self_checked', review_kind: 'self_check', result_files: [] }] };
@@ -5930,6 +5949,20 @@ test('a mid-run change to unstarted tasks is named in the chat in both languages
   saved.events = [{ ...event, added: [] }];
   const changedOnly = await browser({ language: 'en', rooms: [saved.room], saved, executionPolicySupport: true });
   assert.match(changedOnly.get('events').textContent, /Claude Code changed what “对比回归结果” waits for or which files it covers before it started\./);
+});
+test('tasks a wrap-up adds to the same round are named in the chat in both languages', async () => {
+  // Catches the same-round extension staying invisible, losing the task names, or left untranslated.
+  const saved = objectiveSnapshot({ status: 'running' });
+  saved.team = { run_id: saved.current_run.id, phase: 'working', tasks: [
+    { id: 'T1', title: '改主流程', owner: 'claude', status: 'accepted' }, { id: 'T3', title: '补辅助模块', owner: null, status: 'open' }] };
+  saved.jobs = [];
+  const event = { seq: 1, kind: 'objective_round_extended', sender: 'claude', run_id: saved.current_run.id, created_at: 1100,
+    summary: '还差辅助模块。', added: [{ task_id: 'T3', title: '补辅助模块', dependencies: ['T1'], write_paths: ['helper.py'] }] };
+  saved.events = [event];
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  assert.match(ui.get('events').textContent, /Claude Code 收尾时看目标还没达成，在这一轮里加了「补辅助模块」，接着做。/);
+  const english = await browser({ language: 'en', rooms: [saved.room], saved, executionPolicySupport: true });
+  assert.match(english.get('events').textContent, /Claude Code found at wrap-up that the goal is not met yet and added “补辅助模块” to this round\. Work goes on\./);
 });
 test('a partner taking extra files into its own task is named in the chat in both languages', async () => {
   // Catches the scope extension staying invisible, losing the file or task names, a long list flooding the line, or untranslated text.

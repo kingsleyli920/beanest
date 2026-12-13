@@ -19,7 +19,7 @@ from test_kimi_native_setup import configuration
 from test_kimi_setup_http import SetupFixture
 from test_native_room_service import NativeTransport, native_reply, planned_owners
 from test_team_store import proposal
-from fixtures.retired_nonwork_host import forced_readonly_recovery, reject_nonwork_hints
+from fixtures.retired_nonwork_host import forced_readonly_recovery, reject_nonwork_hints, work_after_every_planner
 from wait_support import poll
 
 
@@ -178,7 +178,7 @@ class NativeNonworkHintsHTTPTests(unittest.TestCase):
         wire = patch.object(kimi_acp, "session_wire", side_effect=self.native.session_wire)
         wire.start()
         self.addCleanup(wire.stop)
-        with reject_nonwork_hints(self.service):
+        with reject_nonwork_hints(self.service), work_after_every_planner(self.service):
             self.create()
             stopped = self.wait(lambda value: value["team"]["stop_reason"] == "team_scope_conflict" and self.quiescent(value))
         self.assertEqual(stopped["objective"]["status"], "stopped")
@@ -317,7 +317,7 @@ class NativeNonworkHintsHTTPTests(unittest.TestCase):
         else:
             self.fail("Unexpected synthetic phase " + phase)
         selected = (phase == self.target_phase and not self.hinted_jobs
-                    and (agent == "kimi" or phase in {"work", "checkpoint"}))
+                    and (agent == "kimi" or phase in {"work", "review", "checkpoint"}))
         if selected:
             self.hinted_jobs.append(context["job"]["id"])
             reply["unchanged_paths"] = [dict(item) for item in HINTS]
@@ -332,6 +332,8 @@ class NativeNonworkHintsHTTPTests(unittest.TestCase):
         return reply
 
     def test_plan_hints_with_no_disk_change_do_not_stop_an_existing_peer_call(self):
+        # Work starts on the author's list at once; hold it so nothing is published yet.
+        self.hold_work = True
         snapshot = self.bootstrap_held()
         hint = next(job for job in snapshot["jobs"] if job["id"] == self.hinted_jobs[0])
         self.assertEqual((hint["status"], hint["error"]), ("completed", None), {
@@ -347,13 +349,16 @@ class NativeNonworkHintsHTTPTests(unittest.TestCase):
         self.assertEqual(snapshot["project"]["revision"], 1)
         self.assertEqual(next(task for task in snapshot["team"]["tasks"] if task["id"] == "T1")["owner"], "codex")
         self.release_claude.set()
+        self.release_work.set()
         final = self.wait(lambda value: value["objective"]["status"] == "complete")
         self.assertFalse(any(job["error"] for job in final["jobs"]))
-        self.assertTrue(any(call["agent"] == "kimi" and call["context"]["job"]["job_phase"] == "coordinate" for call in self.native.calls))
+        # Nobody is asked to confirm the plan afterwards.
+        self.assertEqual([call["agent"] for call in self.native.calls if call["context"]["job"]["job_phase"] == "coordinate"], [])
 
-    def test_coordinate_review_and_checkpoints_accept_informational_hints_without_publication(self):
+    def test_review_and_checkpoints_accept_informational_hints_without_publication(self):
+        # There is no confirmation (coordinate) call any more: work starts on the author's list.
         self.hold_claude = False
-        for phase in ("coordinate", "review", "checkpoint", "checkpoint_review"):
+        for phase in ("review", "checkpoint", "checkpoint_review"):
             with self.subTest(phase=phase):
                 self.target_phase, self.hinted_jobs = phase, []
                 self.create()
@@ -385,6 +390,9 @@ class NativeNonworkHintsHTTPTests(unittest.TestCase):
         for violation, code in expected.items():
             with self.subTest(violation=violation):
                 self.violation, self.hinted_jobs = violation, []
+                # A refused plan reply stops the room; hold the work that starts on the author's list
+                # meanwhile, so the revision shows that nothing was published.
+                self.hold_work = code == "team_scope_conflict"
                 self.create()
                 final = self.wait(lambda value: any(job["error"] == code for job in value["jobs"]) and self.quiescent(value))
                 if code == "native_json_files_forbidden":

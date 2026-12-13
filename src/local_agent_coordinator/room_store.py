@@ -5764,10 +5764,10 @@ class RoomStore:
             db.execute("UPDATE team_jobs SET claim_grants_json=? WHERE job_id=?", (json.dumps(grants), job_id))
 
     def authorize_extension(self, job_id, paths, files, revision):
-        """Grants for files a work call's extend takes, by the same rule as a claim.
+        """Grants for files a work call's extend adds, by the same rule as a claim.
 
-        A file another partner owns moves only from a retired, clean owner;
-        otherwise make_grant refuses with team_scope_conflict.
+        A file another partner wrote last is granted at its current bytes; who
+        wrote it never refuses the extension (see TeamStore.make_grant).
         """
         with self._connection(write=True) as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -5777,15 +5777,12 @@ class RoomStore:
             grants = self._team.make_grant(db, job["room_id"], job["provider"], paths, files, revision, task["assignment_epoch"])
             db.execute("UPDATE team_jobs SET extension_grants_json=? WHERE job_id=?", (json.dumps(grants), job_id))
 
-    def grant_taken_files(self, job_id, files, revision, *, baseline=None):
-        """Exact-SHA grants for the running work call's own task files that another partner wrote.
+    def grant_taken_files(self, job_id, files, revision):
+        """Exact-SHA grants for the running work call's own task files that another partner wrote last.
 
-        make_grant moves a file whose writer has retired, or is present but no
-        longer holds it in unfinished work. With baseline (selected-files
-        mode), a source file nobody has changed yet still has its first
-        assignment, so it moves to whoever took the task. A file another
-        partner is still changing in unfinished work stays theirs; the
-        submission is refused at apply as before.
+        Every such file is granted at the bytes the call starts from, whoever
+        wrote it and whether or not that partner is still working on a task
+        listing it (see TeamStore.make_grant).
         """
         with self._connection(write=True) as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -5803,19 +5800,25 @@ class RoomStore:
                 file = current.get(path)
                 if path in grants or file is None or file["owner"] in {None, job["provider"]}:
                     continue
-                try:
-                    added.update(self._team.make_grant(db, job["room_id"], job["provider"], [path], files, revision,
-                                                       task["assignment_epoch"]))
-                except RoomError:
-                    if baseline is not None and baseline.get(path) == (file["owner"], file["sha256"]):
-                        added[path] = {"old_owner": file["owner"], "new_owner": job["provider"], "sha256": file["sha256"],
-                                       "revision": revision, "assignment_epoch": task["assignment_epoch"]}
+                added.update(self._team.make_grant(db, job["room_id"], job["provider"], [path], files, revision,
+                                                   task["assignment_epoch"]))
             if added:
                 db.execute("UPDATE shared_tasks SET ownership_grant_json=? WHERE room_id=? AND run_id=? AND id=?",
                            (json.dumps({**grants, **added}), job["room_id"], task["run_id"], task["id"]))
                 self._event(db, job["room_id"], "task_files_granted", sender="system", job_id=job_id, task_id=task["id"],
                             provider=job["provider"], paths=sorted(added), assignment_epoch=task["assignment_epoch"])
             return added
+
+    def record_native_merge(self, job_id, *, revision, merged, conflicts):
+        """The board shows that a result was merged onto another that changed the same files."""
+        with self._connection(write=True) as db:
+            job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            context = self._team.job_context(db, job_id)
+            if job is None:
+                return
+            self._event(db, job["room_id"], "native_results_merged", sender="system", job_id=job_id,
+                        task_id=context["task_id"] if context else None, provider=job["provider"],
+                        revision=revision, merged=list(merged), conflicts=list(conflicts))
 
     @staticmethod
     def _task_ownership_grants(task):
@@ -6223,7 +6226,7 @@ class RoomStore:
                    team_commands=None, artifact_digest=None, artifact_files=None, correct_format=False,
                    inspection_observation=None, native_rejection=None,
                    native_partial_inspection=None, native_repair=None, native_question=None, rejection_evidence=None,
-                   confine=False, handoff=False, contained=False):
+                   confine=False, handoff=False, contained=False, merge_conflicts=None):
         """confine: the caller audited this failed native call (nothing left running, its own session,
         a private tree holding nothing its next call cannot account for) and asks that only its task
         be set back, while the other calls of the room go on. The board has the last word; see
@@ -6432,7 +6435,7 @@ class RoomStore:
                 self._team.finish(db, job, team_commands, message=message, artifact_revision=artifact_revision,
                                   artifact_digest=artifact_digest, artifact_files=artifact_files, error=error, uncertain=uncertain,
                                   native_repair=native_repair, usage=usage, confined=confined, handoff=handoff,
-                                  held_back=held_back,
+                                  held_back=held_back, merge_conflicts=merge_conflicts,
                                   local_rejection=(room["mode"] == "native_project" and correct_format
                                       and error in FORMAT_ERRORS and not uncertain and artifact_revision is None
                                       and self.completed_native_execution(db, job_id) is not None

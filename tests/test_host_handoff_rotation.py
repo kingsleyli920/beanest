@@ -9,6 +9,7 @@ own session files), and Codex's token counts are running totals per session.
 The rooms here use Codex; Kimi takes the same path (any adapter but Claude),
 and its size reading is tested in test_session_context.
 """
+import asyncio
 import json
 import unittest
 from unittest.mock import patch
@@ -160,10 +161,28 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.rotations(await self.run_room()), [])
 
     async def test_planning_in_the_middle_of_a_round_keeps_the_session_that_made_the_plan(self):
-        # Catches the session being replaced between the plan and its coordination, which loses why the plan is so.
-        # With a partner, Codex plans, then coordinates both plans, then reviews.
+        # Catches the session being replaced between the plan and a later planning call of the same round,
+        # which loses why the plan is so. Nobody confirms a plan any more, so such a call comes only when the
+        # host asks a partner that already planned to coordinate again (a board left without a task list,
+        # TeamStore._coordinate; a coordination resumed after a recovery). The host's ask is queued here,
+        # through the store, once Codex's plan has ended and while Claude works on T1.
+        # With a partner, Codex plans, is asked to coordinate, then reviews.
         sizes = {"plan": 160_000, "coordinate": 165_000}
         self.report = lambda agent, phase, task_id: ({"context_tokens": sizes.get(phase, 20_000)} if agent == "codex" else {})
+        original, asked = self.fake.handler, []
+
+        async def handler(agent, context, cwd):
+            if (agent, context["job"]["job_phase"]) == ("claude", "work") and not asked:
+                for _ in range(500):  # Codex's plan may still be ending: the host asks only a partner with no call out
+                    with self.service.store._connection(write=True) as db:
+                        room_id = db.execute("SELECT room_id FROM jobs WHERE id=?", (context["job"]["id"],)).fetchone()[0]
+                        if self.service.store._team._queue(db, room_id, "codex", "coordinate",
+                                                           text="Coordinate the current board again."):
+                            asked.append(room_id)
+                            break
+                    await asyncio.sleep(0.01)
+            return original(agent, context, cwd)
+        self.fake.handler = handler
         state = await self.run_room(participants=("claude", "codex"))
         plan, coordinate = self.calls("plan", agent="codex")[0], self.calls("coordinate", agent="codex")[0]
         self.assertIsNone(plan["session_id"])

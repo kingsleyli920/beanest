@@ -46,8 +46,19 @@ class CodeSetMirrorTests(unittest.TestCase):
     def test_self_corrected_codes_add_only_the_listed_page_exception(self):
         # Catches a second page-only code slipping in beside the mirrored set.
         literals, spreads = js_set("selfCorrectedCodes")
-        self.assertEqual(spreads, {"replyCorrectedCodes"})
+        self.assertEqual(spreads, {"replyCorrectedCodes", "retiredCorrectedCodes"})
         self.assertEqual(literals, {"team_scope_conflict"})
+
+    def test_retired_codes_are_raised_no_more_but_old_histories_keep_their_words(self):
+        # Catches a retired write-scope refusal coming back into the backend's corrected set,
+        # or the page dropping the words an old room's history still shows.
+        retired, spreads = js_set("retiredCorrectedCodes")
+        self.assertEqual((retired, spreads), ({"team_write_path_conflict", "team_extend_path_held", "team_extend_path_owned"}, set()))
+        self.assertEqual(retired & set(FORMAT_ERRORS), set())
+        source = Path(__file__).resolve().parent.parent / "src/local_agent_coordinator"
+        raised = [path.name for path in source.glob("*.py")
+                  if any(re.search(r"RoomError\(\s*\"" + code + "\"", path.read_text(encoding="utf-8")) for code in retired)]
+        self.assertEqual(raised, [])
 
     def test_page_exception_stays_a_state_conflict_the_host_continues(self):
         # Catches the backend reclassifying the code, which would retire the exception.

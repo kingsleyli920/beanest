@@ -14,6 +14,7 @@ from uuid import uuid4
 from local_agent_coordinator.room_store import RoomError, RoomStore
 from tests import test_native_room_service as native
 from test_team_store import proposal
+from fixtures.retired_nonwork_host import work_after_every_planner
 
 native_reply = native.native_reply
 
@@ -86,77 +87,77 @@ class ScopeExtensionStore(unittest.TestCase):
         task = self.tasks()["T1"]
         self.assertEqual((task["status"], task["write_paths"], task["dependencies"]), ("review", ["a.py", "shared/util.py"], []))
         [event] = self.events("task_scope_extended")
-        self.assertEqual({key: event[key] for key in ("sender", "task_id", "paths", "taken_from", "dependencies_added")},
-                         {"sender": "claude", "task_id": "T1", "paths": ["shared/util.py"], "taken_from": [], "dependencies_added": []})
+        self.assertEqual({key: event.get(key) for key in ("sender", "task_id", "paths", "taken_from", "dependencies_added")},
+                         {"sender": "claude", "task_id": "T1", "paths": ["shared/util.py"], "taken_from": None,
+                          "dependencies_added": None})
         self.assertEqual(self.store.snapshot(self.room_id)["team"]["phase"], "working")
         self.assertEqual([event for event in self.store.snapshot(self.room_id)["events"]
                           if event["kind"].startswith("internal_replan")], [])
 
-    def test_a_folder_another_task_lists_does_not_hold_what_is_under_it(self):
-        # Catches a folder entry locking everything below it: one task listing "shared" would make
-        # every other partner wait for it before adding a new file or subfolder there.
+    def test_a_folder_another_task_lists_is_added_and_stays_with_that_task_too(self):
+        # Catches a folder entry in another task still refusing an extend (team_extend_path_held).
         with self.store._connection(write=True) as db:  # Fixture: the unfinished T2 lists a folder.
             db.execute("UPDATE shared_tasks SET write_paths_json=? WHERE room_id=? AND id='T2'", ('["b.py", "shared"]', self.room_id))
-        self.refused(self.t1_work, [extend("T1", ["shared"]), complete("T1")], "team_extend_path_held")
-        self.finish(self.t1_work, [extend("T1", ["shared/probe/util.py"]), complete("T1")])
-        self.assertEqual(self.tasks()["T1"]["write_paths"], ["a.py", "shared/probe/util.py"])
+        self.finish(self.t1_work, [extend("T1", ["shared", "shared/probe/util.py"]), complete("T1")])
+        self.assertEqual(self.tasks()["T1"]["write_paths"], ["a.py", "shared", "shared/probe/util.py"])
         self.assertEqual(self.tasks()["T2"]["write_paths"], ["b.py", "shared"])
 
-    def test_a_file_held_by_the_same_partners_other_unfinished_task_moves_to_this_one(self):
-        # Catches a partner blocking its own task because a file it must fix sits in another of its own
-        # unfinished tasks: it cannot be working there while it is working here.
+    def test_a_file_the_same_partners_other_unfinished_task_lists_is_added_and_stays_there_too(self):
+        # Catches extend moving a path out of another task: write_paths only show who is changing
+        # what, so both tasks keep listing the file.
         with self.store._connection(write=True) as db:  # Fixture: the waiting T2 belongs to claude too.
             db.execute("UPDATE shared_tasks SET owner='claude',write_paths_json=? WHERE room_id=? AND id='T2'",
                        ('["b.py", "keep.py"]', self.room_id))
         self.finish(self.t1_work, [extend("T1", ["b.py"]), complete("T1")])
         self.assertEqual(self.tasks()["T1"]["write_paths"], ["a.py", "b.py"])
-        self.assertEqual(self.tasks()["T2"]["write_paths"], ["keep.py"])
+        self.assertEqual(self.tasks()["T2"]["write_paths"], ["b.py", "keep.py"])
         [event] = self.events("task_scope_extended")
-        self.assertEqual((event["paths"], event["moved_from_own_tasks"], event["dependencies_added"]),
-                         (["b.py"], [{"task_id": "T2", "paths": ["b.py"]}], []))
+        self.assertEqual((event["paths"], event.get("moved_from_own_tasks")), (["b.py"], None))
 
-    def test_a_file_held_by_a_task_nobody_has_taken_moves_to_this_one(self):
+    def test_a_file_a_task_nobody_has_taken_lists_is_added_and_that_task_keeps_it(self):
         # Catches a partner having to throw away a fix, or stop the round for a replan, because the
-        # file sits in a task nobody has started: nothing there can be lost (2026-12-07, a nameplate
-        # fix that also had to correct an editor config listed by a batch five tasks later).
+        # file sits in a task nobody has started (2026-12-07, a nameplate fix that also had to
+        # correct an editor config listed by a batch five tasks later); nothing moves either.
         with self.store._connection(write=True) as db:  # Fixture: T2 is still in the pool, untaken.
             db.execute("UPDATE shared_tasks SET owner=NULL,status='open',write_paths_json=? WHERE room_id=? AND id='T2'",
                        ('["b.py", "keep.py"]', self.room_id))
         self.finish(self.t1_work, [extend("T1", ["b.py"]), complete("T1")])
         self.assertEqual(self.tasks()["T1"]["write_paths"], ["a.py", "b.py"])
-        self.assertEqual(self.tasks()["T2"]["write_paths"], ["keep.py"])
+        self.assertEqual(self.tasks()["T2"]["write_paths"], ["b.py", "keep.py"])
         [event] = self.events("task_scope_extended")
-        self.assertEqual((event["paths"], event.get("moved_from_own_tasks"), event["moved_from_untaken_tasks"]),
-                         (["b.py"], None, [{"task_id": "T2", "paths": ["b.py"]}]))
+        self.assertEqual((event["paths"], event.get("moved_from_untaken_tasks")), (["b.py"], None))
 
-    def test_an_ownerless_task_that_already_delivered_still_holds_its_file(self):
-        # Catches "nobody owns it now" being read as "nobody touched it": a task handed back to the
-        # pool after delivering has work in that file, so taking it still needs coordination.
+    def test_a_file_an_ownerless_task_already_delivered_in_is_added_too(self):
+        # Catches a task handed back to the pool after delivering still refusing an extend: its
+        # work in the file is in the shared copy, and a later result is merged on top of it.
         with self.store._connection(write=True) as db:  # Fixture: T2 delivered once, then went back to the pool.
             db.execute("UPDATE shared_tasks SET owner=NULL,status='open',result_version=1 WHERE room_id=? AND id='T2'",
                        (self.room_id,))
-        self.refused(self.t1_work, [extend("T1", ["b.py"]), complete("T1")], "team_extend_path_held")
-        self.assertEqual(self.tasks()["T2"]["write_paths"], ["b.py"])
+        self.finish(self.t1_work, [extend("T1", ["b.py"]), complete("T1")])
+        self.assertEqual((self.tasks()["T1"]["write_paths"], self.tasks()["T2"]["write_paths"]), (["a.py", "b.py"], ["b.py"]))
 
-    def test_a_file_an_unfinished_task_holds_is_refused_whole(self):
-        # Catches two tasks that are both still open writing the same file, ignoring case too.
-        self.refused(self.t1_work, [extend("T1", ["b.py"]), complete("T1")], "team_extend_path_held")
-        self.refused(self.t1_work, [extend("T1", ["shared/util.py", "B.PY"]), complete("T1")], "team_extend_path_held")
-        # A task under review has not finished either.
+    def test_files_unfinished_tasks_list_are_added_whole_without_waiting(self):
+        # Catches two open tasks listing one file being refused (team_extend_path_held), or extend
+        # ordering the tasks: neither waits for the other.
         self.finish(self.t0_work, [complete("T0")])
-        self.assertEqual(self.tasks()["T0"]["status"], "review")
-        self.refused(self.t1_work, [extend("T1", ["base.py"]), complete("T1")], "team_extend_path_held")
-        self.assertEqual(self.events("task_scope_extended"), [])
+        self.assertEqual(self.tasks()["T0"]["status"], "review")  # A task under review has not finished.
+        self.finish(self.t1_work, [extend("T1", ["b.py", "shared/util.py", "base.py"]), complete("T1")])
+        tasks = self.tasks()
+        self.assertEqual((tasks["T1"]["write_paths"], tasks["T1"]["dependencies"]),
+                         (["a.py", "b.py", "shared/util.py", "base.py"], []))
+        self.assertEqual((tasks["T2"]["write_paths"], tasks["T0"]["write_paths"]), (["b.py"], ["base.py"]))
+        [event] = self.events("task_scope_extended")
+        self.assertEqual(event["paths"], ["b.py", "shared/util.py", "base.py"])
 
-    def test_a_finished_tasks_file_may_be_taken_and_the_two_stay_ordered(self):
-        # Catches a finished task's file staying locked, or the taken path leaving two unordered writers
-        # that would make every later reply in the room fail the path-conflict check.
+    def test_a_finished_tasks_file_is_added_without_an_order_between_the_two(self):
+        # Catches extend still adding a dependency on the task that wrote the file before: results
+        # changing one file are merged, so nothing has to run after anything for that.
         self.accept_t0()
         self.finish(self.t1_work, [extend("T1", ["base.py"]), complete("T1")])
         task = self.tasks()["T1"]
-        self.assertEqual((task["write_paths"], task["dependencies"]), (["a.py", "base.py"], ["T0"]))
+        self.assertEqual((task["write_paths"], task["dependencies"]), (["a.py", "base.py"], []))
         [event] = self.events("task_scope_extended")
-        self.assertEqual((event["taken_from"], event["dependencies_added"]), ([{"path": "base.py", "task_ids": ["T0"]}], ["T0"]))
+        self.assertEqual((event.get("taken_from"), event.get("dependencies_added")), (None, None))
         later = self.store.claim(self.room_id, "kimi")
         self.assertEqual(later["team"]["task_id"], "T2")
         self.assertTrue(self.store.prevalidate_team_result(later["id"], [complete("T2")]))
@@ -183,7 +184,8 @@ class ScopeExtensionService(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         await native.NativeRoomServiceTests.asyncSetUp(self)
-        native.planned_owners(self.service)
+        # codex claims T2 while planning; its call waits for the author's list so the claim can name T2.
+        native.planned_owners(self.service, after_the_author=True)
         self.fake.handler = self.handler
         self.plan = [("T1", "claude", ["main.py"], []), ("T2", "codex", ["notes.md"], ["T1"])]
         self.work = {}
@@ -257,30 +259,27 @@ class ScopeExtensionService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((event["sender"], event["task_id"], event["paths"]), ("claude", "T1", ["util.py"]))
         self.assertIn("extend{type,task_id,write_paths:[the new paths]}", self.fake.calls[0]["prompt"])
 
-    async def test_a_file_another_unfinished_task_holds_is_sent_back_for_correction(self):
-        # Catches the refusal stopping the room (the edit to the held file read as an unknown side effect)
-        # instead of the partner restoring it and finishing within its scope.
+    async def test_a_file_another_unfinished_task_lists_is_taken_in_the_same_reply(self):
+        # Catches the extend being refused (team_extend_path_held) and sent back for a correction
+        # round, when T2 (codex, after T1) also lists notes.md.
         def work(task, cwd, attempt, context):
-            if task["id"] == "T1" and attempt == 1:
+            if task["id"] == "T1":
                 (cwd / "main.py").write_text("VALUE = 2\n")
                 (cwd / "notes.md").write_text("Rewritten by T1.\n")
                 return native_reply(context, [extend("T1", ["notes.md"]), complete("T1")])
-            if task["id"] == "T1":
-                (cwd / "notes.md").write_text("Original notes.\n")
-                return native_reply(context, [complete("T1")])
+            self.assertEqual((cwd / "notes.md").read_text(), "Rewritten by T1.\n", "T2 starts on T1's result")
             return ScopeExtensionService.do_work(self, task, cwd, attempt, context)
         self.do_work = work
+        # T2 must be codex's when T1 runs, so the file is listed by another partner's unfinished task.
+        self.enterContext(work_after_every_planner(self.service))
         room_id, state = await self.run_room()
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
         tasks = {task["id"]: task for task in state["team"]["tasks"]}
-        self.assertEqual((tasks["T1"]["write_paths"], tasks["T2"]["status"]), (["main.py"], "accepted"))
-        self.assertEqual(len(self.work["T1"]), 2)
-        self.assertIn("team_extend_path_held", self.work["T1"][1]["job"]["text"])
-        self.assertIn("Restore that file to its shared version", self.work["T1"][1]["job"]["text"])
-        rejected = [event for event in state["events"] if event["kind"] == "native_response_rejected"]
-        self.assertEqual([event["evidence"]["code"] for event in rejected], ["team_extend_path_held"])
-        self.assertEqual([event for event in state["events"] if event["kind"] == "task_scope_extended"], [])
-        self.assertEqual(self.canonical(room_id, "notes.md")[0], "codex", "only T2's owner wrote notes.md")
+        self.assertEqual((tasks["T1"]["write_paths"], tasks["T2"]["write_paths"]), (["main.py", "notes.md"], ["notes.md"]))
+        self.assertEqual((tasks["T1"]["status"], tasks["T2"]["status"]), ("accepted", "accepted"))
+        self.assertEqual(len(self.work["T1"]), 1, "accepted on the first reply, no correction call")
+        self.assertEqual([event for event in state["events"] if event["kind"] == "native_response_rejected"], [])
+        self.assertEqual(self.canonical(room_id, "notes.md"), ("codex", hashlib.sha256(b"# T2 attempt 1\n").hexdigest()))
 
     async def test_a_finished_tasks_file_another_present_partner_wrote_moves_with_the_extension(self):
         # Catches extend refusing a file only because a present partner wrote it in finished work:

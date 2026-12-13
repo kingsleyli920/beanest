@@ -68,6 +68,9 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
         if phase in {"plan", "coordinate"}:
             commands = []
             if not board["tasks"] and member == board["plan_author"]:
+                # Work starts on the author's list at once; the author answers after the other planners,
+                # so every partner is free when the list lands and the cases know who takes what.
+                await self.other_planners_done(member)
                 commands += [native.proposal(item["id"], paths=item["paths"], capability=item["capability"],
                                              dependencies=item["dependencies"]) for item in self.plan]
             if board["tasks"] or commands:
@@ -97,6 +100,14 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
             return native_reply(context, [{"type": "checkpoint_review", "verdict": "accept", "reason": "Compared.",
                                            "proposal_digest": context["objective"]["checkpoint_proposal"]["proposal_digest"]}])
         self.fail(phase)
+
+    async def other_planners_done(self, author):
+        for _ in range(500):
+            if not any(job["kind"] == "team_plan" and job["provider"] != author and job["status"] in {"queued", "working"}
+                       for job in (await self.state())["jobs"]):
+                return
+            await asyncio.sleep(0.01)
+        self.fail("another planner never finished")
 
     def workers(self):
         return {task_id: member for member, task_id in self.works}
@@ -395,16 +406,22 @@ class PoolStore(unittest.TestCase):
         self.store = RoomStore(self.path, clock=lambda: 1000.0, agents={"claude": "Claude", "codex": "Codex", "kimi": "Kimi"})
         self.room_id = self.store.create_room("Ship the report tool", "claude", str(uuid4()), collaboration=True)[0]
         plans = {provider: self.store.claim(self.room_id, provider) for provider in ("claude", "codex", "kimi")}
-        self.finish(plans["claude"], [proposal("A"), proposal("B"), proposal("C", dependencies=["A"]), proposal("D"),
-                                      {"type": "claim", "task_id": "D"}, {"type": "plan_ready"}])
-        self.finish(plans["codex"], [{"type": "claim", "task_id": "A"}, {"type": "plan_ready"}])
+        # The other planners speak first; the author's list, which starts work, is left to each test.
+        self.finish(plans["codex"], [{"type": "plan_ready"}])
         self.finish(plans["kimi"], [])
-        # codex confirmed against the board before the proposal, so it confirms again; kimi's confirmation is left to each test.
-        codex = self.store.claim(self.room_id, "codex")
-        self.assertEqual(codex["kind"], "team_coordinate")
-        self.finish(codex, [{"type": "plan_ready"}])
-        self.confirmation = self.store.claim(self.room_id, "kimi")
-        self.assertEqual(self.confirmation["kind"], "team_coordinate")
+        self.author_plan = plans["claude"]
+
+    def propose(self, paths=None):
+        paths = paths or {}
+        self.finish(self.author_plan, [proposal(task_id, paths=paths.get(task_id)) for task_id in ("A", "B")]
+                    + [proposal("C", dependencies=["A"]), proposal("D"), {"type": "claim", "task_id": "D"}, {"type": "plan_ready"}])
+
+    def reset_pool(self):
+        """Every ready task open again and no work call queued, as before any take."""
+        for job_id in [job["id"] for job in self.store.snapshot(self.room_id)["jobs"] if job["status"] == "queued"]:
+            with self.store._connection(write=True) as db:
+                db.execute("UPDATE jobs SET status='cancelled',error='test_reset' WHERE id=?", (job_id,))
+                db.execute("UPDATE shared_tasks SET owner=NULL,status='open' WHERE room_id=? AND status='assigned'", (self.room_id,))
 
     def tearDown(self):
         self.store.close()
@@ -421,14 +438,14 @@ class PoolStore(unittest.TestCase):
         return sorted((job["provider"], job["text"].rsplit("Task ", 1)[1].split(":")[0])
                       for job in self.store.snapshot(self.room_id)["jobs"] if job["kind"] == "team_work" and job["status"] == "queued")
 
-    def test_planning_claims_reserve_nothing_and_confirmation_starts_work_from_the_pool(self):
-        # Catches the old rule that every task needs an owner before work, or a planning claim still pinning a task.
-        self.assertEqual({task["owner"] for task in self.tasks().values()}, {None})
+    def test_planning_claims_reserve_nothing_and_the_list_starts_work_from_the_pool(self):
+        # Catches the old rule that every task needs an owner or a confirmation before work, or a planning claim
+        # still pinning a task.
+        self.propose()
         self.assertNotIn("claim", {event.get("command") for event in self.store.snapshot(self.room_id)["events"]
                                    if event["kind"] == "team_command"})
-        self.finish(self.confirmation, [{"type": "plan_ready"}])
         self.assertEqual(self.store.snapshot(self.room_id)["team"]["phase"], "working")
-        # Free partners in room order take ready tasks in plan order; C waits for A.
+        # Free partners in room order take ready tasks in plan order; C waits for A; the author's claim on D pins nothing.
         self.assertEqual(self.queued_work(), [("claude", "A"), ("codex", "B"), ("kimi", "D")])
         tasks = self.tasks()
         self.assertEqual({key: (task["owner"], task["status"]) for key, task in tasks.items()},
@@ -436,70 +453,62 @@ class PoolStore(unittest.TestCase):
 
     def test_two_takes_of_one_task_bind_it_once(self):
         # Catches a take that is not guarded on the task still being open: two partners would hold one task.
+        self.propose()
+        self.reset_pool()
         team = self.store._team
         with self.store._connection(write=True) as db:
-            db.execute("UPDATE teams SET phase='working' WHERE room_id=?", (self.room_id,))
             task = team.task(db, self.room_id, "B")
             self.assertTrue(team._take(db, self.room_id, task, "claude", chained=False))
             self.assertFalse(team._take(db, self.room_id, task, "codex", chained=False))
-            rows = db.execute("SELECT j.provider FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE t.task_id='B' AND t.phase='work'").fetchall()
+            rows = db.execute("SELECT j.provider FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE t.task_id='B' AND t.phase='work' "
+                              "AND j.status!='cancelled'").fetchall()
         self.assertEqual([row[0] for row in rows], ["claude"])
         self.assertEqual(self.tasks()["B"]["owner"], "claude")
 
     def test_concurrent_reconciles_never_give_one_task_to_two_partners(self):
         # Catches a race between two dispatch passes: each ready task gets exactly one work call.
-        self.finish(self.confirmation, [{"type": "plan_ready"}])
-        for job_id in [job["id"] for job in self.store.snapshot(self.room_id)["jobs"] if job["status"] == "queued"]:
-            with self.store._connection(write=True) as db:
-                db.execute("UPDATE jobs SET status='cancelled',error='test_reset' WHERE id=?", (job_id,))
-                db.execute("UPDATE shared_tasks SET owner=NULL,status='open' WHERE room_id=? AND status='assigned'", (self.room_id,))
+        self.propose()
+        self.reset_pool()
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             list(pool.map(lambda _: self.store.reconcile_team(self.room_id), range(8)))
         work = self.queued_work()
         self.assertEqual(sorted(task for _, task in work), ["A", "B", "D"])
         self.assertEqual(len({provider for provider, _ in work}), 3)
 
-    def test_a_taken_task_gets_its_untouched_source_file_but_never_a_changed_one(self):
-        # Catches a pool task being unable to change a selected source file first assigned elsewhere
-        # (selected-files mode), or that grant reaching a file someone has already changed.
-        with self.store._connection(write=True) as db:
-            db.execute("UPDATE shared_tasks SET write_paths_json=? WHERE room_id=? AND id='A'", ('["a.py"]', self.room_id))
-        self.finish(self.confirmation, [{"type": "plan_ready"}])
+    def test_a_taken_task_gets_its_file_at_the_bytes_it_starts_from(self):
+        # Catches a pool task being unable to change a file first assigned elsewhere, or the grant
+        # binding other bytes than the ones its call starts from (selected-files mode used to grant
+        # only an untouched source file).
+        self.propose(paths={"A": ["a.py"]})
         work = self.store.claim(self.room_id, "claude")
         self.assertEqual(work["team"]["task_id"], "A")
-        # The baseline owner is not a partner, so only the untouched-source rule can move it.
-        source = {"path": "a.py", "owner": "seeder", "sha256": "1" * 64}
-        self.assertEqual(self.store.grant_taken_files(work["id"], [{**source, "sha256": "2" * 64}], 3,
-                                                      baseline={"a.py": ("seeder", "1" * 64)}), {})
-        self.assertEqual(self.store.ownership_grant(work["id"]), {})
-        granted = self.store.grant_taken_files(work["id"], [source], 3, baseline={"a.py": ("seeder", "1" * 64)})
-        expected = {"a.py": {"old_owner": "seeder", "new_owner": "claude", "sha256": "1" * 64, "revision": 3, "assignment_epoch": 0}}
-        self.assertEqual(granted, expected)
+        changed = {"path": "a.py", "owner": "seeder", "sha256": "2" * 64}
+        expected = {"a.py": {"old_owner": "seeder", "new_owner": "claude", "sha256": "2" * 64, "revision": 3, "assignment_epoch": 0}}
+        self.assertEqual(self.store.grant_taken_files(work["id"], [changed], 3), expected)
+        self.assertEqual(self.store.ownership_grant(work["id"]), expected)
+        # One grant per file per assignment: a second look does not rebind it.
+        self.assertEqual(self.store.grant_taken_files(work["id"], [{**changed, "sha256": "1" * 64}], 4), {})
         self.assertEqual(self.store.ownership_grant(work["id"]), expected)
 
-    def test_a_partners_file_moves_once_none_of_its_unfinished_tasks_holds_it(self):
-        # Catches the two ways the file rule can go wrong: a present partner keeping a file forever after its work
-        # on it is finished (the pool could then hand most tasks to one partner or to nobody), or a file moving away
-        # while that partner's unfinished task still lists it (two editors at once).
-        with self.store._connection(write=True) as db:
-            db.execute("UPDATE shared_tasks SET write_paths_json=? WHERE room_id=? AND id='B'", ('["Shared.md"]', self.room_id))
-        self.finish(self.confirmation, [{"type": "plan_ready"}])
+    def test_a_partners_file_is_granted_even_while_its_unfinished_task_lists_it(self):
+        # Catches the old lock coming back: a file moving only once the partner who wrote it has
+        # no unfinished task listing it (team_scope_conflict). Results are merged instead.
+        self.propose(paths={"B": ["Shared.md"]})
         self.assertEqual(self.tasks()["B"]["owner"], "codex")
         team = self.store._team
-        files = [{"path": "shared.md", "owner": "codex", "sha256": "3" * 64}, {"path": "done.md", "owner": "codex", "sha256": "4" * 64}]
+        files = [{"path": "shared.md", "owner": "codex", "sha256": "3" * 64}, {"path": "done.md", "owner": "codex", "sha256": "4" * 64},
+                 {"path": "mine.md", "owner": "claude", "sha256": "5" * 64}, {"path": "new.md", "owner": None, "sha256": "6" * 64}]
         with self.store._connection(write=True) as db:
-            self.assertEqual(team.make_grant(db, self.room_id, "claude", ["done.md"], files, 5, 2),
-                             {"done.md": {"old_owner": "codex", "new_owner": "claude", "sha256": "4" * 64, "revision": 5, "assignment_epoch": 2}})
-            with self.assertRaises(RoomError) as held:
-                team.make_grant(db, self.room_id, "claude", ["shared.md"], files, 5, 2)
-            self.assertEqual(held.exception.code, "team_scope_conflict")
-            db.execute("UPDATE shared_tasks SET status='accepted' WHERE room_id=? AND id='B'", (self.room_id,))
-            self.assertEqual(team.make_grant(db, self.room_id, "claude", ["shared.md"], files, 5, 2)["shared.md"]["old_owner"], "codex")
+            self.assertEqual(team.make_grant(db, self.room_id, "claude", ["shared.md", "done.md", "mine.md", "new.md", "gone.md"],
+                                             files, 5, 2),
+                             {"shared.md": {"old_owner": "codex", "new_owner": "claude", "sha256": "3" * 64, "revision": 5, "assignment_epoch": 2},
+                              "done.md": {"old_owner": "codex", "new_owner": "claude", "sha256": "4" * 64, "revision": 5, "assignment_epoch": 2}})
+        self.assertEqual(self.tasks()["B"]["status"] in {"accepted", "self_checked"}, False)
 
     def test_a_task_nobody_in_the_room_can_do_stops_instead_of_waiting_forever(self):
         # Catches ready work that no partner can take leaving the room silently idle.
         self.store.task_capabilities = lambda provider: ()
-        self.finish(self.confirmation, [{"type": "plan_ready"}])
+        self.propose()
         snapshot = self.store.snapshot(self.room_id)
         self.assertEqual((snapshot["team"]["phase"], snapshot["team"]["stop_reason"]), ("stopped", "team_plan_stalled"))
         warning = next(event for event in snapshot["events"] if event["kind"] == "warning" and event["code"] == "team_plan_stalled")

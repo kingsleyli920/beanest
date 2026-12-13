@@ -78,7 +78,7 @@ _REASONS = {
     "project_edit_overlap": _system("同一批精确修改的位置重叠，未接受这批修改。"),
     "project_edit_limit": _system("未接受这批精确修改，已有成果保留。"),
     "team_plan_missing": _system("伙伴尚未提交可执行的任务清单，协作已停止。"),
-    "team_plan_stalled": _system("还有任务没有伙伴能领取，或分工一直没确认；请查看任务清单里的依赖、伙伴能力和角色。"),
+    "team_plan_stalled": _system("还有任务没有伙伴能领取，或任务清单一直没写出来；请查看任务清单里的依赖、伙伴能力和角色。"),
     "external_dependency_waiting": _system("剩下的任务在等这个任务之外的条件（见任务清单里的说明）；豆窝会定时让负责的伙伴复查，条件满足就接着做。"),
     "team_revision_limit": _system("这项交付修订后仍未通过互审，需要你决定下一步。"),
     "team_files_forbidden": _system("这次回复超出了当前任务的文件写入权限，改稿未接受。"),
@@ -108,6 +108,8 @@ _REASONS = {
     "project_owner_conflict": _system("文件负责人发生冲突，改动未保存。"),
     "project_limit_exceeded": _system("这批内容没有保存，已有成果保留。"),
     "artifact_sensitive_content": _system("最新改稿含疑似凭据内容，未保存或转交；请先用虚构占位内容替换。"),
+    # Who wrote a file no longer refuses anything; the code still comes from a JSON reply
+    # sending a file outside its task without extend, and old room histories keep the words.
     "team_scope_conflict": _system("任务的修改范围或文件负责人冲突，需要重新确认分工。"),
     "service_restarted": _system("服务曾中断，未确认的工作没有自动重跑。"),
     "cancel_requested": _system("你已停止任务，已保留现有交付。"),
@@ -127,6 +129,8 @@ _REASONS = {
     "native_progress_unconfirmed": _system("无法确认原生工具是否仍有实际进展；已保留工作副本，等待核对。"),
     "native_side_effects_unconfirmed": _system("伙伴遇到额度限制，原生工具可能已修改私有文件；已保留现场，核对后再重新分派。"),
     "native_cleanup_unconfirmed": _system("原生进程清理未确认，停止新增派发。"),
+    # Now only a change no call may publish (read-only room, review or help call); a file
+    # another task lists no longer stops an import.
     "native_changes_not_imported": _system("工作副本有尚不能导入的改动，请查看对应伙伴的文件状态。"),
     "native_review_unobserved": _system("这次审核缺少精确版本或实际工具观察，未当作独立审核通过。"),
 }
@@ -221,8 +225,11 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
     tasks = [task for task in tasks if task["status"] != WITHDRAWN]
     if not verified_execution and tasks and all(task_finished(task) for task in tasks):
         self_checks = sum(task["status"] == "self_checked" for task in tasks)
+        # A task its partner did not ask anyone to look at counts as done without any review.
+        not_asked = sum(task.get("review_kind") == "not_requested" for task in tasks)
         validation.update(scope="self_check" if self_checks == len(tasks) else "mixed_review" if self_checks else "static_review",
-                          summary=_system("包含伙伴自检，不能当作独立互审；组合结果仍需实际验收。") if self_checks else
+                          summary=_system("有子任务完成时伙伴没请别人看，不能当作独立互审；组合结果仍需实际验收。") if not_asked else
+                                  _system("包含伙伴自检，不能当作独立互审；组合结果仍需实际验收。") if self_checks else
                                   _system("各子任务已记录独立静态互审；组合结果仍需实际验收。"))
     reason_code = team.get("stop_reason")
     reason = _REASONS.get(reason_code, "")

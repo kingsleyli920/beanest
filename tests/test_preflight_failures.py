@@ -371,7 +371,8 @@ class NativeProjectCases(ServiceCase):
 
 
 class FolderCases(ServiceCase):
-    """The reported incident: a folder room with three partners and a coordinate call."""
+    """The reported incident: a folder room with three partners and a later call (then a coordinate
+    call, which work on the author's list no longer needs; a review call stands in for it)."""
 
     def make_service(self):
         self.provider = FolderFaults()
@@ -391,7 +392,7 @@ class FolderCases(ServiceCase):
     async def test_the_reported_configuration_failure_retries_invisibly(self):
         # Catches: the original incident: -32603 from a setup request ending
         # the room with an unknown status and an uncertain session identity.
-        for phase in ("plan", "coordinate"):
+        for phase in ("plan", "review"):
             with self.subTest(phase=phase):
                 self.provider.faults = [Fault("kimi", 1, phase=phase)]
                 self.provider.attempts.clear()
@@ -404,7 +405,7 @@ class FolderCases(ServiceCase):
 
     async def test_the_reported_configuration_failure_retires_only_the_failing_partner(self):
         # Catches: a provider setup failure cancelling the other partners' calls.
-        for phase in ("plan", "coordinate"):
+        for phase in ("plan", "review"):
             with self.subTest(phase=phase):
                 self.provider.faults = [Fault("kimi", 2, phase=phase)]
                 final = await self.final(await self.create())

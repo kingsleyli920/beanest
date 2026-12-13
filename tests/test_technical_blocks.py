@@ -123,8 +123,9 @@ class TechnicalBlockNativeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_file_evidence_hands_repeated_blocks_to_the_team_despite_new_wording(self):
         # Catches: three technical blocks with unchanged files stopped the objective as
-        # objective_no_progress and left it for the user. Now the third one is handed to the team
-        # to replan; here nobody proposes anything, so the plan stalls and the host continues it.
+        # objective_no_progress and left it for the user. Now the third one is handed to the team:
+        # one partner is asked; here it proposes nothing, so the task stays blocked and the host
+        # continues the room by itself (stop_kind auto) instead of asking the user.
         original, count = self.handler, []
         def handler(agent, context, cwd):
             phase = context["job"]["job_phase"]
@@ -143,21 +144,21 @@ class TechnicalBlockNativeTests(unittest.IsolatedAsyncioTestCase):
         final = await self.service.read_room(created["room"]["id"])
         self.assertEqual(len(count), 3)
         self.assertEqual(len(set(count)), 3)
-        self.assertEqual(final["objective"]["stop_reason"], "team_plan_stalled")
+        self.assertEqual(final["objective"]["stop_reason"], "objective_decision_required")
         self.assertEqual(final["stop_kind"], "auto")
         self.assertEqual(len([event for event in final["events"] if event["kind"] == "technical_block_continued"]), 2)
-        self.assertEqual(len([event for event in final["events"] if event["kind"] == "internal_replan_started"]), 1)
+        self.assertEqual(len([event for event in final["events"] if event["kind"] == "internal_replan_started"]), 0)
+        self.assertEqual(len([event for event in final["events"] if event["kind"] == "blocked_tasks_offered"]), 1)
         self.assertEqual((final["team"]["tasks"][0]["status"], final["team"]["tasks"][0]["block_cause"]), ("blocked", "technical"))
         self.assertEqual(final["team"]["tasks"][0]["result_version"], 0)
         self.assertFalse(any(event.get("code") == "objective_no_progress" for event in final["events"]))
-        self.assertFalse(any(event["kind"] == "objective_decision_required" for event in final["events"]))
 
     async def test_only_explicit_human_causes_wait_for_the_user_and_none_is_guessed_from_reason_text(self):
         # Catches: guessing the cause from the reason's wording; a user decision or permission block
         # not waiting for the user; and an external or uncategorised block still becoming a question
-        # for the user instead of going back to the team (here the team proposes nothing, so the
-        # plan stalls, which the host continues by itself; a wait for something outside the room
-        # says so instead of reading as a missing plan).
+        # for the user instead of going back to the team (here the partner asked proposes nothing,
+        # so the task stays blocked and the host continues the room by itself; a wait for something
+        # outside the room stops saying so, never as a question for the user).
         original = self.handler
         for cause in ("user_decision", "permission_required", "external_dependency", None):
             with self.subTest(cause=cause):
@@ -175,8 +176,12 @@ class TechnicalBlockNativeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((final["objective"]["status"], final["stop_kind"]), ("needs_user", None))
                 else:
                     self.assertEqual((final["objective"]["status"], final["objective"]["stop_reason"], final["stop_kind"]),
-                                     ("stopped", "external_dependency_waiting" if cause else "team_plan_stalled", "auto"))
-                    self.assertFalse(any(event["kind"] == "objective_decision_required" for event in final["events"]))
+                                     ("stopped", "external_dependency_waiting", "auto") if cause else
+                                     ("needs_user", "objective_decision_required", "auto"))
+                    # The team gets one look at it either way: one partner is asked, nobody replans the board.
+                    self.assertEqual(len([event for event in final["events"] if event["kind"] == "blocked_tasks_offered"]), 1)
+                    if cause:
+                        self.assertFalse(any(event["kind"] == "objective_decision_required" for event in final["events"]))
                 self.assertEqual(final["team"]["tasks"][0]["block_cause"], cause or "unclassified")
                 self.assertEqual(final["team"]["tasks"][0]["status"], "blocked")
                 self.assertEqual(final["room"]["runtime_settings"]["permission"], "full_access")

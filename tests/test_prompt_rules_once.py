@@ -59,9 +59,9 @@ class RulesOnceTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         calls = {(call["agent"], call["context"]["job"]["job_phase"]): call for call in self.fake.calls}
         # The default room: both plan in new sessions, then every later call resumes its partner's session.
+        # Work starts on the author's list without anyone confirming it, so codex's next call is its review.
         self.assertEqual(sorted(calls), [("claude", "checkpoint"), ("claude", "plan"), ("claude", "work"),
-                                         ("codex", "checkpoint_review"), ("codex", "coordinate"), ("codex", "plan"),
-                                         ("codex", "review")])
+                                         ("codex", "checkpoint_review"), ("codex", "plan"), ("codex", "review")])
         self.assertEqual([key for key, call in calls.items() if call["session_id"] is None],
                          [key for key in calls if key[1] == "plan"])
         return calls
@@ -76,7 +76,7 @@ class RulesOnceTests(unittest.IsolatedAsyncioTestCase):
             for block in (room_prompts.ALLOCATE_INSTRUCTION, room_prompts.MID_RUN_ADJUSTMENT_INSTRUCTION,
                           room_prompts.EXTEND_INSTRUCTION, room_prompts._BLOCK_PROTOCOL):
                 self.assertIn(block, text, key)
-        for key in (("codex", "coordinate"), ("claude", "work"), ("codex", "review")):
+        for key in (("claude", "work"), ("codex", "review")):
             text = rules(calls[key])
             self.assertTrue(text.startswith(SAME), key)
             self.assertIn('[Same as earlier in this session: the rules opening "' + CORE_OPENING, text, key)
@@ -95,25 +95,25 @@ class RulesOnceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(CHECKPOINT_OPENING, rules(calls[("codex", "checkpoint_review")]))
         self.assertNotIn('the rules opening "' + CHECKPOINT_OPENING, rules(calls[("codex", "checkpoint_review")]))
         # Same scenario, characters of rule text before CONTEXT DATA. Before this change the resumed calls
-        # carried the full rules: 22,079 (codex coordinate), 23,913 (claude work), 22,079 (codex review);
-        # measured after it: 1,333, 3,167 (its first work call adds the progress and inbox rules), 1,333.
-        sizes = {key: len(rules(calls[key])) for key in (("codex", "coordinate"), ("claude", "work"), ("codex", "review"))}
+        # carried the full rules: 23,913 (claude work), 22,079 (codex review); measured after it: 3,167
+        # (its first work call adds the progress and inbox rules), 1,333.
+        sizes = {key: len(rules(calls[key])) for key in (("claude", "work"), ("codex", "review"))}
         self.assertTrue(all(size < 3_500 for size in sizes.values()), sizes)
         self.assertGreater(len(rules(calls[("codex", "plan")])), 20_000)
-        # Whole prompts, same scenario. Before: claude work 33,057 characters; the five resumed calls
-        # (codex coordinate, claude work, codex review, claude checkpoint, codex checkpoint_review)
-        # 176,391 together. Measured after: 11,512-12,231 and 64,704-64,711 (the plans run side by side,
-        # so which finished calls each one sees varies a little). The two plans are new sessions: unchanged.
+        # Whole prompts, same scenario. Before: claude work 33,057 characters; the resumed calls with full
+        # rules ran to about 33,000-35,000 characters each. Measured after: claude work about 11,400, the four
+        # resumed calls (claude work, codex review, claude checkpoint, codex checkpoint_review) about 56,000
+        # together (the plans run side by side, so which finished calls each one sees varies a little).
+        # The two plans are new sessions: unchanged.
         self.assertLess(len(calls[("claude", "work")]["prompt"]), 13_000)
         resumed = [key for key, call in calls.items() if call["session_id"] is not None]
-        self.assertEqual(len(resumed), 5)
+        self.assertEqual(len(resumed), 4)
         self.assertLess(sum(len(calls[key]["prompt"]) for key in resumed), 70_000)
 
     async def test_a_session_that_compacted_gets_the_full_rules_again(self):
         # Catches a reference pointing at rules the session's own summary has already replaced.
-        self.fake.compacted = {("codex", "coordinate")}
+        self.fake.compacted = {("codex", "plan")}
         calls = await self.run_room()
-        self.assertTrue(rules(calls[("codex", "coordinate")]).startswith(SAME))
         review = rules(calls[("codex", "review")])
         self.assertNotIn(SAME, review)
         self.assertIn(room_prompts.ALLOCATE_INSTRUCTION, review)
@@ -147,35 +147,37 @@ class RulesOnceTests(unittest.IsolatedAsyncioTestCase):
             return original(agent, context, cwd)
         self.fake.handler = handler
         calls = await self.run_room()
-        coordinate = rules(calls[("codex", "coordinate")])
-        self.assertIn(changed, coordinate)
-        self.assertNotIn('the rules opening "' + CORE_OPENING, coordinate)
-        # Blocks whose text did not change are still referred to.
-        self.assertTrue(coordinate.startswith(SAME))
         review = rules(calls[("codex", "review")])
-        self.assertIn('the rules opening "' + CORE_OPENING, review)
-        self.assertNotIn(changed, review)
+        self.assertIn(changed, review)
+        self.assertNotIn('the rules opening "' + CORE_OPENING, review)
+        # Blocks whose text did not change are still referred to.
+        self.assertTrue(review.startswith(SAME))
+        # Once the new wording went out in full, the next call refers to it.
+        later = rules(calls[("codex", "checkpoint_review")])
+        self.assertIn('the rules opening "' + CORE_OPENING, later)
+        self.assertNotIn(changed, later)
 
     async def test_lists_the_session_already_received_carry_only_their_new_entries(self):
         # Catches the same messages and call records being resent on every call of a session.
         calls = await self.run_room()
-        plan, coordinate, review = (calls[("codex", phase)]["context"] for phase in ("plan", "coordinate", "review"))
+        # codex's calls in this room: its plan, its review of T1, then the checkpoint review.
+        plan, review, later = (calls[("codex", phase)]["context"] for phase in ("plan", "review", "checkpoint_review"))
         self.assertNotIn("sent_earlier_in_this_session", plan)
         # Both plans run side by side, so codex's may or may not have seen claude's finished call.
-        self.assertEqual(coordinate["sent_earlier_in_this_session"],
+        self.assertEqual(review["sent_earlier_in_this_session"],
                          {key: len(plan[key]) for key in ("recent_visible_messages", "native_executions") if plan[key]})
-        seen = {item["job_id"] for item in plan["native_executions"] + coordinate["native_executions"]}
-        self.assertTrue(coordinate["native_executions"])
-        self.assertTrue(all(item["job_id"] not in {entry["job_id"] for entry in plan["native_executions"]}
-                            for item in coordinate["native_executions"]))
+        seen = {item["job_id"] for item in plan["native_executions"] + review["native_executions"]}
         self.assertTrue(review["native_executions"])
-        self.assertTrue(all(item["job_id"] not in seen for item in review["native_executions"]))
-        self.assertEqual(review["sent_earlier_in_this_session"]["native_executions"], len(seen))
+        self.assertTrue(all(item["job_id"] not in {entry["job_id"] for entry in plan["native_executions"]}
+                            for item in review["native_executions"]))
+        self.assertTrue(later["native_executions"])
+        self.assertTrue(all(item["job_id"] not in seen for item in later["native_executions"]))
+        self.assertEqual(later["sent_earlier_in_this_session"]["native_executions"], len(seen))
         # Together the pieces are the whole list a fresh session would get.
-        whole = [item["text"] for item in plan["recent_visible_messages"] + coordinate["recent_visible_messages"]
-                 + review["recent_visible_messages"]]
-        self.assertEqual(len(whole), review["sent_earlier_in_this_session"]["recent_visible_messages"]
-                         + len(review["recent_visible_messages"]))
+        whole = [item["text"] for item in plan["recent_visible_messages"] + review["recent_visible_messages"]
+                 + later["recent_visible_messages"]]
+        self.assertEqual(len(whole), later["sent_earlier_in_this_session"]["recent_visible_messages"]
+                         + len(later["recent_visible_messages"]))
         self.assertIn("context.sent_earlier_in_this_session", rules(calls[("codex", "review")]))
         self.assertNotIn("context.sent_earlier_in_this_session", rules(calls[("codex", "plan")]))
 

@@ -68,8 +68,6 @@ class UnboundedPlanTests(unittest.TestCase):
         self.finish(author, [task, {"type": "claim", "task_id": "long"}, {"type": "plan_ready"}])
         peer = self.store.claim(room_id, "codex")
         self.finish(peer, [{"type": "plan_ready"}])
-        confirmation = self.store.claim(room_id, "codex")
-        self.finish(confirmation, [{"type": "plan_ready"}])
         recorded = self.task(room_id, "long")
         self.assertEqual((len(recorded["description"]), len(recorded["acceptance"])), (250_000, 250_000))
         work = self.store.claim(room_id, "claude")

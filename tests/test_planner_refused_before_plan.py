@@ -1,4 +1,4 @@
-"""A planner whose reply was refused before the plan existed is asked again once the plan is written.
+"""A planner whose reply was refused before the plan existed simply takes work once the plan is written.
 
 Fictional project, real SQLite and the real job loop; only the native transport
 is synthetic (see test_task_pool).
@@ -36,15 +36,19 @@ class PlannerRefusedBeforePlan(pool.PoolService):
             await poll_async(self.blocked, lambda providers: providers == ["codex"], timeout=5)
         return await super().handler(agent, context, cwd)
 
-    async def test_a_planner_refused_twice_before_the_plan_was_written_is_asked_again_and_the_room_finishes(self):
-        # Catches a room left planning for ever with no call queued: the refusal stopped applying
-        # when the author's plan changed the board, and nobody asked the refused planner again.
-        self.plan = [pool.plan("T1")]
+    async def test_a_planner_refused_twice_before_the_plan_was_written_takes_work_and_the_room_finishes(self):
+        # Catches a room left planning for ever with no call queued, and the refused planner being asked
+        # to plan or confirm again although the author's list already started the work.
+        self.plan = [pool.plan("T1"), pool.plan("T2")]
         await self.create(["claude", "codex"])
         state = await self.finished()
         self.assertEqual(self.refused, 2)
-        self.assertEqual([event["provider"] for event in state["events"] if event["kind"] == "planner_asked_again"], ["codex"])
-        self.assertEqual(state["team"]["tasks"][0]["status"], "accepted")
+        self.assertEqual([event["provider"] for event in state["events"] if event["kind"] == "planner_asked_again"], [])
+        self.assertEqual([call["context"]["job"]["job_phase"] for call in self.fake.calls
+                          if call["context"]["self"] == "codex" and call["context"]["job"]["job_phase"] in {"plan", "coordinate"}],
+                         ["plan", "plan"])
+        self.assertEqual(self.workers(), {"T1": "claude", "T2": "codex"})
+        self.assertEqual({task["id"]: task["status"] for task in state["team"]["tasks"]}, {"T1": "accepted", "T2": "accepted"})
 
 
 if __name__ == "__main__":

@@ -121,8 +121,9 @@ class ServerSideRejections(unittest.TestCase):
                              "allowed_operations", ["adjust", "allocate", "block", "complete", "extend", "propose", "request_help"])
         self.assert_rejected("review", flat(type="complete", task_id="T1", result="done"),
                              "allowed_operations", ["block", "review"])
+        # A wrap-up that finds the goal unmet proposes the remaining tasks next to its continue.
         self.assert_rejected("checkpoint", flat(type="checkpoint_review", verdict="accept", reason="ok", proposal_digest="a" * 64),
-                             "allowed_operations", ["allocate", "checkpoint"])
+                             "allowed_operations", ["allocate", "checkpoint", "propose"])
         self.assert_rejected("plan", flat(type="review", task_id="T1", verdict="accept", reason="ok"),
                              "allowed_operations", ["allocate", "claim", "plan_ready", "propose"])
         # A review call cannot judge the split from one task, so allocate stays out of it.

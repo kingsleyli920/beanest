@@ -43,10 +43,9 @@ class TeamStoreTests(unittest.TestCase):
         self.finish(author, [proposal("main", paths=["main.py"] if paths else []),
                              proposal("tests", dependencies=["main"] if dependency else [], paths=["test_main.py"] if paths else []),
                              {"type": "claim", "task_id": "main"}, {"type": "plan_ready"}])
+        # The author's list starts work at once; the peer's plan call ends after that and confirms nothing.
+        self.assertEqual(self.store.snapshot(room_id)["team"]["phase"], "working")
         self.finish(peer, [{"type": "claim", "task_id": "tests"}, {"type": "plan_ready"}])
-        confirmation = self.store.claim(room_id, "codex")
-        self.assertEqual(confirmation["kind"], "team_coordinate")
-        self.finish(confirmation, [{"type": "plan_ready"}])
         self.assertEqual(self.store.snapshot(room_id)["team"]["phase"], "working")
         return room_id
 
@@ -55,58 +54,38 @@ class TeamStoreTests(unittest.TestCase):
             operation()
         self.assertEqual(error.exception.code, expected)
 
-    def test_missing_confirmation_prompts_only_ready_then_queues_independent_work(self):
-        # Catches a confirmation prompt that still asks for claims, or work waiting on owners after every member confirmed.
+    def test_the_authors_list_starts_work_and_planning_claims_reserve_nothing(self):
+        # Catches work waiting for every planner to confirm the list, or a claim made while planning reserving a task.
         self.store.close()
         self.store = RoomStore(self.path, clock=lambda: self.now,
             agents={"claude":"Claude", "kimi":"Kimi", "codex":"Codex"})
-        for repair in (False, True):
-            with self.subTest(repair=repair):
-                room_id = self.room()
-                plans = {provider:self.store.claim(room_id, provider) for provider in ("claude", "kimi", "codex")}
-                self.finish(plans["claude"], [proposal("T1"), proposal("T2"),
-                    proposal("T3", dependencies=["T1", "T2"]),
-                    {"type":"claim", "task_id":"T2"}, {"type":"plan_ready"}])
-                self.finish(plans["codex"], [{"type":"claim", "task_id":"T3"}, {"type":"plan_ready"}])
-                self.finish(plans["kimi"], [{"type":"claim", "task_id":"T1"}])
-                for provider in ("claude", "codex"):
-                    coordinate = self.store.claim(room_id, provider)
-                    if coordinate:
-                        self.assertEqual(coordinate["kind"], "team_coordinate")
-                        self.finish(coordinate, [{"type":"plan_ready"}])
-                coordinate = self.store.claim(room_id, "kimi")
-                if repair:
-                    self.finish(coordinate, [])
-                    coordinate = self.store.claim(room_id, "kimi")
-                    self.assertIn("The shared plan is stalled", coordinate["text"])
-                self.assertIn("Tasks are not claimed", coordinate["text"])
-                self.assertNotIn("Unclaimed task IDs", coordinate["text"])
-                self.assertIn('Your only missing action is the command {"type":"plan_ready"}', coordinate["text"])
-                self.assertEqual({task["owner"] for task in self.store.snapshot(room_id)["team"]["tasks"]}, {None},
-                                 "claims made while planning reserve nothing")
-                self.assertEqual(self.store.snapshot(room_id)["team"]["phase"], "planning")
-                self.finish(coordinate, [{"type":"plan_ready"}])
-                queued = self.store.snapshot(room_id)
-                self.assertEqual(queued["team"]["phase"], "working")
-                self.assertEqual(sum(job["kind"] == "team_work" and job["status"] == "queued" for job in queued["jobs"]), 2)
-                # Free members in room order take the ready tasks in plan order; T3 waits for both.
-                self.assertEqual(self.store.claim(room_id, "claude")["team"]["task_id"], "T1")
-                self.assertEqual(self.store.claim(room_id, "kimi")["team"]["task_id"], "T2")
-                self.assertIsNone(self.store.claim(room_id, "codex"))
-                self.assertEqual(self.task(room_id, "T3")["dependencies"], ["T1", "T2"])
+        room_id = self.room()
+        plans = {provider:self.store.claim(room_id, provider) for provider in ("claude", "kimi", "codex")}
+        self.finish(plans["claude"], [proposal("T1"), proposal("T2"),
+            proposal("T3", dependencies=["T1", "T2"]),
+            {"type":"claim", "task_id":"T2"}, {"type":"plan_ready"}])
+        self.assertEqual(self.store.snapshot(room_id)["team"]["phase"], "working")
+        self.finish(plans["codex"], [{"type":"claim", "task_id":"T3"}, {"type":"plan_ready"}])
+        self.finish(plans["kimi"], [{"type":"claim", "task_id":"T1"}])
+        queued = self.store.snapshot(room_id)
+        self.assertFalse(any(job["kind"] == "team_coordinate" for job in queued["jobs"]))
+        self.assertEqual(sum(job["kind"] == "team_work" and job["status"] == "queued" for job in queued["jobs"]), 2)
+        # Members take ready tasks in plan order as they free up; T3 waits for both.
+        self.assertEqual(self.store.claim(room_id, "claude")["team"]["task_id"], "T1")
+        self.assertEqual(self.store.claim(room_id, "codex")["team"]["task_id"], "T2")
+        self.assertIsNone(self.store.claim(room_id, "kimi"))
+        self.assertEqual((self.task(room_id, "T3")["owner"], self.task(room_id, "T3")["dependencies"]), (None, ["T1", "T2"]))
 
-    def test_coordination_prompt_asks_only_for_confirmation_and_lists_started_owners(self):
-        # Catches the confirmation prompt still asking members to claim tasks from a list.
+    def test_a_planner_who_proposed_nothing_gets_work_not_a_confirmation_call(self):
+        # Catches a peer being asked to confirm the author's list before it may work.
         room_id = self.room()
         author, peer = self.store.claim(room_id, "claude"), self.store.claim(room_id, "codex")
         self.finish(author, [proposal("first"), proposal("second"),
             {"type":"claim", "task_id":"first"}, {"type":"plan_ready"}])
         self.finish(peer, [])
-        coordinate = self.store.claim(room_id, "codex")
-        self.assertIn("Tasks are not claimed: after the plan is confirmed, the host hands each ready task to a free member", coordinate["text"])
-        self.assertIn("Started tasks keep their owners: []", coordinate["text"])
-        self.assertNotIn("Claim only useful", coordinate["text"])
-        self.assertIn('Your only missing action is the command {"type":"plan_ready"}', coordinate["text"])
+        work = self.store.claim(room_id, "codex")
+        self.assertEqual((work["kind"], work["team"]["task_id"]), ("team_work", "second"))
+        self.assertFalse(any(job["kind"] == "team_coordinate" for job in self.store.snapshot(room_id)["jobs"]))
 
     def test_opt_in_limits_idempotency_and_legacy_compatibility(self):
         room_id, fresh = self.store.create_room("Goal", "all", "team-key", collaboration=True, mode="python_artifacts")
@@ -177,18 +156,18 @@ class TeamStoreTests(unittest.TestCase):
         finally:
             minimum.close()
 
-    def test_planning_barrier_reconfirms_changed_plan_without_premature_work(self):
+    def test_an_early_plan_ready_is_only_a_record_and_the_list_starts_work(self):
+        # Catches a confirmation sent before the list holding work back, or the list waiting to be confirmed again.
         room_id = self.room()
         author = self.store.claim(room_id, "claude")
         peer = self.store.claim(room_id, "codex")
         self.finish(peer, [{"type": "plan_ready"}])
+        self.assertEqual(self.store.snapshot(room_id)["team"]["phase"], "planning")
         self.finish(author, [proposal("main"), {"type": "claim", "task_id": "main"}, {"type": "plan_ready"}])
         snapshot = self.store.snapshot(room_id)
-        self.assertEqual(snapshot["team"]["phase"], "planning")
-        self.assertFalse(any(job["kind"] == "team_work" for job in snapshot["jobs"]))
-        coord = self.store.claim(room_id, "codex")
-        self.finish(coord, [{"type": "plan_ready"}])
-        self.assertEqual(self.store.snapshot(room_id)["team"]["phase"], "working")
+        self.assertEqual(snapshot["team"]["phase"], "working")
+        self.assertEqual([(job["provider"], job["kind"]) for job in snapshot["jobs"] if job["status"] == "queued"],
+                         [("claude", "team_work")])
 
     def test_distinct_tasks_execute_in_parallel_with_member_singleflight(self):
         room_id = self.plan(paths=True)
@@ -266,15 +245,8 @@ class TeamStoreTests(unittest.TestCase):
         author = self.store.claim(room_id, "claude")
         self.finish(author, [proposal("main"), {"type": "plan_ready"}])
         self.finish(self.store.claim(room_id, "codex"), [])
-        coordinated = []
-        for _ in range(3):
-            for provider in ("claude", "codex"):
-                coord = self.store.claim(room_id, provider)
-                if coord:
-                    self.assertEqual(coord["kind"], "team_coordinate")
-                    coordinated.append(provider)
-                    self.finish(coord, [{"type": "plan_ready"}])
-        self.assertEqual(coordinated, ["codex"])
+        for provider in ("claude", "codex"):
+            self.assertIsNone(self.store.claim(room_id, provider), "nobody is asked to confirm a list nobody can do")
         count = len(self.store.snapshot(room_id)["jobs"])
         for _ in range(4):
             self.store.reconcile_team(room_id)
@@ -284,15 +256,12 @@ class TeamStoreTests(unittest.TestCase):
         self.assertEqual(snapshot["team"]["phase"], "stopped")
         self.assertEqual(snapshot["team"]["stop_reason"], "team_plan_stalled")
 
-    def test_five_tasks_need_only_confirmation_and_go_out_as_members_free_up(self):
+    def test_five_tasks_need_no_confirmation_and_go_out_as_members_free_up(self):
         # Catches work waiting for every task to have an owner, or the pool handing out more than one task per member.
         room_id = self.room()
         author, peer = self.store.claim(room_id, "claude"), self.store.claim(room_id, "codex")
         self.finish(author, [*[proposal(f"part{number}") for number in range(5)], {"type": "plan_ready"}])
         self.finish(peer, [])
-        confirmation = self.store.claim(room_id, "codex")
-        self.assertEqual(confirmation["kind"], "team_coordinate")
-        self.finish(confirmation, [{"type": "plan_ready"}])
         snapshot = self.store.snapshot(room_id)
         self.assertEqual(snapshot["team"]["phase"], "working")
         self.assertEqual({task["id"]: (task["owner"], task["status"]) for task in snapshot["team"]["tasks"]},
@@ -329,49 +298,37 @@ class TeamStoreTests(unittest.TestCase):
         self.assertFalse(any(event["kind"] == "warning" and event["seq"] > before for event in snapshot["events"]))
         self.assertEqual(next(member for member in snapshot["team"]["members"] if member["id"] == "claude")["plan_ready"], True)
 
-    def test_no_progress_confirmation_stops_without_extra_dispatch(self):
-        # Catches a member that never confirms being woken again and again on the same revision.
+    def test_a_peer_that_never_confirms_is_not_woken_and_nothing_stops(self):
+        # Catches a member that never confirms being asked again, or the room stopping for a missing confirmation.
         room_id = self.room()
         author, peer = self.store.claim(room_id, "claude"), self.store.claim(room_id, "codex")
         self.finish(author, [*[proposal(f"part{number}") for number in range(5)], {"type": "plan_ready"}])
         self.finish(peer, [])
-        for _ in range(2):
-            coordinate = self.store.claim(room_id, "codex")
-            self.assertEqual(coordinate["kind"], "team_coordinate")
-            self.finish(coordinate, [])
         snapshot = self.store.snapshot(room_id)
-        self.assertEqual(snapshot["budget"]["used"], 4)
-        self.assertEqual(snapshot["room"]["status"], "needs_user")
-        self.assertEqual(snapshot["team"]["stop_reason"], "team_plan_stalled")
-        warning = next(event for event in snapshot["events"] if event["kind"] == "warning" and event["code"] == "team_plan_stalled")
-        self.assertEqual(warning["unconfirmed_members"], ["codex"])
-        self.assertEqual(sum(task["owner"] is None for task in snapshot["team"]["tasks"]), 5)
+        self.assertEqual(snapshot["budget"]["used"], 2)
+        self.assertIsNone(snapshot["team"]["stop_reason"])
+        self.assertEqual([(job["provider"], job["kind"]) for job in snapshot["jobs"] if job["status"] == "queued"],
+                         [("claude", "team_work"), ("codex", "team_work")])
         for _ in range(4):
             self.store.snapshot(room_id)
             self.store.list_rooms()
             self.store.reconcile_team(room_id)
-            self.assertIsNone(self.store.claim(room_id, "claude"))
-            self.assertIsNone(self.store.claim(room_id, "codex"))
-        self.assertEqual(self.store.snapshot(room_id)["jobs"], snapshot["jobs"])
+        after = self.store.snapshot(room_id)
+        self.assertEqual(after["jobs"], snapshot["jobs"])
+        self.assertFalse(any(event["kind"] in {"warning", "coordination_repair_queued"} for event in after["events"]))
 
-    def test_explicit_coordination_repair_confirms_and_starts_ready_work(self):
-        # Catches a stalled confirmation never getting its one repair call, or dependent text work starting early.
+    def test_dependent_work_waits_without_any_confirmation_or_repair_call(self):
+        # Catches dependent work starting early, or a repair call asking someone to confirm.
         room_id = self.room()
         author, peer = self.store.claim(room_id, "claude"), self.store.claim(room_id, "codex")
         self.finish(author, [proposal("code"), proposal("summary", dependencies=["code"]), {"type": "plan_ready"}])
         self.finish(peer, [])
-        first = self.store.claim(room_id, "codex")
-        self.assertEqual(first["kind"], "team_coordinate")
-        self.finish(first, [])
-        repair = self.store.claim(room_id, "codex")
-        self.assertIn("shared plan is stalled", repair["text"])
-        self.finish(repair, [{"type": "plan_ready"}])
         snapshot = self.store.snapshot(room_id)
         self.assertEqual(snapshot["team"]["phase"], "working")
         self.assertEqual((self.task(room_id, "code")["owner"], self.task(room_id, "summary")["owner"]), ("claude", None))
         self.assertEqual(self.store.claim(room_id, "claude")["kind"], "team_work")
         self.assertIsNone(self.store.claim(room_id, "codex"), "dependent work must still wait")
-        self.assertEqual(sum(event["kind"] == "coordination_repair_queued" for event in snapshot["events"]), 1)
+        self.assertEqual(sum(event["kind"] == "coordination_repair_queued" for event in snapshot["events"]), 0)
 
     def test_existing_team_member_schema_gains_signature_without_replaying_jobs(self):
         room_id = self.room()
@@ -386,16 +343,23 @@ class TeamStoreTests(unittest.TestCase):
             self.assertIn("coordinated_revision", columns)
         self.assertEqual(self.store.snapshot(room_id)["jobs"], before["jobs"])
 
-    def test_proposal_rejects_cycles_path_overlap_and_unsafe_paths_atomically(self):
+    def test_proposal_rejects_cycles_and_unsafe_paths_atomically_but_not_a_shared_file(self):
+        # Catches two independent tasks listing one file being refused (team_write_path_conflict):
+        # write_paths are not a lock, and results changing one file are merged.
         room_id = self.room()
         job = self.store.claim(room_id, "claude")
         for expected, commands in [
             ("invalid_team_dependencies", [proposal("a", dependencies=["b"]), proposal("b", dependencies=["a"])]),
-            ("team_write_path_conflict", [proposal("a", paths=["one.py"]), proposal("b", paths=["ONE.py"])]),
             ("invalid_team_task", [proposal("a", paths=["../escape.py"])]),
         ]:
             self.assertCode(expected, lambda: self.store.prevalidate_team_result(job["id"], commands))
             self.assertEqual(self.store.snapshot(room_id)["team"]["tasks"], [])
+        shared = [proposal("a", paths=["one.py"]), proposal("b", paths=["ONE.py"]), {"type": "plan_ready"}]
+        self.assertTrue(self.store.prevalidate_team_result(job["id"], shared))
+        self.finish(job, shared)
+        tasks = {task["id"]: task for task in self.store.snapshot(room_id)["team"]["tasks"]}
+        self.assertEqual((tasks["a"]["write_paths"], tasks["b"]["write_paths"]), (["one.py"], ["ONE.py"]))
+        self.assertEqual((tasks["a"]["dependencies"], tasks["b"]["dependencies"]), ([], []))
 
     def test_peer_cannot_change_plan_or_complete_unowned_task(self):
         room_id = self.room()
@@ -483,7 +447,6 @@ class TeamStoreTests(unittest.TestCase):
         author, peer = self.store.claim(room_id, "claude"), self.store.claim(room_id, "codex")
         self.finish(author, [proposal("main"), proposal("docs", dependencies=["main"]), {"type": "plan_ready"}])
         self.finish(peer, [])
-        self.finish(self.store.claim(room_id, "codex"), [{"type": "plan_ready"}])
         self.assertEqual(self.store.snapshot(room_id)["team"]["phase"], "working")
         work = self.store.claim(room_id, "claude")
         self.finish(work, [{"type": "complete", "task_id": "main", "result": "Done"}])
@@ -504,21 +467,18 @@ class TeamStoreTests(unittest.TestCase):
         warning = [event for event in self.store.snapshot(room_id)["events"] if event["kind"] == "warning" and event.get("task_id") == "docs"]
         self.assertEqual([event["code"] for event in warning], ["team_claim_conflict"])
 
-    def test_ready_author_with_owned_work_is_not_asked_for_empty_coordination(self):
+    def test_planning_needs_no_coordination_call_at_all(self):
+        # Catches any member being asked to confirm or coordinate once the author's list exists.
         room_id = self.room()
         author, peer = self.store.claim(room_id, "claude"), self.store.claim(room_id, "codex")
         self.finish(author, [proposal("main"), proposal("tests"),
                              {"type": "claim", "task_id": "main"}, {"type": "plan_ready"}])
         self.finish(peer, [])
         snapshot = self.store.snapshot(room_id)
+        self.assertEqual(len(snapshot["jobs"]), 4)  # 2 planning + 2 independent work calls.
         self.assertEqual([(job["provider"], job["kind"]) for job in snapshot["jobs"] if job["status"] == "queued"],
-                         [("codex", "team_coordinate")])
-        self.assertIsNone(self.store.claim(room_id, "claude"))
-        self.finish(self.store.claim(room_id, "codex"), [{"type": "claim", "task_id": "tests"}, {"type": "plan_ready"}])
-        snapshot = self.store.snapshot(room_id)
-        self.assertEqual(len(snapshot["jobs"]), 5)  # 2 planning + 1 necessary confirmation + 2 independent work calls.
-        self.assertFalse(any(job["kind"] == "team_coordinate" and job["provider"] == "claude" for job in snapshot["jobs"]))
-        self.assertEqual({job["provider"] for job in snapshot["jobs"] if job["status"] == "queued"}, {"claude", "codex"})
+                         [("claude", "team_work"), ("codex", "team_work")])
+        self.assertFalse(any(job["kind"] == "team_coordinate" for job in snapshot["jobs"]))
 
     def test_user_supplement_is_idempotent_and_does_not_queue_busy_member(self):
         room_id = self.plan()
@@ -598,7 +558,6 @@ class TeamStoreTests(unittest.TestCase):
         self.finish(author, [proposal("one", paths=["main.py"]), proposal("two", dependencies=["one"], paths=["main.py"]),
                              {"type": "claim", "task_id": "one"}, {"type": "claim", "task_id": "two"}, {"type": "plan_ready"}])
         self.finish(peer, [])
-        self.finish(self.store.claim(room_id, "codex"), [{"type": "plan_ready"}])
         self.assertEqual(self.store.claim(room_id, "claude")["team"]["task_id"], "one")
         self.assertIsNone(self.store.claim(room_id, "claude"))
         self.assertIsNone(self.store.claim(room_id, "codex"))
@@ -611,8 +570,6 @@ class TeamStoreTests(unittest.TestCase):
         self.finish(plans["claude"], [proposal("one"), {"type": "claim", "task_id": "one"}, {"type": "plan_ready"}])
         for provider in ("codex", "helper"):
             self.finish(plans[provider], [])
-        for provider in ("codex", "helper"):
-            self.finish(self.store.claim(room_id, provider), [{"type": "plan_ready"}])
         work = self.store.claim(room_id, "claude")
         self.finish(work, [{"type": "complete", "task_id": "one", "result": "Result"}])
         for _ in range(3):

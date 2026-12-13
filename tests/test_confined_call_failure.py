@@ -205,19 +205,22 @@ class ConfinedCallFailure(pool.PoolService):
         self.assertEqual(self.kinds(state, "call_failure_confined"), [])
         self.assertIn(("codex", "invoke_interrupted"), [(job["provider"], job["error"]) for job in state["jobs"]])
 
-    async def test_a_change_to_a_file_another_unfinished_task_holds_still_stops_every_call(self):
-        # Catches confinement without the audit of the private tree: a failed call that touched a
-        # file another partner is working on has an effect nobody has accounted for.
-        self.plan = [plan("T1"), plan("T2")]
-        self.fail_calls("work", "T1", before=lambda cwd: (cwd / "T2.py").write_text("# changed by the call that then died\n"))
-        self.holds["T2"] = self.never
+    async def test_a_change_to_a_file_another_unfinished_task_lists_is_confined_too(self):
+        # Catches the old lock in the failure audit: a failed work call that touched a file another
+        # unfinished task lists stopped every call, though a successful call may change that file.
+        self.plan = [plan("T1"), plan("T2"), plan("T3", dependencies=["T1"])]
+        self.fail_calls("work", "T1", before=lambda cwd: (cwd / "T3.py").write_text("# changed by the call that then died\n"))
+        self.holds["T2"] = self.started("T1", 2)   # codex stays mid-call until claude's task is handed out again
         await self.create(["claude", "codex"])
         await self.settle()
         state = await self.state()
-        self.assertEqual((state["team"]["phase"], state["team"]["stop_reason"]), ("unknown", "cli_nonzero_exit"))
-        self.assertEqual(self.kinds(state, "call_failure_confined"), [])
-        self.assertEqual(sorted((job["provider"], job["status"], job["error"]) for job in state["jobs"] if job["error"]),
-                         [("claude", "unknown", "cli_nonzero_exit"), ("codex", "unknown", "invoke_interrupted")])
+        self.assertEqual(state["objective"]["status"], "complete", state["team"])
+        self.assertEqual([event["attempt"] for event in self.kinds(state, "call_failure_confined")], [1])
+        self.assertEqual(self.kinds(state, "objective_stopped"), [])
+        paths = {task["id"]: task["write_paths"] for task in state["team"]["tasks"]}
+        self.assertEqual(paths, {"T1": ["T1.py", "T3.py"], "T2": ["T2.py"], "T3": ["T3.py"]})
+        published = {file["path"]: file["content"] for file in self.service._project(self.room_id).snapshot()["files"]}
+        self.assertRegex(published["T3.py"], r"^# T3 by \w+\n$")
 
     async def test_a_tool_that_never_returned_still_stops_every_call(self):
         # Catches confinement of a call that ended in the middle of a tool: what that tool did is unknown.

@@ -43,11 +43,10 @@ class PartnerResolvedBlockStoreTests(unittest.TestCase):
                 if job is None:
                     continue
                 claimed = True
-                if job["kind"] == "team_coordinate":
-                    author = self.store.snapshot(room)["team"]["plan_author"] == member
-                    self.finish(job, (proposals if author else []) + [{"type": "plan_ready"}])
-                    if author:
-                        proposals = []
+                if job["kind"] == "team_user":
+                    # Asked about a task blocked for the team: the first one asked adds the proposals.
+                    self.finish(job, proposals)
+                    proposals = []
                 elif job["kind"] == "team_review":
                     self.finish(job, [{"type": "review", "task_id": job["team"]["task_id"], "verdict": "accept",
                                        "reason": "Read the exact result."}])
@@ -59,7 +58,7 @@ class PartnerResolvedBlockStoreTests(unittest.TestCase):
                 return
         self.fail("the board never became quiet")
 
-    def test_an_external_or_uncategorised_block_is_replanned_by_the_team_and_never_asked_of_the_user(self):
+    def test_an_external_or_uncategorised_block_is_handled_by_a_partner_and_never_asked_of_the_user(self):
         # Catches: only coordination_required went back to the partners; a block labelled
         # external_dependency, or with no cause at all, froze the task and became a question for the user.
         for cause in ("external_dependency", None):
@@ -72,14 +71,13 @@ class PartnerResolvedBlockStoreTests(unittest.TestCase):
                     block["cause"] = cause
                 self.finish(main, [block])
                 self.assertEqual(self.task(room, "main")["block_cause"], cause or "unclassified")
-                self.finish(peer, [{"type": "complete", "task_id": "tests", "result": "Concrete checked result."}])
-                self.finish(self.store.claim(room, "claude"), [{"type": "review", "task_id": "tests", "verdict": "accept",
-                                                                 "reason": "Exact result checked."}])
+                # codex is still working, so the free owner is the one asked; the board keeps working.
                 snapshot = self.store.snapshot(room)
-                self.assertEqual(snapshot["team"]["phase"], "planning")
-                self.assertEqual(snapshot["objective"]["status"], "running")
-                self.assertEqual([event["task_ids"] for event in self.events(room, "internal_replan_started")], [["main"]])
+                self.assertEqual((snapshot["team"]["phase"], snapshot["objective"]["status"]), ("working", "running"))
+                self.assertEqual([event["provider"] for event in self.events(room, "blocked_tasks_offered")], ["claude"])
+                self.assertEqual(self.events(room, "internal_replan_started"), [])
                 self.assertEqual(self.events(room, "objective_decision_required"), [])
+                self.finish(peer, [{"type": "complete", "task_id": "tests", "result": "Concrete checked result."}])
                 self.drain(room, proposals=[proposal("fix", paths=["fix.py"])])
                 final = self.store.snapshot(room)
                 self.assertEqual(final["team"]["phase"], "ready_for_user")
@@ -120,6 +118,40 @@ class PartnerResolvedBlockStoreTests(unittest.TestCase):
         self.assertEqual((again["status"], again["next_step"]["question"]), ("needs_user", "Deliver main：Pick A or B."))
         # With only the user's own question left, the host has nothing to hand back.
         self.assertFalse(self.store.resume_recoverable_block(room))
+
+    def test_a_task_the_host_tried_as_often_as_it_will_is_not_asked_about_again_with_the_others(self):
+        # Catches the host's six tries on a task (stop_policy.TASK_AUTO_ATTEMPTS) being bypassed by the
+        # one-partner look: the host's continue handed another block back, and the partner asked about it
+        # was asked about the spent task too, because it was still marked for the team. Only the user's
+        # own continue hands it back again.
+        room = self.plan(paths=True)
+        peer, main = self.store.claim(room, "codex"), self.store.claim(room, "claude")
+        self.finish(main, [{"type": "block", "task_id": "main", "reason": "Unsure how the parser should read dates."}])
+        self.finish(peer, [{"type": "block", "task_id": "tests", "reason": "Unsure which fixtures to keep."}])
+        self.drain(room)  # the partners asked add nothing; both stay blocked for the team
+        self.assertEqual({task["id"]: (task["status"], task["block_cause"]) for task in self.store.snapshot(room)["team"]["tasks"]},
+                         {"main": ("blocked", "unclassified"), "tests": ("blocked", "unclassified")})
+        self.assertTrue(self.store.require_task_decision(room, self.binding(room)))
+        self.store.note_auto_attempt(room, ["task:main"] * 6, "replan", "task_block")
+        offers = len(self.events(room, "blocked_tasks_offered"))
+
+        self.assertTrue(self.store.resume_recoverable_block(room))
+        resumed = self.events(room, "task_blocks_resumed")[-1]
+        self.assertEqual((resumed["task_ids"], resumed["waiting_for_user_task_ids"]), (["tests"], ["main"]))
+        offered = self.events(room, "blocked_tasks_offered")[offers:]
+        self.assertEqual([[entry[0] for entry in event["tasks"]] for event in offered], [["tests"]])
+        self.assertEqual([event["scope"] for event in self.events(room, "auto_attempt")].count("task:main"), 6)
+        self.drain(room)
+        self.assertEqual([[entry[0] for entry in event["tasks"]] for event in self.events(room, "blocked_tasks_offered")[offers:]],
+                         [["tests"]])
+        self.assertEqual(self.task(room, "main")["status"], "blocked")
+
+        # The user's own continue is one more try on it: the team is asked about it again.
+        self.assertTrue(self.store.require_task_decision(room, self.binding(room)))
+        offers = len(self.events(room, "blocked_tasks_offered"))
+        with self.store._connection(write=True) as db:
+            self.assertTrue(self.store._team.resume_recoverable_block(db, room))
+        self.assertIn("main", [entry[0] for event in self.events(room, "blocked_tasks_offered")[offers:] for entry in event["tasks"]])
 
     def test_a_host_failure_after_a_technical_block_is_the_hosts_block_not_a_model_question(self):
         # Catches: a technical block turned into peer help kept block_cause 'technical' on the task;
@@ -226,12 +258,13 @@ class PartnerResolvedBlockNativeTests(unittest.IsolatedAsyncioTestCase):
         def handler(agent, context, cwd):
             phase, task, board = context["job"]["job_phase"], context["task"], context["team"]
             ids = {item["id"]: item for item in board["tasks"]}
-            if phase in {"plan", "coordinate"} and "T1" in ids:
+            if phase == "user" and "T1" in ids:
+                # The partner asked about the blocked task adds the step it waits for.
                 commands = []
-                if ids["T1"]["status"] == "blocked" and "T2" not in ids and agent == board["plan_author"]:
+                if ids["T1"]["status"] == "blocked" and "T2" not in ids:
                     seen["replan_texts"].append(context["job"]["text"])
                     commands.append(native.proposal("T2", capability="python"))
-                return native.native_reply(context, commands + [{"type": "plan_ready"}])
+                return native.native_reply(context, commands)
             if phase == "work" and task["id"] == "T1":
                 seen["t1"].append(context)
                 if "T2" not in ids:
@@ -265,7 +298,8 @@ class PartnerResolvedBlockNativeTests(unittest.IsolatedAsyncioTestCase):
                 final = await self.service.read_room(created["room"]["id"])
                 kinds = [event["kind"] for event in final["events"]]
                 self.assertEqual(final["objective"]["status"], "complete", final["team"])
-                self.assertEqual(kinds.count("internal_replan_started"), 1)
+                self.assertEqual(kinds.count("internal_replan_started"), 0)
+                self.assertEqual((kinds.count("blocked_tasks_offered"), kinds.count("internal_replan_proposed")), (1, 1))
                 self.assertEqual(kinds.count("objective_decision_required"), 0)
                 self.assertEqual(len(seen["t1"]), 2)
                 self.assertEqual(len(seen["t2"]), 1)
@@ -314,7 +348,7 @@ class PartnerResolvedBlockNativeTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_technical_block_that_keeps_coming_back_unchanged_is_replanned_not_stopped(self):
         # Catches: the host deciding the partners made no progress after three identical technical
         # blocks, stopping the objective and waiting for the user. The partners are told it is the
-        # same result again, and the third time the team replans the task.
+        # same result again, and the third time one partner is asked to sort the task out.
         seen = {"t1": [], "t2": [], "replan_texts": []}
         self.fake.handler = self.replanning_handler(lambda count: {
             "type": "block", "task_id": "T1", "cause": "technical",
@@ -326,7 +360,8 @@ class PartnerResolvedBlockNativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
         self.assertEqual(len(seen["t1"]), 4)
         self.assertEqual(kinds.count("technical_block_continued"), 2)
-        self.assertEqual(kinds.count("internal_replan_started"), 1)
+        self.assertEqual(kinds.count("internal_replan_started"), 0)
+        self.assertEqual((kinds.count("blocked_tasks_offered"), kinds.count("internal_replan_proposed")), (1, 1))
         self.assertEqual([event["code"] for event in final["events"] if event["kind"] == "objective_stopped"], [])
         self.assertEqual(kinds.count("objective_decision_required"), 0)
         # First and second call: nothing has repeated yet. Third call: the fact is in its context.

@@ -40,9 +40,10 @@ class ContinuousObjectiveHTTPTests(unittest.TestCase):
 
     def test_restart_is_user_only_exactly_bound_idempotent_and_carries_task(self):
         self.configure()
+        # Two calls: the two planners; the author's list would start work with a third.
         code,created = self.request('POST','/api/rooms',{'goal':'Deliver the unfinished requested file.','target':'claude',
             'request_id':'limited-http','mode':'python_artifacts','work_mode':'build',
-            'execution_policy':{'mode':'autonomous','max_calls':3}})
+            'execution_policy':{'mode':'autonomous','max_calls':2}})
         self.assertEqual(code,200)
         room_id = created['room']['id']
         before = self.wait(room_id,lambda item:item['current_run'].get('can_restart_objective'))

@@ -67,11 +67,12 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
         # to look again, so the room could not resume even after the lease was free.
         room, state = await self.start()
         first = await self.service.read_room(room)
-        # The team gets its one chance to plan around the block; nobody can, and the stop says why.
-        # (Calls of one step run side by side, so their order within the step is not fixed.)
-        self.assertEqual(sorted(state["calls"][:3]), [("coordinate", "codex"), ("plan", "claude"), ("plan", "codex")])
-        self.assertEqual(state["calls"][3], ("work", "claude"))
-        self.assertEqual(sorted(state["calls"][4:]), [("coordinate", "claude"), ("coordinate", "codex")])
+        # The team gets its one chance to plan around the block: one other partner is asked about it
+        # (nobody confirms a plan, and the board does not go back to planning). It can add nothing,
+        # and the stop says why. (Calls of one step run side by side, so their order within the step
+        # is not fixed.)
+        self.assertEqual(sorted(state["calls"][:2]), [("plan", "claude"), ("plan", "codex")])
+        self.assertEqual(state["calls"][2:], [("work", "claude"), ("user", "codex")])
         self.assertEqual((first["objective"]["status"], first["objective"]["stop_reason"], first["stop_kind"]),
                          ("stopped", "external_dependency_waiting", "auto"))
         for check in (2, 3):
@@ -84,10 +85,11 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
             task = waiting["team"]["tasks"][0]
             self.assertEqual((task["status"], task["block_cause"], task["blocked_reason"]),
                              ("blocked", "external_dependency", f"Check {check}: another room still holds the exclusive lease."))
-        self.assertEqual(len(self.events(waiting, "internal_replan_started")), 1)
+        self.assertEqual(len(self.events(waiting, "blocked_tasks_offered")), 1)
         self.assertEqual(self.events(waiting, "objective_decision_required"), [])
         self.assertEqual([event["task_ids"] for event in self.events(waiting, "outside_wait_rechecked")], [["T1"], ["T1"]])
-        self.assertEqual([event["task_ids"] for event in self.events(waiting, "outside_wait_started")], [["T1"], ["T1"]])
+        # Every stop names the task waiting outside, the first one (after the partner's look) included.
+        self.assertEqual([event["task_ids"] for event in self.events(waiting, "outside_wait_started")], [["T1"], ["T1"], ["T1"]])
         state["calls"].clear()
         state["free"] = True
         await self.retry(room)
@@ -216,6 +218,47 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((done["objective"]["status"], {task["id"]: task["status"] for task in done["team"]["tasks"]}),
                          ("complete", {"T1": "accepted", "T2": "accepted"}))
 
+    async def test_the_hosts_limit_on_tries_does_not_count_the_looks_at_an_outside_wait(self):
+        # Catches the host's six automatic tries on one task (stop_policy.TASK_AUTO_ATTEMPTS) counting the
+        # owner's scheduled looks at an outside wait, or the continues that bring them about, so that a long
+        # wait was given up after six looks and the work behind it never ran once the condition held.
+        original = self.handler
+        state = {"free": False, "calls": []}
+
+        def handler(agent, context, cwd):
+            phase, task, board = context["job"]["job_phase"], context["task"], context["team"]
+            if phase in {"work", "review"}:
+                state["calls"].append((phase, task["id"]))
+            if phase in {"plan", "coordinate"} and not board["tasks"] and agent == board["plan_author"]:
+                return native.native_reply(context, [
+                    native.proposal("T1", paths=["main.py", "notes.md"], capability="python"),
+                    native.proposal("T2", paths=["after.md"], capability="python", dependencies=["T1"]), {"type": "plan_ready"}])
+            if phase == "work" and task["id"] == "T1" and not state["free"]:
+                return native.native_reply(context, [{"type": "block", "task_id": "T1", "cause": "external_dependency",
+                                                      "reason": "Another room still holds the exclusive lease."}])
+            if phase == "work" and task["id"] == "T2":
+                return native.native_reply(context, [{"type": "complete", "task_id": "T2", "result": "Did the step that came after."}])
+            if phase == "review" and task["id"] == "T2":
+                return native.native_reply(context, [{"type": "review", "task_id": "T2", "verdict": "accept", "reason": "Read it."}])
+            return original(agent, context, cwd)
+        self.fake.handler = handler
+        room = (await self.create())["room"]["id"]
+        await self.settle()
+        await self.retry(room, rounds=8)
+        waiting = await self.service.read_room(room)
+        self.assertEqual(state["calls"], [("work", "T1")] * 9)
+        self.assertEqual((waiting["objective"]["status"], waiting["objective"]["stop_reason"], waiting["stop_kind"]),
+                         ("stopped", "external_dependency_waiting", "auto"))
+        self.assertIsNone(waiting["auto_recovery"])
+        self.assertEqual([event for event in waiting["events"] if event["kind"] == "auto_attempt"], [])
+        state["calls"].clear()
+        state["free"] = True
+        await self.retry(room)
+        done = await self.service.read_room(room)
+        self.assertEqual(sorted(state["calls"]), [("review", "T1"), ("review", "T2"), ("work", "T1"), ("work", "T2")])
+        self.assertEqual((done["objective"]["status"], {task["id"]: task["status"] for task in done["team"]["tasks"]}),
+                         ("complete", {"T1": "accepted", "T2": "accepted"}))
+
     async def test_a_retry_that_comes_before_the_tasks_own_interval_leaves_it_alone(self):
         # Catches the night of 2026-12-12: the art room also had a task stalled for another reason,
         # so the host retried every few minutes, and every retry sent all three waiting tasks back to
@@ -234,7 +277,7 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
                          ("blocked", "external_dependency", "Check 2: another room still holds the exclusive lease."))
         self.assertEqual((waiting["objective"]["status"], waiting["objective"]["stop_reason"], waiting["stop_kind"]),
                          ("stopped", "external_dependency_waiting", "auto"))
-        self.assertEqual(len(self.events(waiting, "internal_replan_started")), 1)
+        self.assertEqual(len(self.events(waiting, "blocked_tasks_offered")), 1)
         # The interval is the task's own: another task nobody has looked at yet is due at once.
         with patch.object(team_store, "_OUTSIDE_RECHECK_SECONDS", (300, 900)), self.service.store._connection() as db:
             team = self.service.store._team

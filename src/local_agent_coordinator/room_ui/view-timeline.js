@@ -318,6 +318,14 @@ function progressText(event, jobs, archive = false) {
     if (changed.length) return t("{p0} 改了还没开始的{p1}的前置任务或修改范围，进行中的工作照常继续。", { p0: who, p1: interfaceList(changed) });
     return t("{p0} 调整了还没开始的任务，进行中的工作照常继续。", { p0: who });
   }
+  if (event.kind === 'objective_round_extended') {
+    // At wrap-up a partner found the goal not met yet and added what remains to this round's board.
+    const added = (Array.isArray(event.added) ? event.added : []).filter((item) => typeof item?.title === 'string' && item.title)
+      .map((item) => interfaceQuote(taskDisplayTitle(item.title)));
+    const who = displayName(event.sender);
+    if (added.length) return t("{p0} 收尾时看目标还没达成，在这一轮里加了{p1}，接着做。", { p0: who, p1: interfaceList(added) });
+    return t("{p0} 收尾时看目标还没达成，在这一轮里加了任务，接着做。", { p0: who });
+  }
   if (event.kind === 'workload_allocated') {
     // The partners split the round's work themselves; anything past the user's own setting was cut to it.
     const shares = Object.entries(event.shares && typeof event.shares === 'object' ? event.shares : {})
@@ -524,7 +532,7 @@ function eventNode(event, jobs, sourceMembers = null) {
       || ['run_started', 'run_accepted', 'round_handoff_recorded', 'task_handoff_recorded', 'partner_session_rotated', 'user_message_redelivered'].includes(event.kind)
       || (event.kind === 'team_command' && ['claim', 'complete', 'request_help', 'review', 'block'].includes(event.command))
       || ['team_plan', 'team_task_created', 'team_task_claimed', 'team_task_completed', 'team_task_reviewed', 'team_help_requested', 'team_help_finished', 'team_stopped'].includes(event.kind)
-      || event.kind === 'task_taken_over' || event.kind === 'task_rebalanced' || event.kind === 'task_taken' || event.kind === 'task_returned_to_pool' || event.kind === 'plan_adjusted' || event.kind === 'workload_allocated' || event.kind === 'task_scope_extended' || event.kind === 'task_withdrawn' || event.kind === 'source_advanced_externally'
+      || event.kind === 'task_taken_over' || event.kind === 'task_rebalanced' || event.kind === 'task_taken' || event.kind === 'task_returned_to_pool' || event.kind === 'plan_adjusted' || event.kind === 'objective_round_extended' || event.kind === 'workload_allocated' || event.kind === 'task_scope_extended' || event.kind === 'task_withdrawn' || event.kind === 'source_advanced_externally'
       || executionNeedsAttention
       || typeof event.cancellation_confirmed === 'boolean'
       || (event.kind === 'job_created' && jobKind(event, jobs) === 'feedback');

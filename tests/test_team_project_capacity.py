@@ -42,9 +42,6 @@ class TeamProjectCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.finish(author, [alpha, task("beta", "beta.py"),
             {"type": "claim", "task_id": "alpha"}, {"type": "plan_ready"}])
         self.finish(peer, [{"type": "claim", "task_id": "beta"}, {"type": "plan_ready"}])
-        confirmation = self.store.claim(self.room_id, "codex")
-        self.assertEqual(confirmation["kind"], "team_coordinate")
-        self.finish(confirmation, [{"type": "plan_ready"}])
         return self.store.claim(self.room_id, "claude"), self.store.claim(self.room_id, "codex")
 
     def complete(self, job, contents):

@@ -582,6 +582,12 @@ class RoomWithDshPartner(unittest.IsolatedAsyncioTestCase):
             self.calls.append({"caller": context["self"], "phase": context["job"]["job_phase"], "agent": agent,
                                "home": str(adapters.bound_account_home(agent))})
             if agent != "dsh":
+                if context["job"]["job_phase"] == "work":
+                    # Work starts on the author's list at once. The in-process partners answer at once and
+                    # would take every task before dsh, a real process, has finished planning; their work
+                    # waits for every planner, so the pool spreads the tasks over all three.
+                    while self.planning():
+                        await asyncio.sleep(.005)
                 return await self.fake(agent, prompt, cwd, session_id=session_id, **options)
             # dsh itself runs: the reply is what the plan asks for, and a work call writes its file through dsh's tool.
             with tempfile.TemporaryDirectory() as scratch:
@@ -630,6 +636,11 @@ class RoomWithDshPartner(unittest.IsolatedAsyncioTestCase):
 
     def dsh_calls(self):
         return [call for call in self.calls if call["caller"] == "ds"]
+
+    def planning(self):
+        with self.service.store._connection() as db:
+            return db.execute("SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE t.phase='plan' "
+                              "AND j.status IN ('queued','working') LIMIT 1").fetchone() is not None
 
     async def test_it_works_in_a_room_and_every_call_is_priced_into_its_ledger(self):
         # Catches calls going unbilled, billed at the wrong price, or the partner not doing real work.

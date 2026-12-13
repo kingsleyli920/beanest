@@ -1,4 +1,4 @@
-"""While a replan the partners asked for waits for the last call's cleanup, the room is running, not waiting for the user.
+"""While partners sort out a block for the team, the room is running, not waiting for the user.
 
 Real case: a partner blocked its task for the team to sort out; for the moment between that call
 finishing and its cleanup being confirmed, the room was recorded as needs_user and then running
@@ -20,22 +20,24 @@ class ReplanWaitStatus(blocks.PartnerResolvedBlockStoreTests):
     def statuses(self, room):
         return [event["status"] for event in self.events(room, "room_status")]
 
-    def test_the_gap_before_the_replan_starts_is_not_shown_as_needing_the_user(self):
-        # Catches the false "needs you" between a team block and the replan it starts.
+    def test_blocks_for_the_team_are_not_shown_as_needing_the_user(self):
+        # Catches the false "needs you" while partners sort out a team block, before or after the
+        # blocking call's cleanup is confirmed.
         room = self.plan(paths=True)
         peer, main = self.store.claim(room, "codex"), self.store.claim(room, "claude")
         self.finish(peer, [{**STAGING, "task_id": peer["team"]["task_id"]}])
         before = len(self.statuses(room))
         fixtures.TeamStoreTests.finish(self, main, [{**STAGING, "task_id": main["team"]["task_id"]}])
-        # The call is finished and its cleanup not yet confirmed: no call runs, the replan waits.
+        # The call is finished and its cleanup not yet confirmed; the partner asked about the first block is busy.
         snapshot = self.store.snapshot(room)
-        self.assertEqual([job for job in snapshot["jobs"] if job["status"] in {"queued", "working"}], [])
+        self.assertEqual([(job["provider"], job["kind"]) for job in snapshot["jobs"] if job["status"] in {"queued", "working"}],
+                         [("codex", "team_user")])
         self.assertEqual(snapshot["objective"]["status"], "running")
         self.assertEqual(snapshot["room"]["status"], "running")
         self.assertNotIn("needs_user", self.statuses(room)[before:])
         self.store.record_job_cleanup(main["id"], confirmed=True)
         self.store.reconcile_team(room)
-        self.assertEqual(len(self.events(room, "internal_replan_started")), 1)
+        self.assertEqual(self.events(room, "internal_replan_started"), [])
         self.assertEqual(self.store.snapshot(room)["room"]["status"], "running")
         self.assertNotIn("needs_user", self.statuses(room)[before:])
 

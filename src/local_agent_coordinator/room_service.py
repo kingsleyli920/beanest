@@ -353,7 +353,8 @@ def _native_command(candidate, index, allowed_kinds, transport_fields, nonempty_
         issue.update(operation="unsupported", allowed_operations=sorted(allowed_kinds))
         return None, issue
     required = _COMMAND_FIELDS[kind]
-    optional = {"repair_paths"} if kind == "request_help" else {"cause"} if kind == "block" else set()
+    optional = ({"repair_paths"} if kind == "request_help" else {"cause"} if kind == "block"
+                else {"request_review"} if kind == "complete" else set())
     missing = sorted((required - optional - set(candidate))
                      | {key for key in nonempty_fields & required
                         if key in candidate and (not isinstance(candidate[key], str) or not candidate[key])})
@@ -365,6 +366,8 @@ def _native_command(candidate, index, allowed_kinds, transport_fields, nonempty_
         issue.update(operation=kind, missing_fields=missing, unused_fields=unused, unknown_field_count=unknown)
         return None, issue
     command = {key: candidate.get(key) for key in required}
+    if kind == "complete" and "request_review" not in candidate:
+        del command["request_review"]  # a schema from before the field: the result is reviewed, as it was then
     if kind in {"checkpoint", "complete", "review"} and candidate.get(STABLE_ONLY_FIELD) is not None:
         command[STABLE_ONLY_FIELD] = candidate[STABLE_ONLY_FIELD]
     return command, None
@@ -440,9 +443,10 @@ def _response(text: str, provider: str, members: tuple[str, ...] = (), *, projec
                     commands.append(command)
                 continue
             # Preserve static adapters' existing full transport compatibility.
+            absent = isinstance(candidate, dict) and "request_review" not in candidate
             if isinstance(candidate, dict):
                 missing = transport_fields - set(candidate)
-                compatible = {"cause", "repair_paths", "shares"}
+                compatible = {"cause", "repair_paths", "shares", "request_review"}
                 if missing and missing <= compatible and set(candidate) == transport_fields - missing:
                     candidate = {**candidate, **{key: None for key in missing}}
             if isinstance(candidate, dict) and set(candidate) == transport_fields:
@@ -452,7 +456,8 @@ def _response(text: str, provider: str, members: tuple[str, ...] = (), *, projec
                 required = _COMMAND_FIELDS[kind]
                 if any(candidate[key] is not None for key in transport_fields - required):
                     raise RoomError("invalid_team_commands")
-                candidate = {key: candidate[key] for key in required}
+                # A shape from before request_review existed: the result is reviewed, as it was then.
+                candidate = {key: candidate[key] for key in required if not (absent and key == "request_review")}
             commands.append(candidate)
         if command_issues:
             raise ResponseValidationError("invalid_team_commands", {"commands": command_issues})
@@ -3628,12 +3633,12 @@ class RoomService(RoomPromptMixin):
     @staticmethod
     def _native_receipt_schema_matches(actual, context, provider, phase, *, can_propose=False):
         from itertools import combinations
-        from .room_response_schema import ADDED_COMMAND_KINDS, ADDED_PHASE_KINDS, response_schema
+        from .room_response_schema import ADDED_COMMAND_KINDS, ADDED_FIELDS, ADDED_PHASE_KINDS, response_schema
         common = dict(project=True, native=True, collaboration=True,
                       member_ids=tuple(member["id"] for member in context["members"]), provider=provider)
         # A receipt may predate the stable schema, or command kinds added since
         # its call was made (an upgrade mid-run); each of those remains genuine.
-        added = tuple(dict.fromkeys(ADDED_COMMAND_KINDS + ADDED_PHASE_KINDS.get(phase, ())))
+        added = tuple(dict.fromkeys(ADDED_COMMAND_KINDS + ADDED_PHASE_KINDS.get(phase, ()) + ADDED_FIELDS))
         omitted = [frozenset(group) for size in range(len(added) + 1) for group in combinations(added, size)]
         expected = [schema for omit in omitted for schema in (
             response_schema(**common, team_phase=phase, can_propose=can_propose, omit_kinds=omit),
@@ -6582,9 +6587,9 @@ class RoomService(RoomPromptMixin):
             if not task["owner"]:
                 continue  # still in the pool
             for path in task["write_paths"]:
-                if path in owners and owners[path] != task["owner"]:
-                    raise RoomError("team_scope_conflict")
-                owners[path] = task["owner"]
+                # Two tasks may list one file: the first holder gets the source
+                # assignment and the other is granted it when its work starts.
+                owners.setdefault(path, task["owner"])
         if owners:
             try:
                 project.assign_source_owners(owners, allowed_owners=self.store.member_ids(job["room_id"]))
@@ -6597,10 +6602,9 @@ class RoomService(RoomPromptMixin):
         """Let a work call change its own task's files that another partner wrote.
 
         Whoever is free takes a task, so a file in its scope may belong to a
-        partner who wrote it in a finished task, retired on quota, or (selected-
+        partner who wrote it last, in finished or unfinished work, or (selected-
         files mode) was first given the untouched source. The store grants
-        those by exact SHA before anything is imported; a file another partner
-        is still changing in unfinished work stays theirs.
+        those by exact SHA before anything is imported.
         """
         if job["mode"] not in PROJECT_MODES or job["team"]["job_phase"] != "work" or not job["team"]["task_id"]:
             return
@@ -6619,11 +6623,9 @@ class RoomService(RoomPromptMixin):
                 files, revision = current["files"], current["revision"]
             if all(file["owner"] in {None, job["provider"]} for file in files if file["path"] in task["write_paths"]):
                 return
-            baseline = ({file["path"]: (file["owner"], file["sha256"]) for file in project.snapshot(1)["files"]}
-                        if job["mode"] == "project_files" else None)
         except ProjectWorkspaceError:
             return  # no readable project: the submission is checked at apply as before
-        self.store.grant_taken_files(job["id"], files, revision, baseline=baseline)
+        self.store.grant_taken_files(job["id"], files, revision)
 
     def _folder_context(self, job, *, task=None):
         project = self._project(job["room_id"])
@@ -6812,12 +6814,42 @@ class RoomService(RoomPromptMixin):
                     paths.append(path)
         return list(dict.fromkeys(paths))
 
-    def _free_changed_paths(self, job, task, collected):
-        """Changed files outside this call's paths that no other unfinished task holds."""
-        held = {path.casefold() for other in self.store.snapshot(job["room_id"])["team"]["tasks"]
-                if (task is None or other["id"] != task["id"]) and not task_settled(other) for path in other["write_paths"]}
-        return [item["path"] for item in collected["blocked"]
-                if item["reason"] == "native_path_not_owned" and item["path"].casefold() not in held]
+    @staticmethod
+    def _free_changed_paths(job, task, collected):
+        """Changed files outside this call's paths. Another task listing one takes
+        nothing from this call: write_paths only show the board who is changing what."""
+        return [item["path"] for item in collected["blocked"] if item["reason"] == "native_path_not_owned"]
+
+    def _merge_newer_shared(self, job, state, collected):
+        """Merge into this call's changed files what other results published since its tree was synced.
+
+        Returns (state, merged paths, conflict paths); see
+        native_workspace.merge_shared. Only files this call changed are looked
+        at; the rest of its tree takes the newer shared bytes at its next sync.
+        Sets the revision this result is then imported on.
+        """
+        project = self._project(job["room_id"])
+        revision = project.metadata_snapshot()["revision"]
+        if revision == state["revision"] or not collected["files"]:
+            return state, [], []
+        paths = [file["path"] for file in collected["files"]]
+        current = {}
+        for offset in range(0, len(paths), 16):
+            current.update({entry["path"]: entry for entry in project.metadata_for_paths(paths[offset:offset + 16])})
+        moved = [file["path"] for file in collected["files"]
+                 if (current[file["path"]]["sha256"] if file["path"] in current else None) != file["previous_sha256"]]
+        if not moved:
+            return state, [], []
+        job["native_apply_revision"] = revision
+        present = [path for path in moved if path in current]
+        raw = {}
+        for offset in range(0, len(present), 16):
+            raw.update(project.raw_files_for_paths(present[offset:offset + 16], revision=revision))
+        shared = {path: {**current[path], "raw": raw[path]} if path in current else None for path in moved}
+        state, merged, conflicted = native_workspace.merge_shared(state["project"], state, shared)
+        self.store.save_native_workspace(job["room_id"], job["provider"], state)
+        self.store.record_native_merge(job["id"], revision=revision, merged=merged, conflicts=conflicted)
+        return state, merged, conflicted
 
     @staticmethod
     def _private_digest(state, name):
@@ -6888,14 +6920,39 @@ class RoomService(RoomPromptMixin):
             allowed = _with_extension(allowed, granted)
             collected = self._audited_native_changes(job, state, allowed, parsed["resolved_conflicts"])
             free = self._free_changed_paths(job, task, collected) if collected["blocked"] else []
+        # Another result may have landed on the same files since this call began:
+        # merge it in first, as git merges, so this result lands on top of it.
+        state, merged, conflicted = self._merge_newer_shared(job, state, collected)
+        if merged or conflicted:
+            collected = self._audited_native_changes(job, state, allowed, [
+                path for path in parsed["resolved_conflicts"] if path not in conflicted])
+            free = self._free_changed_paths(job, task, collected) if collected["blocked"] else []
         state["blocked"] = collected["blocked"]
         state["generated"] = collected.get("generated", [])
         self.store.save_native_workspace(job["room_id"], job["provider"], state)
-        # What is left otherwise is another unfinished task's file, or one
-        # that cannot be published: that needs the owners' coordination.
-        tolerated = self._tolerated_free_paths(job, free, leftover)
+        if merged:
+            job["native_merged_paths"] = merged
+        unresolved = sorted(item["path"] for item in collected["blocked"] if item["reason"] == "native_unresolved_conflict")
+        # What is left otherwise is a change this call may not publish at all:
+        # a read-only room, an execution repair outside its paths.
+        tolerated = self._tolerated_free_paths(job, free, leftover) | set(unresolved)
         if any(item["path"] not in tolerated for item in collected["blocked"]):
             raise RoomError("native_changes_not_imported")
+        if unresolved:
+            # A merge conflict is this task's to settle, like a git merge that
+            # stopped on one: nothing of this result lands yet, its work stays
+            # merged in the private tree, and its complete becomes the task's
+            # next step (TeamStore.finish, merge_conflicts). Other commands stand.
+            job["native_merge_conflicts"] = [{"path": path, "sha256": self._private_digest(state, path)} for path in unresolved]
+            parsed["commands"] = [command for command in parsed["commands"] if command["type"] != "complete"]
+            parsed["resolved_conflicts"] = []
+            parsed["unchanged_paths"] = []
+            parsed["files"] = []
+            job["native_published_candidates"] = []
+            return
+        if job.get("native_apply_revision") is not None:
+            # Merged onto a newer shared revision: this result lands on that one.
+            parsed["base_revision"] = job["artifact_base_revision"] = job["artifact_inspected_revision"] = job["native_apply_revision"]
         correction = self._native_submission_correction(job)
         if correction is not None and correction.get("purpose", "metadata_only") != "response_format":
             observed = self._native_metadata_observation(state, collected, allowed, [])
@@ -6947,10 +7004,9 @@ class RoomService(RoomPromptMixin):
         the store puts the task back and hands it out again. A review or a
         help answer must have changed nothing. A work call may leave what its
         next call accounts for by the ordinary rules: unfinished edits in its
-        own task's files, and new changes to files no other unfinished task
-        holds, which a successful call would have added to the task. What was
-        already changed when the call began is not its doing. A change to a
-        file another unfinished task holds keeps the usual stop.
+        own task's files, and new changes to any other file, which a
+        successful call would have added to the task whichever task lists it.
+        What was already changed when the call began is not its doing.
         """
         if (not confinable_failure(job, result, code) or job.get("native_readonly_discussion")
                 or job.get("native_partial_inspection") or job.get("partner_handoff_inspection")
@@ -7692,14 +7748,7 @@ class RoomService(RoomPromptMixin):
                       for command in parsed["commands"] if command["type"] == "claim" and job["team"]["job_phase"] == "user"}
             self.store.authorize_claims(job["id"], scopes, project["files"], project["revision"])
         if extension:
-            try:
-                self.store.authorize_extension(job["id"], extension, project["files"], project["revision"])
-            except RoomError as error:
-                if error.code != "team_scope_conflict":
-                    raise
-                # Another active partner's file: its owner changes it (request_help
-                # repair_paths). Nothing is imported, so the partner corrects its reply.
-                raise RoomError("team_extend_path_owned") from None
+            self.store.authorize_extension(job["id"], extension, project["files"], project["revision"])
         if job["mode"] == "project_files":
             selected = {file["path"] for file in project["files"]}
             if any(path not in selected for command in parsed["commands"] if command["type"] == "propose"
@@ -7974,7 +8023,8 @@ class RoomService(RoomPromptMixin):
                                   message=parsed["message"], state=parsed["state"], action=parsed["action"],
                                   artifact_revision=artifact_revision,
                                   **({"team_commands": parsed["commands"], "artifact_digest": artifact_digest,
-                                      "artifact_files": artifact_files, "native_repair": native_repair}
+                                      "artifact_files": artifact_files, "native_repair": native_repair,
+                                      "merge_conflicts": job.get("native_merge_conflicts")}
                                      if job.get("team") else {"artifact_files": artifact_files}))
         except RoomError:
             if artifact_revision is not None and parsed.get("files"):

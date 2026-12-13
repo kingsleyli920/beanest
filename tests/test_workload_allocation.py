@@ -192,7 +192,8 @@ class Schemas(unittest.TestCase):
     def test_a_call_made_before_allocate_existed_still_matches_its_schema(self):
         # Catches an upgrade orphaning calls in flight: their receipts name the schema the older release sent.
         common = dict(project=True, native=True, collaboration=True, member_ids=self.members, provider="codex")
-        old = command_item(response_schema(**common, team_phase="checkpoint", can_propose=False, omit_kinds=frozenset({"allocate"})))
+        # propose joined the checkpoint phase later still, so that older schema had neither.
+        old = command_item(response_schema(**common, team_phase="checkpoint", can_propose=False, omit_kinds=frozenset({"allocate", "propose"})))
         self.assertEqual(old["type"]["enum"], ["checkpoint"])
         self.assertNotIn("shares", old)
         self.assertEqual((old["summary"]["type"], old["summary"]["minLength"]), ("string", 1))
@@ -230,6 +231,7 @@ class AllocationService(unittest.IsolatedAsyncioTestCase):
     state = pool.PoolService.state
     statuses = pool.PoolService.statuses
     workers = pool.PoolService.workers
+    other_planners_done = pool.PoolService.other_planners_done
     until_statuses = pool.PoolService.until_statuses
     finished = pool.PoolService.finished
 

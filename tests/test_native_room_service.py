@@ -63,21 +63,54 @@ class NativeTransport:
 def native_reply(context, commands=(), *, unchanged=(), resolved=()):
     _, fields = command_shape(team_phase=context["job"]["job_phase"], can_propose=context["self"] == context["team"]["plan_author"],
                               has_peers=len(context["members"]) > 1, native=True)
-    transport = [{field: command.get(field) for field in fields} for command in commands]
+    # A fake partner's complete asks for the review unless the test says otherwise: tests about something
+    # else keep the review every result used to get; test_review_on_request covers the partner's choice.
+    transport = [{field: command.get(field, True if field == "request_review" and command.get("type") == "complete" else None)
+                  for field in fields} for command in commands]
     return {"message": "已检查当前任务。", "state": "done", "commands": transport,
             "base_revision": context["proposal_base_revision"], "files": [], "edits": [],
             "unchanged_paths": list(unchanged), "resolved_conflicts": list(resolved)}
 
 
-def planned_owners(target):
+def planned_owners(target, *, after_the_author=False):
     """For a test about something else: a claim made while planning keeps its task for that partner.
 
     The product ignores such claims and hands tasks out from the pool; this
     applies them the way a claim answering the user pins a task, so a test
-    still knows who holds what. target is a RoomService or a RoomStore.
+    still knows who holds what. The product also starts work on the author's
+    list at once; this holds the pool until every planning call is in, so a
+    later planner's claim is not beaten by the pool. With after_the_author
+    (a RoomService only; a store test orders its calls itself) the other
+    planners' calls also go out only once the author's list is in, so their
+    claims can name its tasks. target is a RoomService or a RoomStore.
     """
-    team = getattr(target, "store", target)._team
+    store = getattr(target, "store", target)
+    team = store._team
     finish = team.finish
+    take = team._take_from_pool
+    if after_the_author:
+        claim = store.claim
+
+        def claim_after_the_author(room_id, provider):
+            with store._connection() as db:
+                if db.execute(
+                        "SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id JOIN teams m ON m.room_id=j.room_id "
+                        "WHERE j.room_id=? AND j.provider=? AND j.status='queued' AND t.phase='plan' AND m.plan_author<>? "
+                        "AND EXISTS (SELECT 1 FROM jobs a JOIN team_jobs p ON p.job_id=a.id WHERE a.room_id=j.room_id "
+                        "AND a.provider=m.plan_author AND p.phase='plan' AND a.status IN ('queued','working')) "
+                        "AND j.rowid=(SELECT min(rowid) FROM jobs WHERE room_id=j.room_id AND provider=j.provider AND status='queued')",
+                        (room_id, provider, provider)).fetchone():
+                    return None
+            return claim(room_id, provider)
+        store.claim = claim_after_the_author
+
+    def take_after_planning(db, room_id, members):
+        if db.execute("SELECT 1 FROM team_jobs t JOIN jobs j ON j.id=t.job_id WHERE t.room_id=? "
+                      "AND t.phase IN ('plan','coordinate') AND j.status IN ('queued','working') LIMIT 1",
+                      (room_id,)).fetchone():
+            return False
+        return take(db, room_id, members)
+    team._take_from_pool = take_after_planning
 
     def finish_and_pin(db, job, commands, **options):
         context = team.job_context(db, job["id"])
@@ -197,6 +230,9 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         if phase == "checkpoint_review":
             return native_reply(context, [{"type": "checkpoint_review", "verdict": "accept", "reason": "Goal and delivery match.",
                 "proposal_digest": context["objective"]["checkpoint_proposal"]["proposal_digest"]}])
+        if phase == "user":
+            # Asked about a task blocked for the team: nothing to add on the board.
+            return native_reply(context)
         self.fail(phase)
 
     # What each audited recovery writes when it runs; the generic restart writes none of them.
@@ -2020,9 +2056,9 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(project.files_for_paths(["helper.txt"])[0]["content"], "needed by main")
         self.assertEqual([item for state in result["native_workspaces"] for item in state["blocked"]], [])
 
-    async def test_a_file_another_unfinished_task_holds_is_never_taken_by_the_host(self):
-        # Catches the host grant above handing one partner a file a peer is
-        # still working on: that stays a coordination matter between them.
+    async def test_a_file_another_unfinished_task_lists_is_taken_with_the_result(self):
+        # Catches T1's change to notes.md failing the call (native_changes_not_imported) because
+        # T2, a peer's unfinished task, lists the file: write_paths do not lock files.
         release, original = asyncio.Event(), self.handler
         def handler(agent, context, cwd):
             phase, board, task = context["job"]["job_phase"], context["team"], context["task"]
@@ -2048,9 +2084,10 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
         tasks = {task["id"]: task for task in result["team"]["tasks"]}
-        self.assertEqual(tasks["T1"]["write_paths"], ["main.py"])
-        self.assertEqual(self.service._project(created["room"]["id"]).files_for_paths(["notes.md"])[0]["content"], "Original notes.\n")
-        self.assertTrue(any(job["error"] == "native_changes_not_imported" for job in result["jobs"]))
+        self.assertEqual((tasks["T1"]["write_paths"], tasks["T2"]["write_paths"]), (["main.py", "notes.md"], ["notes.md"]))
+        self.assertEqual(self.service._project(created["room"]["id"]).files_for_paths(["notes.md"])[0]["content"],
+                         "T1 rewrote the peer's notes\n")
+        self.assertFalse(any(job["error"] == "native_changes_not_imported" for job in result["jobs"]))
 
     async def test_single_member_is_self_check_and_plan_permission_is_effectively_read_only(self):
         created = await self.create(participants=["claude"])
@@ -2308,7 +2345,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.format_review_transfer(legacy=False)
 
     async def format_review_transfer(self, *, legacy):
-        planned_owners(self.service)  # codex holds T3 from planning, so its quota transfer is what is tested
+        planned_owners(self.service, after_the_author=True)  # codex holds T3 from planning, so its quota transfer is what is tested
         reviews = 0
         work = []
         quota_exhausted = False
