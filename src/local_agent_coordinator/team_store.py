@@ -2550,6 +2550,9 @@ class TeamStore:
             self._hold_back_task(db, job, context, error)
             return
         if error or uncertain:
+            if context["job_phase"] == "user":
+                # A partner asked about tasks blocked for the team ended without an answer.
+                self._keep_outside_waits(db, room_id, self._offered(db, room_id, job["id"]))
             if context["task_id"]:
                 # The host is blocking this task on its own call's failure. A cause an earlier
                 # block of the model left behind must not make it look like a question.
@@ -3382,16 +3385,23 @@ class TeamStore:
                         room_id, team["current_run_id"], task["id"]))
             self.store._event(db, room_id, "internal_replan_released", sender="system", run_id=team["current_run_id"],
                               task_id=task["id"], accepted_since=accepted, job_id=job_id, **extra)
-        # Nothing a partner adds brings about what lies outside the room. Without a replan asked
-        # for, the task is an outside wait: the room stops on it once nothing else can run
-        # (wait_outside), not as a question, and is not offered to anyone on every retry.
-        kept = [task["id"] for task in offered if task["block_cause"] == "external_dependency"
-                and task["id"] not in {item[0]["id"] for item in released}]
+        self._keep_outside_waits(db, room_id, [task for task in offered
+                                               if task["id"] not in {item[0]["id"] for item in released}])
+        return bool(released)
+
+    def _keep_outside_waits(self, db, room_id, offered):
+        """Nothing a partner adds brings about what lies outside the room. Without a replan asked
+        for, the task is an outside wait: the room stops on it once nothing else can run
+        (wait_outside), not as a question, and is not offered to anyone on every retry.
+
+        Also when the partner asked about it never answered (its call failed or its reply was
+        refused): the team had its one look, and a failed look does not turn the wait into a
+        question for the user."""
+        kept = [task["id"] for task in offered if task["block_cause"] == "external_dependency"]
         if kept:
             db.execute("UPDATE shared_tasks SET internal_replan_revision=NULL WHERE room_id=? AND run_id=? AND status='blocked' "
                        "AND block_cause='external_dependency' AND id IN (SELECT value FROM json_each(?))",
-                       (room_id, team["current_run_id"], json.dumps(kept)))
-        return bool(released)
+                       (room_id, self.team(db, room_id)["current_run_id"], json.dumps(kept)))
 
     def _hand_back_repeated(self, db, job, context, task_id, reason):
         """The same result came back a third time: the team looks at the task.

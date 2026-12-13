@@ -300,5 +300,39 @@ class ExternalWaitTests(unittest.IsolatedAsyncioTestCase):
         await self.retry(room, recheck_after=(300, 900))
         self.assertEqual(state["checks"], 4)
 
+    async def test_a_failed_look_by_the_team_is_not_put_to_the_user_as_a_question(self):
+        # Catches the one call that asks a partner about an outside wait failing without stopping the room
+        # (here its reply is refused twice, so no correction is left): the task kept its "ask the team" mark,
+        # nothing else could run, and the host put the wait to the user as a question before it settled.
+        state = {"free": False, "checks": 0, "calls": [], "refused": 0}
+        waiting = self.waiting_handler(state)
+
+        def handler(agent, context, cwd):
+            if context["job"]["job_phase"] == "user":
+                state["refused"] += 1
+                reply = native.native_reply(context, [])
+                reply["commands"] = [{"type": "propose", "id": "X1"}]  # not a whole command: refused
+                return reply
+            return waiting(agent, context, cwd)
+        self.fake.handler = handler
+        room = (await self.create())["room"]["id"]
+        await self.settle()
+        first = await self.service.read_room(room)
+        self.assertEqual(state["refused"], 2, "the reply and its correction were both refused")
+        self.assertEqual(len(self.events(first, "native_response_blocked")), 1)
+        self.assertEqual(self.events(first, "objective_decision_required"), [])
+        self.assertEqual((first["objective"]["status"], first["objective"]["stop_reason"], first["stop_kind"]),
+                         ("stopped", "external_dependency_waiting", "auto"))
+        task = first["team"]["tasks"][0]
+        self.assertEqual((task["status"], task["block_cause"]), ("blocked", "external_dependency"))
+        # The owner looks again on the task's own interval, as after a look that went through.
+        state["calls"].clear()
+        state["free"] = True
+        await self.retry(room)
+        done = await self.service.read_room(room)
+        self.assertEqual(state["calls"][0], ("work", "claude"))
+        self.assertEqual(done["objective"]["status"], "complete")
+        self.assertEqual(self.events(done, "objective_decision_required"), [])
+
 if __name__ == "__main__":
     unittest.main()
