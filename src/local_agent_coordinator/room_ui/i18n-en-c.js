@@ -1356,5 +1356,10 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "模型服务出错，稍等后用原来的会话接着做": "The model service returned an error; continuing in the same session shortly",
   "同一处自动接着做了 {p0} 次，还是停下": "Continued automatically {p0} {p0:time|times}, stopped at the same place",
   "豆窝不会再自动重试。看看讨论里伙伴查到了什么，点“继续推进”再试一次，或在下面说换个做法。": "Beanest won't retry this on its own again. See what the partner found in the discussion, then click Resume progress to try once more or say below how to do it differently.",
+  "推荐": "Recommended",
+  "展开全文": "Show all",
+  "「{p0}」：{p1}": "\"{p0}\": {p1}",
+  "想补充的话（可不填），或不选上面的，直接写你的决定": "Anything to add (optional), or skip the options and write your own decision",
+  "伙伴刚换了问题或选项，看看最新的再选。": "The partner just changed the question or its options. Check the latest ones and choose again.",
 
 });

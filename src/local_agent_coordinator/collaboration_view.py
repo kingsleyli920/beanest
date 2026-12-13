@@ -203,7 +203,9 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
             tasks.append({"id": task["id"], "title": task["title"], "owner": task["owner"],
                           "status": task["status"], "waiting_for": "", "result": ""})
             continue
-        waiting = (_system("等伙伴重新分配文件后继续") if task["id"] in replanning else task.get("blocked_reason") or
+        # A task that asks the user waits on its short question; its background stays on its card.
+        waiting = (_system("等伙伴重新分配文件后继续") if task["id"] in replanning else
+                   (task.get("block_ask") or {}).get("question") or task.get("blocked_reason") or
                    (_system("等待 {p0} 的协助", names.get(task.get("help_to"), task.get("help_to"))) if task["status"] == "waiting_peer" else
                     _system("等待独立审核") if task["status"] == "review" else
                     _system("等待依赖：") + _listed(task["dependencies"]) if task["status"] == "assigned" and task["dependencies"] else ""))

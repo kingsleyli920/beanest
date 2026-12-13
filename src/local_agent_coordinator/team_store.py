@@ -13,8 +13,8 @@ from uuid import uuid4
 from .runtime_settings import normalized_settings, RuntimeSettingsError, read_only, read_only_capabilities
 from .execution_policy import task_settled, WITHDRAWN, public_call_limit, calls_available, public_deadline, deadline_reached
 from .objective_store import ObjectiveStore
-from .block_contract import PARTNER_BLOCK_CAUSES, USER_BLOCK_CAUSES, BlockContractError, normalize_block_cause
-from .room_contract import COMMAND_FIELDS as _COMMAND_FIELDS, RoomError, checked_text
+from .block_contract import PARTNER_BLOCK_CAUSES, USER_BLOCK_CAUSES, BlockContractError, decision_ask, normalize_block_cause
+from .room_contract import COMMAND_FIELDS as _COMMAND_FIELDS, OPTIONAL_COMMAND_FIELDS, RoomError, checked_text
 
 
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
@@ -235,7 +235,9 @@ class TeamStore:
             "team_runs": {"allocation_json": "TEXT"},
             "shared_tasks": {"assignment_epoch": "INTEGER NOT NULL DEFAULT 0", "ownership_grant_json": "TEXT",
                              "review_kind": "TEXT NOT NULL DEFAULT 'independent_review'", "inherited_from_run": "TEXT",
-                             "block_cause": "TEXT", "internal_replan_revision": "INTEGER"},
+                             "block_cause": "TEXT", "internal_replan_revision": "INTEGER",
+                             # What a block that waits for the user asks: {"question", "options"} (decision_ask).
+                             "block_ask_json": "TEXT"},
             "team_jobs": {"assignment_epoch": "INTEGER NOT NULL DEFAULT 0", "claim_grants_json": "TEXT",
                           "extension_grants_json": "TEXT"},
         }.items():
@@ -293,13 +295,15 @@ class TeamStore:
         return {member for member in self.store.member_ids_in_transaction(db, room_id)
                 if "image" in self.store.task_capabilities(member)}
 
-    def answer_blocked_task(self, db, room_id, run_id, task_id, text):
+    def answer_blocked_task(self, db, room_id, run_id, task_id, text, option=None):
         """The user answers one task that waits on their decision or permission; that task alone goes on.
 
         Without this the task waits until nothing else in the room can run,
         and only then is its question put to the user. The answer is the
         user's own, said in the app: it is recorded as their message and
-        handed to the task's owner when the task resumes.
+        handed to the task's owner when the task resumes. option is the label
+        of one of the options the task offers; its owner gets that option
+        whole, with the user's words if they wrote any.
         """
         team = self.team(db, room_id)
         if team is None or team["current_run_id"] != run_id:
@@ -312,16 +316,33 @@ class TeamStore:
         if (task["status"] != "blocked" or task["block_cause"] not in USER_BLOCK_CAUSES or team["phase"] in _TERMINAL
                 or objective is not None and objective["status"] not in {"running", "checkpoint"}):
             raise RoomError("task_answer_unavailable")
-        answer = ("The user answered what this task was waiting for, in the app. Their words: " + text)
+        ask = json.loads(task["block_ask_json"]) if task["block_ask_json"] else {}
+        chosen = None
+        if option is not None:
+            # The card the user clicked may be older than the task's question now.
+            chosen = next((item for item in ask.get("options") or () if item["label"] == option), None)
+            if chosen is None:
+                raise RoomError("task_answer_option_changed")
+        text = text.strip() if isinstance(text, str) else ""
+        if chosen is None:
+            text = checked_text(text)
+        answer = "The user answered what this task was waiting for, in the app."
+        if chosen is not None:
+            answer += (' They chose your option "' + chosen["label"] + '"'
+                       + (" (" + chosen["effect"] + ")" if chosen["effect"] else "") + ".")
+        if text:
+            answer += " Their words: " + text
         db.execute("UPDATE shared_tasks SET status=CASE WHEN owner IS NOT NULL THEN 'assigned' ELSE 'open' END,"
-                   "blocked_reason=NULL,block_cause=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
+                   "blocked_reason=NULL,block_cause=NULL,block_ask_json=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
                    # A new attempt: what was refused or asked before no longer applies.
                    "assignment_epoch=assignment_epoch+1,ownership_grant_json=NULL WHERE room_id=? AND run_id=? AND id=?",
                    (answer, room_id, run_id, task_id))
         recipient = partner_of(task["owner"]) if task["owner"] else "all"
-        self.store._event(db, room_id, "message", sender="user", recipient=recipient, text=text, job_id=None)
+        said = "\n\n".join(part for part in (chosen and chosen["label"], text) if part)
+        self.store._event(db, room_id, "message", sender="user", recipient=recipient, text=said, job_id=None)
         self.store._event(db, room_id, "task_block_answered", sender="user", run_id=run_id, task_id=task_id,
-                          title=task["title"], cause=task["block_cause"], question=task["blocked_reason"], text=text)
+                          title=task["title"], cause=task["block_cause"], question=ask.get("question") or task["blocked_reason"],
+                          text=text, **({"option": chosen} if chosen else {}))
 
     def hand_words_said_during_the_call(self, db, room_id, run_id):
         """Before a task's question goes to the user, give it what the user said to its owner while that call ran.
@@ -356,17 +377,18 @@ class TeamStore:
             if not words:
                 continue
             said = "\n\n".join(words)
-            answer = ("You asked the user: " + (task["blocked_reason"] or "") + "\n\nWhile that call was running, the user said this "
+            asked = (json.loads(task["block_ask_json"]) if task["block_ask_json"] else {}).get("question")
+            answer = ("You asked the user: " + (asked or task["blocked_reason"] or "") + "\n\nWhile that call was running, the user said this "
                       "to you; it reached your inbox mid-call, so you may not have read it before you asked. If it settles what "
                       "you were waiting for, go on. If it does not, block again with the same cause and the question goes to "
                       "the user. Their words: " + said)
             db.execute("UPDATE shared_tasks SET status=CASE WHEN owner IS NOT NULL THEN 'assigned' ELSE 'open' END,"
-                       "blocked_reason=NULL,block_cause=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
+                       "blocked_reason=NULL,block_cause=NULL,block_ask_json=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
                        "assignment_epoch=assignment_epoch+1,ownership_grant_json=NULL WHERE room_id=? AND run_id=? AND id=?",
                        (answer, room_id, run_id, task["id"]))
             # Not a new message: the user's words are already in the room, said before the question.
             self.store._event(db, room_id, "task_block_answered", sender="user", run_id=run_id, task_id=task["id"],
-                              title=task["title"], cause=task["block_cause"], question=task["blocked_reason"], text=said,
+                              title=task["title"], cause=task["block_cause"], question=asked or task["blocked_reason"], text=said,
                               said_during_call=True, blocking_job_id=block[1])
             handed.append(task["id"])
         return handed
@@ -2062,7 +2084,8 @@ class TeamStore:
                 self._check_added_dependencies(board, checked)
             if (len(commands) != 1 or not isinstance(commands[0], dict)
                     or commands[0].get("type") != context["job_phase"]
-                    or set(commands[0]) - ({"handoff"} if context["job_phase"] == "checkpoint" else set())
+                    or (set(commands[0]) - ({"handoff"} if context["job_phase"] == "checkpoint" else set())
+                        | OPTIONAL_COMMAND_FIELDS.get(context["job_phase"], frozenset()))
                     != _COMMAND_FIELDS[context["job_phase"]]):
                 raise RoomError("invalid_objective_checkpoint")
             objective = self.objectives.current(db, job["room_id"])
@@ -2131,7 +2154,8 @@ class TeamStore:
             if (set(command) != fields
                     and not (kind in {"complete", "review"} and set(command) == fields | {"handoff"})
                     and not (kind == "complete" and set(command) - {"handoff"} == fields - {"request_review"})
-                    and not (kind == "block" and set(command) == fields - {"cause"})
+                    and not (kind == "block" and fields - OPTIONAL_COMMAND_FIELDS["block"] <= set(command) <= fields)
+                    and not (kind == "checkpoint" and set(command) == fields - OPTIONAL_COMMAND_FIELDS["checkpoint"])
                     and not (kind == "request_help" and set(command) == fields - {"repair_paths"})):
                 raise RoomError("invalid_team_commands")
             if kind == "propose":
@@ -2682,11 +2706,13 @@ class TeamStore:
                             json.dumps(artifact_files) if artifact_files is not None else None, room_id, command["task_id"]))
             elif kind == "block":
                 cause = normalize_block_cause(command.get("cause"))
-                db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause=? "
+                # Only a block that waits for the user asks the user anything.
+                ask = decision_ask(command.get("question"), command.get("options")) if cause in USER_BLOCK_CAUSES else None
+                db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause=?,block_ask_json=? "
                            "WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?",
-                           (command["reason"], cause, room_id, command["task_id"]))
+                           (command["reason"], cause, json.dumps(ask) if ask else None, room_id, command["task_id"]))
                 self.store._event(db, room_id, "task_blocked", sender=provider, job_id=job["id"],
-                                  task_id=command["task_id"], cause=cause, reason=command["reason"])
+                                  task_id=command["task_id"], cause=cause, reason=command["reason"], **(ask or {}))
                 # Only user_decision and permission_required stay for the user. A technical
                 # block first gets a peer's diagnosis; when that is not possible, and for
                 # every other cause, the team replans the task itself.
@@ -4451,7 +4477,10 @@ class TeamStore:
             "SELECT t.task_id FROM team_jobs t JOIN jobs j ON j.id=t.job_id WHERE t.room_id=? AND t.run_id=? "
             "AND t.task_id IS NOT NULL AND j.status='working'", (room_id, team["current_run_id"]))}
         for row in db.execute("SELECT * FROM shared_tasks WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? ORDER BY rowid", (room_id,)):
-            value = {key: row[key] for key in row.keys() if key not in {"room_id", "dependencies_json", "write_paths_json", "result_files_json", "capacity_rejection_json", "ownership_grant_json"}}
+            value = {key: row[key] for key in row.keys() if key not in {"room_id", "dependencies_json", "write_paths_json", "result_files_json", "capacity_rejection_json", "ownership_grant_json", "block_ask_json"}}
+            # What the task asks the user, for its card; only while it waits for the user.
+            if row["block_ask_json"] and row["status"] == "blocked" and row["block_cause"] in USER_BLOCK_CAUSES:
+                value["block_ask"] = json.loads(row["block_ask_json"])
             value["dependencies"] = json.loads(row["dependencies_json"])
             value["write_paths"] = json.loads(row["write_paths_json"])
             value["result_files"] = json.loads(row["result_files_json"]) if row["result_files_json"] is not None else None

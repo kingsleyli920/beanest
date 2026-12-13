@@ -34,6 +34,7 @@ from .partner_manager import PartnerManager, PartnerError, unavailable_discovery
 from .native_setup import NATIVE_IDS, native_spec_supported
 from .collaboration_view import collaboration_view
 from .team_store import _COMMAND_FIELDS, _paths as _task_paths
+from .room_contract import OPTIONAL_COMMAND_FIELDS, without_empty_ask
 from .native_outcome import (CONNECTION_LOST, FORMAT_ERRORS, NATIVE_PREFLIGHT_FAILED, confinable_failure, preflight_failed,
                              prompt_never_sent, reply_call_died, resumable_after_outage)
 from . import network_state
@@ -352,8 +353,7 @@ def _native_command(candidate, index, allowed_kinds, transport_fields, nonempty_
         issue.update(operation="unsupported", allowed_operations=sorted(allowed_kinds))
         return None, issue
     required = _COMMAND_FIELDS[kind]
-    optional = ({"repair_paths"} if kind == "request_help" else {"cause"} if kind == "block"
-                else {"request_review"} if kind == "complete" else set())
+    optional = OPTIONAL_COMMAND_FIELDS.get(kind, frozenset())
     missing = sorted((required - optional - set(candidate))
                      | {key for key in nonempty_fields & required
                         if key in candidate and (not isinstance(candidate[key], str) or not candidate[key])})
@@ -367,6 +367,7 @@ def _native_command(candidate, index, allowed_kinds, transport_fields, nonempty_
     command = {key: candidate.get(key) for key in required}
     if kind == "complete" and "request_review" not in candidate:
         del command["request_review"]  # a schema from before the field: the result is reviewed, as it was then
+    without_empty_ask(command)
     if kind in {"checkpoint", "complete", "review"} and candidate.get(STABLE_ONLY_FIELD) is not None:
         command[STABLE_ONLY_FIELD] = candidate[STABLE_ONLY_FIELD]
     return command, None
@@ -445,7 +446,7 @@ def _response(text: str, provider: str, members: tuple[str, ...] = (), *, projec
             absent = isinstance(candidate, dict) and "request_review" not in candidate
             if isinstance(candidate, dict):
                 missing = transport_fields - set(candidate)
-                compatible = {"cause", "repair_paths", "shares", "request_review"}
+                compatible = {"cause", "repair_paths", "shares", "request_review", "options"}
                 if missing and missing <= compatible and set(candidate) == transport_fields - missing:
                     candidate = {**candidate, **{key: None for key in missing}}
             if isinstance(candidate, dict) and set(candidate) == transport_fields:
@@ -456,7 +457,7 @@ def _response(text: str, provider: str, members: tuple[str, ...] = (), *, projec
                 if any(candidate[key] is not None for key in transport_fields - required):
                     raise RoomError("invalid_team_commands")
                 # A shape from before request_review existed: the result is reviewed, as it was then.
-                candidate = {key: candidate[key] for key in required if not (absent and key == "request_review")}
+                candidate = without_empty_ask({key: candidate[key] for key in required if not (absent and key == "request_review")})
             commands.append(candidate)
         if command_issues:
             raise ResponseValidationError("invalid_team_commands", {"commands": command_issues})
@@ -2505,7 +2506,7 @@ class RoomService(RoomPromptMixin):
         self._available()
         self._sync_partners()
         execution = await self._execution_ready()
-        return {"app": "local-agent-rooms", "capabilities": {"text_only": True, "tools": False, "execution_policy": True, "continuous_objective": True, "native_project": True, "natural_continuation": True, "natural_runtime_settings": True, "room_lifecycle_operations": True, "room_native_session_cleanup": True, "message_receipts": True, "project_registration_deletion": True, "partner_lifecycle_operations": True, "room_paging_v1": True, "user_outbox_v1": True, "room_media_v1": True, "room_code_status_v1": True, "room_member_invitation_v1": True, "task_withdrawal_v1": True, "task_answer_v1": True},
+        return {"app": "local-agent-rooms", "capabilities": {"text_only": True, "tools": False, "execution_policy": True, "continuous_objective": True, "native_project": True, "natural_continuation": True, "natural_runtime_settings": True, "room_lifecycle_operations": True, "room_native_session_cleanup": True, "message_receipts": True, "project_registration_deletion": True, "partner_lifecycle_operations": True, "room_paging_v1": True, "user_outbox_v1": True, "room_media_v1": True, "room_code_status_v1": True, "room_member_invitation_v1": True, "task_withdrawal_v1": True, "task_answer_v1": True, "task_answer_options_v1": True},
                 "user_outbox_scope": self.user_outbox_scope,
                 "transport_limits": room_projection.transport_limits(),
                 "autonomous_work_active": self.store.autonomous_work_active(),
@@ -3632,16 +3633,19 @@ class RoomService(RoomPromptMixin):
     @staticmethod
     def _native_receipt_schema_matches(actual, context, provider, phase, *, can_propose=False):
         from itertools import combinations
-        from .room_response_schema import ADDED_COMMAND_KINDS, ADDED_FIELDS, ADDED_PHASE_KINDS, response_schema
+        from .room_response_schema import (ADDED_COMMAND_KINDS, ADDED_FIELDS, ADDED_PHASE_FIELDS, ADDED_PHASE_KINDS,
+                                           response_schema)
         common = dict(project=True, native=True, collaboration=True,
                       member_ids=tuple(member["id"] for member in context["members"]), provider=provider)
         # A receipt may predate the stable schema, or command kinds added since
         # its call was made (an upgrade mid-run); each of those remains genuine.
-        added = tuple(dict.fromkeys(ADDED_COMMAND_KINDS + ADDED_PHASE_KINDS.get(phase, ()) + ADDED_FIELDS))
+        phase_fields = ADDED_PHASE_FIELDS.get(phase, ())
+        added = tuple(dict.fromkeys(ADDED_COMMAND_KINDS + ADDED_PHASE_KINDS.get(phase, ()) + ADDED_FIELDS + phase_fields))
         omitted = [frozenset(group) for size in range(len(added) + 1) for group in combinations(added, size)]
-        expected = [schema for omit in omitted for schema in (
-            response_schema(**common, team_phase=phase, can_propose=can_propose, omit_kinds=omit),
-            response_schema(**common, stable=True, omit_kinds=omit))]
+        # A field new only to this phase's own schema was always in the stable union.
+        expected = ([response_schema(**common, team_phase=phase, can_propose=can_propose, omit_kinds=omit) for omit in omitted]
+                    + [response_schema(**common, stable=True, omit_kinds=omit)
+                       for omit in dict.fromkeys(omit - frozenset(phase_fields) for omit in omitted)])
         def normalized(value, *, property_map=False):
             if isinstance(value, dict):
                 # Enum order and description annotations do not change schema
@@ -5485,16 +5489,19 @@ class RoomService(RoomPromptMixin):
             self._wake(room_id)
             return self._snapshot(room_id)
 
-    async def answer_task(self, room_id, request_id, *, run_id, task_id, text, source="user"):
-        """The user answers a task that waits on their decision or permission; the rest of the room is not held up."""
+    async def answer_task(self, room_id, request_id, *, run_id, task_id, text, option=None, source="user"):
+        """The user answers a task that waits on their decision or permission; the rest of the room is not held up.
+
+        option: the label of the task's option the user chose; their words in text may then be empty."""
         self._available()
         if source != "user":
             raise RoomError("user_task_answer_required")
-        text = _visible(checked_message(text))
+        text = (_visible(checked_message(text)) if option is None or isinstance(text, str) and text.strip()
+                else "")
         self._require_active_room(room_id)
         async with self._run_controls.setdefault(room_id, asyncio.Lock()):
             self._require_active_room(room_id)
-            self.store.answer_task(room_id, request_id, run_id=run_id, task_id=task_id, text=text)
+            self.store.answer_task(room_id, request_id, run_id=run_id, task_id=task_id, text=text, option=option)
             self._wake(room_id)
             return self._snapshot(room_id)
 
