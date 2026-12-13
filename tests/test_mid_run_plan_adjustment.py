@@ -125,13 +125,13 @@ class MidRunStore(unittest.TestCase):
         event = next(event for event in snapshot["events"] if event["kind"] == "plan_adjusted")
         self.assertEqual((event["sender"], [item["task_id"] for item in event["added"]]), ("kimi", ["L2a"]))
 
-    def test_a_work_call_cannot_change_its_own_task_or_skip_its_result(self):
-        # Catches a work call rewriting the task it is running, or sending only a plan change and no result:
-        # its task would sit working with nothing delivered.
+    def test_a_work_call_cannot_change_its_own_task(self):
+        # Catches a work call rewriting the task it is running.
         self.refused(self.l1_work, [adjust("L1", [], ["load.py"]), {"type": "complete", "task_id": "L1", "result": "Done."}],
                      "team_plan_locked")
-        with self.assertRaises(RoomError):
-            self.store.prevalidate_team_result(self.l1_work["id"], [proposal("L2a", paths=["side.py"])])
+        # A new task listing a file L2 lists is no mistake any more (it was refused as
+        # team_write_path_conflict, which is all this second check used to catch).
+        self.assertTrue(self.store.prevalidate_team_result(self.l1_work["id"], [proposal("L2a", paths=["side.py"])]))
 
     def test_any_partner_answering_the_user_may_split(self):
         # Catches the change being locked to the plan author: the author is often busy with the longest task,
@@ -269,10 +269,16 @@ class MidRunStore(unittest.TestCase):
         self.refused(job, [proposal("L2a", paths=["extra.py"]), adjust("L2", ["L1", "I1"], ["core.py", "side.py"])],
                      "invalid_team_dependencies")
 
-    def test_a_split_that_leaves_the_path_behind_is_refused_whole(self):
-        # Catches two unrelated tasks both owning a file because the split forgot to move it.
+    def test_a_split_that_leaves_the_path_behind_is_accepted_and_both_list_it(self):
+        # Catches the old refusal (team_write_path_conflict) of two unrelated tasks listing one
+        # file: write_paths are not a lock, and results changing one file are merged.
         job = self.user_reply_job("claude")
-        self.refused(job, [proposal("L2a", paths=["side.py"]), adjust("D1", [], ["docs.md"])], "team_write_path_conflict")
+        before = self.tasks()["L2"]["write_paths"]
+        self.assertIn("side.py", before)
+        self.finish(job, [proposal("L2a", paths=["side.py"]), adjust("D1", [], ["docs.md"])])
+        tasks = self.tasks()
+        self.assertEqual((tasks["L2a"]["write_paths"], tasks["L2"]["write_paths"]), (["side.py"], before))
+        self.assertEqual(tasks["L2a"]["dependencies"], [])
 
     def test_an_adjustment_cannot_add_a_path(self):
         # Catches adjust being used to grant an unstarted task files it never had.

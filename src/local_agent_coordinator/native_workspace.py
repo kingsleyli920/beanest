@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from uuid import uuid4
 
 from .folder_workspace import _excluded
@@ -639,7 +640,9 @@ def collect_changes(workspace, baseline_manifest, allowed_paths, *, resolved_con
         if name not in allowed:
             blocked.append({"path": name, "reason": "native_path_not_owned"})
             continue
-        if (name in conflicts and name not in resolved
+        # A file still holding the conflict markers a merge wrote is never
+        # published, even when listed as resolved: it is not anyone's version.
+        if (name in conflicts and (name not in resolved or conflicts[name].get("markers"))
                 and sha == conflicts[name]["candidate_sha256"]):
             blocked.append({"path": name, "reason": "native_unresolved_conflict"})
             continue
@@ -848,3 +851,146 @@ def sync_workspace(workspace, previous_manifest, source_directory, source_manife
                "synced_index_sha256": source_manifest.get("index_sha256")}
     _save_receipt(root, receipt)
     return receipt
+
+
+# What git writes around the two sides of a conflict, naming whose each side is.
+MERGE_LABELS = ("your private copy", "base both started from", "shared copy (merged first)")
+
+
+def _merge_text_form(raw):
+    if raw is None:
+        return None
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeError:
+        return None
+    return None if any(ord(char) < 32 and char not in "\r\n\t" for char in content) else content
+
+
+def merge_text(base, ours, theirs):
+    """Three-way merge of exact bytes, the way `git merge-file` merges a file.
+
+    Returns (merged bytes, clean). base None means neither side had the file
+    before (both added it). Changes at different places merge cleanly; changes
+    to the same lines give git's conflict markers with clean False. Only text
+    merges: a binary side, or a side that removed the file, gives (None, False).
+    """
+    if ours is None or theirs is None or any(
+            value is not None and _merge_text_form(value) is None for value in (base, ours, theirs)):
+        return None, False
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    with tempfile.TemporaryDirectory(prefix="beanest-merge-") as folder:
+        names = []
+        for label, raw in (("ours", ours), ("base", base or b""), ("theirs", theirs)):
+            target = Path(folder) / label
+            target.write_bytes(raw)
+            names.append(str(target))
+        process = subprocess.run(["git", "merge-file", "-p", "-L", MERGE_LABELS[0], "-L", MERGE_LABELS[1],
+                                  "-L", MERGE_LABELS[2], *names], env=environment, capture_output=True, timeout=60)
+    # The exit status is the number of conflicts; a failure is negative (255 here).
+    if not 0 <= process.returncode < 128:
+        raise NativeWorkspaceError("native_merge_failed")
+    return process.stdout, process.returncode == 0
+
+
+def _replace_private(path, raw):
+    """Write raw over one private file in place, keeping its mode."""
+    mode = path.stat().st_mode if path.exists() else 0o600
+    temporary = path.with_name(".beanest-merge-" + str(uuid4()))
+    try:
+        with temporary.open("xb") as output:
+            output.write(raw)
+        temporary.chmod(stat.S_IMODE(mode))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def merge_shared(workspace, previous_manifest, shared):
+    """Merge the shared copy's newer version of some files into this private tree.
+
+    Used when a partner's result lands after another result changed the same
+    files: as git merges a branch, each file the shared copy changed since
+    this tree's baseline is merged with this tree's own change. shared maps a
+    path to None (the shared copy no longer has it) or to its shared entry
+    {sha256, bytes, text, executable?} plus its exact "raw" bytes. Nothing
+    else in the tree or its baseline changes.
+
+    For each file the baseline moves to the shared version, so whatever this
+    tree publishes next is a change on top of it. Then:
+    - same bytes on both sides: nothing left to publish for it;
+    - changes at different places: the merged text replaces the private file
+      and is this tree's change to publish (merged);
+    - changes to the same lines: the private file gets git's conflict markers
+      (text) or keeps its own bytes (binary, or a removal on one side), and a
+      concurrent_changes conflict names the three versions kept under handoff
+      (conflicts). collect_changes refuses to publish the file until it changes.
+    Returns (receipt, merged paths, conflict paths).
+    """
+    root = _directory(workspace)
+    previous = _entries(previous_manifest)
+    result = dict(previous)
+    conflicts = {item["path"]: item for item in previous_manifest.get("conflicts", [])}
+    context = _directory(root.parent / "handoff") / ("merge-" + str(uuid4()))
+    merged, conflicted = [], []
+    for name in sorted(shared):
+        _path(name)
+        wanted = shared[name]
+        if wanted is not None:
+            raw_wanted = wanted["raw"]
+            if hashlib.sha256(raw_wanted).hexdigest() != wanted["sha256"] or len(raw_wanted) != wanted["bytes"]:
+                raise NativeWorkspaceError("native_export_changed")
+            wanted = {"path": name, "sha256": wanted["sha256"], "bytes": wanted["bytes"],
+                      "text": bool(wanted.get("text", True)), "executable": wanted.get("executable")}
+        before = previous.get(name)
+        path = _file(root, name)
+        local = path.read_bytes() if path.is_file() else None
+        local_sha = hashlib.sha256(local).hexdigest() if local is not None else None
+        wanted_sha = wanted["sha256"] if wanted else None
+        if wanted is not None:
+            # Keep the exact shared bytes as a baseline object, the way sync does.
+            store = _baseline_store(root)
+            if not (store / wanted_sha).exists():
+                staging = store / ("merge-" + str(uuid4()))
+                try:
+                    with staging.open("xb") as output:
+                        output.write(raw_wanted)
+                    os.replace(staging, store / wanted_sha)
+                finally:
+                    staging.unlink(missing_ok=True)
+            result[name] = wanted
+        else:
+            result.pop(name, None)
+        if local_sha == wanted_sha:
+            conflicts.pop(name, None)
+            continue
+        base = _read_baseline(root, before) if before else None
+        text, clean = merge_text(base, local, raw_wanted if wanted is not None else None)
+        if clean:
+            _replace_private(path, text)
+            conflicts.pop(name, None)
+            merged.append(name)
+            continue
+        context.mkdir(mode=0o700, parents=True, exist_ok=True)
+        conflict = {"kind": "concurrent_changes", "path": name,
+                    "baseline_sha256": before["sha256"] if before else None,
+                    "source_sha256": wanted_sha, "candidate_sha256": local_sha}
+        for label, raw in (("incoming", raw_wanted if wanted is not None else None), ("baseline", base), ("yours", local)):
+            if raw is None:
+                continue
+            target = context / label / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with target.open("xb") as output:
+                output.write(raw)
+            target.chmod(0o600)
+            conflict[label + "_path"] = str(target)
+        if text is not None:
+            _replace_private(path, text)
+            conflict.update(candidate_sha256=hashlib.sha256(text).hexdigest(), markers=True)
+        conflicts[name] = conflict
+        conflicted.append(name)
+    receipt = {**previous_manifest, "files": [result[key] for key in sorted(result)],
+               "conflicts": [conflicts[key] for key in sorted(conflicts)]}
+    _save_receipt(root, receipt)
+    return receipt, merged, conflicted

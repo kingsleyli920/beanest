@@ -2056,9 +2056,9 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(project.files_for_paths(["helper.txt"])[0]["content"], "needed by main")
         self.assertEqual([item for state in result["native_workspaces"] for item in state["blocked"]], [])
 
-    async def test_a_file_another_unfinished_task_holds_is_never_taken_by_the_host(self):
-        # Catches the host grant above handing one partner a file a peer is
-        # still working on: that stays a coordination matter between them.
+    async def test_a_file_another_unfinished_task_lists_is_taken_with_the_result(self):
+        # Catches T1's change to notes.md failing the call (native_changes_not_imported) because
+        # T2, a peer's unfinished task, lists the file: write_paths do not lock files.
         release, original = asyncio.Event(), self.handler
         def handler(agent, context, cwd):
             phase, board, task = context["job"]["job_phase"], context["team"], context["task"]
@@ -2084,9 +2084,10 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
         tasks = {task["id"]: task for task in result["team"]["tasks"]}
-        self.assertEqual(tasks["T1"]["write_paths"], ["main.py"])
-        self.assertEqual(self.service._project(created["room"]["id"]).files_for_paths(["notes.md"])[0]["content"], "Original notes.\n")
-        self.assertTrue(any(job["error"] == "native_changes_not_imported" for job in result["jobs"]))
+        self.assertEqual((tasks["T1"]["write_paths"], tasks["T2"]["write_paths"]), (["main.py", "notes.md"], ["notes.md"]))
+        self.assertEqual(self.service._project(created["room"]["id"]).files_for_paths(["notes.md"])[0]["content"],
+                         "T1 rewrote the peer's notes\n")
+        self.assertFalse(any(job["error"] == "native_changes_not_imported" for job in result["jobs"]))
 
     async def test_single_member_is_self_check_and_plan_permission_is_effectively_read_only(self):
         created = await self.create(participants=["claude"])

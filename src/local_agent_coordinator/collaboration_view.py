@@ -108,6 +108,8 @@ _REASONS = {
     "project_owner_conflict": _system("文件负责人发生冲突，改动未保存。"),
     "project_limit_exceeded": _system("这批内容没有保存，已有成果保留。"),
     "artifact_sensitive_content": _system("最新改稿含疑似凭据内容，未保存或转交；请先用虚构占位内容替换。"),
+    # Who wrote a file no longer refuses anything; the code still comes from a JSON reply
+    # sending a file outside its task without extend, and old room histories keep the words.
     "team_scope_conflict": _system("任务的修改范围或文件负责人冲突，需要重新确认分工。"),
     "service_restarted": _system("服务曾中断，未确认的工作没有自动重跑。"),
     "cancel_requested": _system("你已停止任务，已保留现有交付。"),
@@ -127,6 +129,8 @@ _REASONS = {
     "native_progress_unconfirmed": _system("无法确认原生工具是否仍有实际进展；已保留工作副本，等待核对。"),
     "native_side_effects_unconfirmed": _system("伙伴遇到额度限制，原生工具可能已修改私有文件；已保留现场，核对后再重新分派。"),
     "native_cleanup_unconfirmed": _system("原生进程清理未确认，停止新增派发。"),
+    # Now only a change no call may publish (read-only room, review or help call); a file
+    # another task lists no longer stops an import.
     "native_changes_not_imported": _system("工作副本有尚不能导入的改动，请查看对应伙伴的文件状态。"),
     "native_review_unobserved": _system("这次审核缺少精确版本或实际工具观察，未当作独立审核通过。"),
 }

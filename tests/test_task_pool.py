@@ -475,38 +475,35 @@ class PoolStore(unittest.TestCase):
         self.assertEqual(sorted(task for _, task in work), ["A", "B", "D"])
         self.assertEqual(len({provider for provider, _ in work}), 3)
 
-    def test_a_taken_task_gets_its_untouched_source_file_but_never_a_changed_one(self):
-        # Catches a pool task being unable to change a selected source file first assigned elsewhere
-        # (selected-files mode), or that grant reaching a file someone has already changed.
+    def test_a_taken_task_gets_its_file_at_the_bytes_it_starts_from(self):
+        # Catches a pool task being unable to change a file first assigned elsewhere, or the grant
+        # binding other bytes than the ones its call starts from (selected-files mode used to grant
+        # only an untouched source file).
         self.propose(paths={"A": ["a.py"]})
         work = self.store.claim(self.room_id, "claude")
         self.assertEqual(work["team"]["task_id"], "A")
-        # The baseline owner is not a partner, so only the untouched-source rule can move it.
-        source = {"path": "a.py", "owner": "seeder", "sha256": "1" * 64}
-        self.assertEqual(self.store.grant_taken_files(work["id"], [{**source, "sha256": "2" * 64}], 3,
-                                                      baseline={"a.py": ("seeder", "1" * 64)}), {})
-        self.assertEqual(self.store.ownership_grant(work["id"]), {})
-        granted = self.store.grant_taken_files(work["id"], [source], 3, baseline={"a.py": ("seeder", "1" * 64)})
-        expected = {"a.py": {"old_owner": "seeder", "new_owner": "claude", "sha256": "1" * 64, "revision": 3, "assignment_epoch": 0}}
-        self.assertEqual(granted, expected)
+        changed = {"path": "a.py", "owner": "seeder", "sha256": "2" * 64}
+        expected = {"a.py": {"old_owner": "seeder", "new_owner": "claude", "sha256": "2" * 64, "revision": 3, "assignment_epoch": 0}}
+        self.assertEqual(self.store.grant_taken_files(work["id"], [changed], 3), expected)
+        self.assertEqual(self.store.ownership_grant(work["id"]), expected)
+        # One grant per file per assignment: a second look does not rebind it.
+        self.assertEqual(self.store.grant_taken_files(work["id"], [{**changed, "sha256": "1" * 64}], 4), {})
         self.assertEqual(self.store.ownership_grant(work["id"]), expected)
 
-    def test_a_partners_file_moves_once_none_of_its_unfinished_tasks_holds_it(self):
-        # Catches the two ways the file rule can go wrong: a present partner keeping a file forever after its work
-        # on it is finished (the pool could then hand most tasks to one partner or to nobody), or a file moving away
-        # while that partner's unfinished task still lists it (two editors at once).
+    def test_a_partners_file_is_granted_even_while_its_unfinished_task_lists_it(self):
+        # Catches the old lock coming back: a file moving only once the partner who wrote it has
+        # no unfinished task listing it (team_scope_conflict). Results are merged instead.
         self.propose(paths={"B": ["Shared.md"]})
         self.assertEqual(self.tasks()["B"]["owner"], "codex")
         team = self.store._team
-        files = [{"path": "shared.md", "owner": "codex", "sha256": "3" * 64}, {"path": "done.md", "owner": "codex", "sha256": "4" * 64}]
+        files = [{"path": "shared.md", "owner": "codex", "sha256": "3" * 64}, {"path": "done.md", "owner": "codex", "sha256": "4" * 64},
+                 {"path": "mine.md", "owner": "claude", "sha256": "5" * 64}, {"path": "new.md", "owner": None, "sha256": "6" * 64}]
         with self.store._connection(write=True) as db:
-            self.assertEqual(team.make_grant(db, self.room_id, "claude", ["done.md"], files, 5, 2),
-                             {"done.md": {"old_owner": "codex", "new_owner": "claude", "sha256": "4" * 64, "revision": 5, "assignment_epoch": 2}})
-            with self.assertRaises(RoomError) as held:
-                team.make_grant(db, self.room_id, "claude", ["shared.md"], files, 5, 2)
-            self.assertEqual(held.exception.code, "team_scope_conflict")
-            db.execute("UPDATE shared_tasks SET status='accepted' WHERE room_id=? AND id='B'", (self.room_id,))
-            self.assertEqual(team.make_grant(db, self.room_id, "claude", ["shared.md"], files, 5, 2)["shared.md"]["old_owner"], "codex")
+            self.assertEqual(team.make_grant(db, self.room_id, "claude", ["shared.md", "done.md", "mine.md", "new.md", "gone.md"],
+                                             files, 5, 2),
+                             {"shared.md": {"old_owner": "codex", "new_owner": "claude", "sha256": "3" * 64, "revision": 5, "assignment_epoch": 2},
+                              "done.md": {"old_owner": "codex", "new_owner": "claude", "sha256": "4" * 64, "revision": 5, "assignment_epoch": 2}})
+        self.assertEqual(self.tasks()["B"]["status"] in {"accepted", "self_checked"}, False)
 
     def test_a_task_nobody_in_the_room_can_do_stops_instead_of_waiting_forever(self):
         # Catches ready work that no partner can take leaving the room silently idle.

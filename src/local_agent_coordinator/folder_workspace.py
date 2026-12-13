@@ -1240,8 +1240,11 @@ class FolderWorkspace(ProjectWorkspace):
                 grant = (ownership_grants or {}).get(path, {})
                 authorized_transfer = (previous is not None and grant.get("old_owner") == previous["owner"]
                                        and grant.get("new_owner") == provider and grant.get("sha256") == previous["sha256"])
-                if previous is not None and (not previous["text"] and not native
-                                             or previous["owner"] not in {None, provider} and not authorized_transfer):
+                # A native result was merged onto whatever another partner published
+                # since (the host merges before it imports), so who wrote a file last
+                # never refuses it; the exact previous_sha256 check above still does.
+                if previous is not None and not native and (not previous["text"]
+                                                            or previous["owner"] not in {None, provider} and not authorized_transfer):
                     raise ProjectWorkspaceError("project_owner_conflict")
                 for number in range(base_revision + 1, manifest["revision"] + 1):
                     intervening = {entry["path"]: entry for entry in self._index(revisions, manifest, number)["files"]}

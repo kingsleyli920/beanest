@@ -343,16 +343,23 @@ class TeamStoreTests(unittest.TestCase):
             self.assertIn("coordinated_revision", columns)
         self.assertEqual(self.store.snapshot(room_id)["jobs"], before["jobs"])
 
-    def test_proposal_rejects_cycles_path_overlap_and_unsafe_paths_atomically(self):
+    def test_proposal_rejects_cycles_and_unsafe_paths_atomically_but_not_a_shared_file(self):
+        # Catches two independent tasks listing one file being refused (team_write_path_conflict):
+        # write_paths are not a lock, and results changing one file are merged.
         room_id = self.room()
         job = self.store.claim(room_id, "claude")
         for expected, commands in [
             ("invalid_team_dependencies", [proposal("a", dependencies=["b"]), proposal("b", dependencies=["a"])]),
-            ("team_write_path_conflict", [proposal("a", paths=["one.py"]), proposal("b", paths=["ONE.py"])]),
             ("invalid_team_task", [proposal("a", paths=["../escape.py"])]),
         ]:
             self.assertCode(expected, lambda: self.store.prevalidate_team_result(job["id"], commands))
             self.assertEqual(self.store.snapshot(room_id)["team"]["tasks"], [])
+        shared = [proposal("a", paths=["one.py"]), proposal("b", paths=["ONE.py"]), {"type": "plan_ready"}]
+        self.assertTrue(self.store.prevalidate_team_result(job["id"], shared))
+        self.finish(job, shared)
+        tasks = {task["id"]: task for task in self.store.snapshot(room_id)["team"]["tasks"]}
+        self.assertEqual((tasks["a"]["write_paths"], tasks["b"]["write_paths"]), (["one.py"], ["ONE.py"]))
+        self.assertEqual((tasks["a"]["dependencies"], tasks["b"]["dependencies"]), ([], []))
 
     def test_peer_cannot_change_plan_or_complete_unowned_task(self):
         room_id = self.room()

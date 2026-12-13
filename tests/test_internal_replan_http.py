@@ -78,21 +78,36 @@ class InternalReplanFixture(HelpScopeFixture):
 
 
 class OverlappingPrerequisiteFixture(InternalReplanFixture):
-    """The author's prerequisite first writes an accepted task's path with no dependency."""
-    def __init__(self, *, repeat_overlap=False):
+    """The author's prerequisite lists an accepted task's path with no dependency on it."""
+    def __init__(self):
         super().__init__()
-        self.repeat_overlap = repeat_overlap
         self.overlaps = 0
+
+    def reply(self, agent, context, cwd):
+        board = context['team']['tasks']
+        if context['job']['job_phase'] == 'user' and self.t3_calls and not any(item['id'] == 'T4' for item in board):
+            self.overlaps += 1
+            self.replan_prompts.append(context['job']['text'])
+            # peer.md belongs to accepted T2; the new task neither depends on it nor it on T4.
+            return native_reply(context, [proposal('T4', paths=['peer.md'])])
+        return super().reply(agent, context, cwd)
+
+
+class DanglingPrerequisiteFixture(InternalReplanFixture):
+    """The asked partner's prerequisite depends on a task that is not on the board (a reply mistake)."""
+    def __init__(self, *, repeat_mistake=False):
+        super().__init__()
+        self.repeat_mistake = repeat_mistake
+        self.mistakes = 0
 
     def reply(self, agent, context, cwd):
         board = context['team']['tasks']
         if (context['job']['job_phase'] == 'user' and self.t3_calls
                 and not any(item['id'] == 'T4' for item in board)
-                and (self.repeat_overlap or 'neither depends on the other' not in context['job']['text'])):
-            self.overlaps += 1
+                and (self.repeat_mistake or 'Every dependency must name a task' not in context['job']['text'])):
+            self.mistakes += 1
             self.replan_prompts.append(context['job']['text'])
-            # peer.md belongs to accepted T2; the new task neither depends on it nor it on T4.
-            return native_reply(context, [proposal('T4', paths=['peer.md'])])
+            return native_reply(context, [proposal('T4', paths=['README.md'], dependencies=['T9'])])
         return super().reply(agent, context, cwd)
 
 
@@ -142,9 +157,9 @@ class InternalReplanHTTPTests(unittest.TestCase):
         self.assertFalse(any(member['identity_uncertain'] for member in final['members']))
         self.assertTrue(all(item['result']['native_execution']['cleanup_confirmed'] for item in fixture.results))
 
-    def test_prerequisite_overlapping_an_existing_path_is_corrected_instead_of_stopping(self):
-        # Catches: an internal-replan proposal writing another task's path with
-        # no dependency raised team_write_path_conflict and stopped the objective.
+    def test_prerequisite_listing_an_existing_tasks_path_is_accepted_as_sent(self):
+        # Catches: an internal-replan proposal listing another task's path with no dependency
+        # being refused (team_write_path_conflict) and sent back for a correction round.
         fixture = OverlappingPrerequisiteFixture()
         self.addCleanup(fixture.close)
         fixture.create()
@@ -152,16 +167,17 @@ class InternalReplanHTTPTests(unittest.TestCase):
         self.assertEqual(final['objective']['status'], 'complete', final['team'])
         self.assertEqual(fixture.overlaps, 1)
         corrections = [event['code'] for event in final['events'] if event['kind'] == 'format_correction_queued']
-        self.assertEqual(corrections, ['team_write_path_conflict'])
+        self.assertEqual(corrections, [])
         self.assertFalse(any(event['kind'] == 'objective_stopped' for event in final['events']))
         tasks = {task['id']: task for task in final['team']['tasks']}
-        self.assertEqual(tasks['T4']['write_paths'], ['README.md'])
+        self.assertEqual(tasks['T4']['write_paths'], ['peer.md', 'README.md'])
+        self.assertEqual(tasks['T4']['dependencies'], [])
         self.assertEqual(tasks['T2']['write_paths'], ['peer.md'])
         self.assertTrue(all(task['status'] == 'accepted' for task in tasks.values()))
 
     def paused_on_a_repeated_overlap(self):
-        """The asked partner's prerequisite overlaps T2's path twice; the room pauses, it never stops."""
-        fixture = OverlappingPrerequisiteFixture(repeat_overlap=True)
+        """The asked partner's prerequisite repeats one reply mistake; the room pauses, it never stops."""
+        fixture = DanglingPrerequisiteFixture(repeat_mistake=True)
         self.addCleanup(fixture.close)
         fixture.create()
         paused = fixture.settled()
@@ -174,18 +190,18 @@ class InternalReplanHTTPTests(unittest.TestCase):
         # Catches: after its one correction was refused as repeated evidence, the asked partner
         # was left with nothing queued, or the refusal stopped the whole room.
         fixture, paused = self.paused_on_a_repeated_overlap()
-        self.assertEqual(fixture.overlaps, 2)
+        self.assertEqual(fixture.mistakes, 2)
         self.assertFalse(any(job['status'] in {'queued', 'working'} for job in paused['jobs']))
         self.assertFalse(any(task['id'] == 'T4' for task in paused['team']['tasks']))
         self.assertEqual([(job['kind'], job['error']) for job in paused['jobs'] if job['error']],
-                         [('team_user', 'team_write_path_conflict'), ('team_user', 'team_write_path_conflict')])
+                         [('team_user', 'invalid_team_dependencies'), ('team_user', 'invalid_team_dependencies')])
         self.assertFalse(any(event['kind'] == 'objective_stopped' for event in paused['events']))
 
     def test_answering_a_paused_block_offers_it_again_and_the_room_finishes(self):
         # Catches: a room paused on a block the partners resolve staying stuck once answered,
         # or the answer sending the board back to planning.
         fixture, paused = self.paused_on_a_repeated_overlap()
-        fixture.repeat_overlap = False
+        fixture.repeat_mistake = False
         objective = paused['objective']
         code, response = fixture.request('POST', f'/api/rooms/{fixture.room_id}/answer', {
             **objective['next_step']['binding'], 'request_id': str(uuid4()),
@@ -218,7 +234,7 @@ class InternalReplanHTTPTests(unittest.TestCase):
             carry(team, db, room_id, source_run_id, target_run_id, **options)
             db.execute("UPDATE shared_tasks SET internal_replan_revision=0 WHERE room_id=? AND run_id=? AND status='blocked'",
                        (room_id, target_run_id))
-        fixture.repeat_overlap = False
+        fixture.repeat_mistake = False
         with patch.object(TeamStore, 'carry_unfinished', legacy_carry):
             code, response = fixture.request('POST', f'/api/rooms/{fixture.room_id}/messages', {
                 'text': '继续', 'target': 'all', 'request_id': str(uuid4()),

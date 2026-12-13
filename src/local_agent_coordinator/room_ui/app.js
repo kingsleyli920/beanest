@@ -49,6 +49,7 @@ const eventLabels = localizedLabels({
 const executionLabels = localizedLabels({
   team_plan_changed: '分工已更新。',
   team_claim_conflict: '该任务已有伙伴认领，等待协调。',
+  // Retired (old room histories only): write_paths no longer refuse a file.
   team_write_path_conflict: '修改范围重叠，等待调整。',
   team_plan_stalled: '尚未形成可执行分工。',
   external_dependency_waiting: '在等这个任务之外的条件，豆窝会定时让负责的伙伴再去看一眼，不用你操作。',
@@ -358,15 +359,18 @@ function taskWithdrawn(task) { return task?.status === 'withdrawn'; }
 const blockCodePattern = /^[a-z][a-z0-9_]{2,80}$/;
 // Mirrors native_outcome.FORMAT_ERRORS (REPLY_MISTAKES included): the service corrects these itself.
 const replyCorrectedCodes = new Set(['team_task_permission', 'team_plan_locked', 'invalid_target', 'team_files_forbidden',
-  'team_capability_unavailable', 'native_json_files_forbidden', 'team_write_path_conflict', 'invalid_agent_response',
+  'team_capability_unavailable', 'native_json_files_forbidden', 'invalid_agent_response',
   'invalid_team_commands', 'invalid_team_task', 'invalid_team_dependencies', 'invalid_project_files', 'invalid_text',
   'team_task_not_found', 'team_result_missing', 'message_too_large', 'native_unchanged_reason_required',
-  'team_plan_adjusted_meanwhile', 'team_extend_path_held', 'team_extend_path_owned', 'invalid_team_allocation',
+  'team_plan_adjusted_meanwhile', 'invalid_team_allocation',
   'invalid_objective_checkpoint']);
+// Retired: write_paths no longer refuse a file, so the service raises these no
+// more. Old room histories still hold them, and they read as they did then.
+const retiredCorrectedCodes = new Set(['team_write_path_conflict', 'team_extend_path_held', 'team_extend_path_owned']);
 // A scope conflict is a state conflict, so the service never corrects it inside
 // the call. It still asks nothing of the user: stop_policy continues the
 // objective, so the page words it the same way.
-const selfCorrectedCodes = new Set([...replyCorrectedCodes, 'team_scope_conflict']);
+const selfCorrectedCodes = new Set([...replyCorrectedCodes, ...retiredCorrectedCodes, 'team_scope_conflict']);
 // Mirrors stop_policy.py: only these stops wait for the user (USER_STOPS),
 // keep the scene (KEEP_SCENE, continued only by the native restart the
 // service reports as stop_kind) or have their own quota wait. The host

@@ -38,6 +38,7 @@ from .native_outcome import (CALL_DIED, CONFINED_CALL_LIMIT, CONFINED_CALL_PHASE
                              NATIVE_PREFLIGHT_FAILED, REPLY_MISTAKES)
 from . import parallel_sessions, roles, workload
 from .parallel_sessions import is_lane, partner_of
+from .native_workspace import MERGE_LABELS
 from .round_handoff import (ROTATION_MIN_CONTEXT_TOKENS, TASK_HANDOFF_REQUEST_MIN_CONTEXT_TOKENS, TASK_ROTATION_MIN_CONTEXT_TOKENS,
                             context_tokens, normalized_handoff)
 from .stop_policy import block_waits_for_user
@@ -1436,41 +1437,23 @@ class TeamStore:
             LIMIT 1""", (room_id, provider)).fetchone() is None
 
     @staticmethod
-    def _holding_unfinished(db, room_id, owner, path):
-        """Whether owner still has an unfinished task in this run that lists path (case folded)."""
-        for row in db.execute("SELECT write_paths_json FROM shared_tasks WHERE room_id=? "
-                              "AND run_id=(SELECT current_run_id FROM teams WHERE room_id=?) AND owner=? "
-                              "AND status NOT IN ('accepted','self_checked','withdrawn','cancelled')", (room_id, room_id, owner)):
-            if path.casefold() in {value.casefold() for value in json.loads(row[0])}:
-                return True
-        return False
+    def make_grant(db, room_id, provider, paths, files, revision, epoch):
+        """Exact-SHA transfers to provider of the files another partner wrote last.
 
-    def make_grant(self, db, room_id, provider, paths, files, revision, epoch, *, partner_operation=None, partner_target=None):
-        """Exact-SHA transfers of files another partner wrote to provider, or team_scope_conflict.
-
-        Ownership only keeps two partners from editing one file at once. A
-        present partner's file moves once none of its unfinished tasks in this
-        run lists it; a retired, clean partner's file always moves.
+        Who wrote a file last never keeps anyone else from changing it: a task's
+        write_paths only say on the board what it is changing, and two results
+        that change one file are merged when the later one lands (a real
+        conflict goes back to the partner whose result landed later). The grant
+        records the bytes the taker started from, which a submission that sends
+        whole files (not a native private copy) is checked against.
         """
-        objective = self.objectives.current(db, room_id)
-        retired = json.loads(objective["retired_json"]) if objective else {}
-        members = set(self.store.member_ids_in_transaction(db, room_id))
         actual = {file["path"]: file for file in files}
         grants = {}
         for path in paths:
             previous = actual.get(path)
             if previous is None or previous.get("owner") in {None, provider}:
                 continue
-            owner = previous["owner"]
-            lifecycle_authority = (partner_operation is not None and partner_target is not None
-                and owner == partner_operation["provider"] and path in partner_target["paths"]
-                and not db.execute("SELECT 1 FROM jobs WHERE room_id=? AND provider=? AND status='working'", (room_id, owner)).fetchone())
-            retired_clean = owner in retired and self.provider_clean(db, room_id, owner)
-            finished_with = (owner in members and owner not in retired
-                             and not self._holding_unfinished(db, room_id, owner, path))
-            if not (lifecycle_authority or retired_clean or finished_with):
-                raise RoomError("team_scope_conflict")
-            grants[path] = {"old_owner": owner, "new_owner": provider, "sha256": previous["sha256"],
+            grants[path] = {"old_owner": previous["owner"], "new_owner": provider, "sha256": previous["sha256"],
                             "revision": revision, "assignment_epoch": epoch}
         return grants
 
@@ -1482,8 +1465,7 @@ class TeamStore:
                 continue  # Published authorship and actual peer review stay true; withdrawn work moves to nobody.
             epoch = task["assignment_epoch"] + 1
             paths = json.loads(task["write_paths_json"])
-            grants = self.make_grant(db, room_id, receiver, paths, files, revision, epoch,
-                                     partner_operation=operation, partner_target=target)
+            grants = self.make_grant(db, room_id, receiver, paths, files, revision, epoch)
             db.execute("UPDATE shared_tasks SET owner=?,assignment_epoch=?,ownership_grant_json=?,status='assigned',"
                        "reviewer=NULL,help_to=NULL,blocked_reason=NULL WHERE room_id=? AND run_id=? AND id=?",
                        (receiver, epoch, json.dumps(grants), room_id, target["run_id"], task["id"]))
@@ -1738,25 +1720,10 @@ class TeamStore:
             "team_capability_unavailable": " The requested capability is unavailable in this room; use text.",
             "native_json_files_forbidden": (" Native calls write files directly in the private project tree; leave "
                                             "files and edits empty in the JSON reply."),
-            "team_extend_path_held": (" An extend named a path that another task on the board still holds and has not "
-                                      "finished. Nothing was imported, including your private changes to it. Restore that "
-                                      "file to its shared version, then finish within your task's scope, or block with cause "
-                                      "coordination_required naming the file, the task holding it and the change needed."),
-            # Kept for old replies: a partner's file now moves by grant unless one of its unfinished tasks holds it,
-            # which extend already refuses as team_extend_path_held.
-            "team_extend_path_owned": (" An extend named an existing file another partner is still changing in unfinished work. "
-                                       "Nothing was imported, including your private changes to it. Restore that file to "
-                                       "its shared version, then finish within your scope, or request_help with repair_paths "
-                                       "naming it so its owner makes the change."),
             "invalid_team_allocation": (" An allocate must give shares as an object from member id to a whole number from 0 to 100, "
                                         "naming only members listed as available in context, with at least one member left "
                                         "above 0 once the shares it does not mention are kept, and a non-empty reason. Send at "
                                         "most one allocate in a response. Correct it, or leave it out to keep the current split."),
-            "team_write_path_conflict": (" A proposed task writes a path that another task on the board also writes, and "
-                                         "neither depends on the other. Add that existing task to the new task's dependencies, "
-                                         "or choose write_paths no other task writes. When taking files from a task nobody has started, "
-                                         "or from a started task nobody is working on right now, "
-                                         "adjust it in the same response so it no longer lists the moved paths."),
         }.get(error, "")
         diagnostic = (rejection_evidence or {}).get("response_validation") or {}
         for issue in diagnostic.get("commands", []):
@@ -2033,75 +2000,23 @@ class TeamStore:
 
     @staticmethod
     def _scope_extension(tasks, task_id, commands):
-        """Paths this work call's extend commands add to its own task.
+        """Paths this work call's extend commands add to its own task's write_paths.
 
-        Maps each new path to the finished tasks that held it. A path another
-        partner's unfinished task holds still needs coordination, so the reply
-        is refused. A path held by another unfinished task of the same owner
-        simply moves: that partner is here now, so it cannot be working there.
-        So does a path held by a task nobody has taken: nobody has touched it,
-        and it can take the file back with extend once this task is finished.
+        write_paths only tell the board what a task is changing: another
+        task listing the same path, finished or not, takes nothing from
+        either. Two results that change one file are merged when the later one
+        lands.
         """
         own = {path.casefold() for path in json.loads(tasks[task_id]["write_paths_json"])}
-        owner = tasks[task_id]["owner"]
-        added = {}
+        added = []
         for command in commands:
             if command["type"] != "extend":
                 continue
             for path in command["write_paths"]:
-                if path.casefold() in own:
-                    continue
-                holders = [key for key, row in tasks.items() if key != task_id
-                           and path.casefold() in {value.casefold() for value in json.loads(row["write_paths_json"])}]
-                if any(not task_settled(tasks[key]) and not TeamStore._untaken(tasks[key])
-                       and (owner is None or tasks[key]["owner"] != owner) for key in holders):
-                    raise RoomError("team_extend_path_held")
-                own.add(path.casefold())
-                added[path] = [key for key in holders if task_settled(tasks[key])]
+                if path.casefold() not in own:
+                    own.add(path.casefold())
+                    added.append(path)
         return added
-
-    @staticmethod
-    def _untaken(row):
-        """A task nobody has taken yet: no owner, nothing delivered. It holds its files only on paper."""
-        return row["owner"] is None and row["status"] == "open" and row["result_version"] == 0
-
-    @staticmethod
-    def _own_moves(tasks, task_id, paths):
-        """The unfinished tasks that give up these paths to this one, with what each gives up:
-        the same owner's other unfinished tasks, and tasks nobody has taken."""
-        owner, wanted = tasks[task_id]["owner"], {path.casefold() for path in paths}
-        moves = {}
-        for key, row in tasks.items():
-            if key == task_id or task_settled(row) or not (
-                    TeamStore._untaken(row) or (owner is not None and row["owner"] == owner)):
-                continue
-            given = [value for value in json.loads(row["write_paths_json"]) if value.casefold() in wanted]
-            if given:
-                moves[key] = given
-        return moves
-
-    @staticmethod
-    def _ordering_dependencies(tasks, task_id, added):
-        """Finished holders the extended task must list so two writers of a path stay ordered.
-
-        Such a holder is already settled, so this never makes the task wait; it
-        keeps the board's rule that unrelated tasks never share a path.
-        """
-        graph = {key: json.loads(row["dependencies_json"]) for key, row in tasks.items()}
-
-        def reaches(start, target):
-            pending, seen = list(graph.get(start, ())), set()
-            while pending:
-                value = pending.pop()
-                if value == target:
-                    return True
-                if value not in seen and value in graph:
-                    seen.add(value)
-                    pending.extend(graph[value])
-            return False
-
-        return [holder for holder in dict.fromkeys(holder for holders in added.values() for holder in holders)
-                if not reaches(task_id, holder) and not reaches(holder, task_id)]
 
     def validate(self, db, job, commands):
         """Validate without mutations, including task-bound response permissions."""
@@ -2199,7 +2114,7 @@ class TeamStore:
         unstarted = self._unstarted_task_ids(db, job["room_id"], context["run_id"], rows) if mid_run else set()
         idle = self._idle_task_ids(db, job["room_id"], context["run_id"], rows) - unstarted if mid_run else set()
         task_terminal_commands = 0
-        extends = allocated = False
+        allocated = False
         for command in commands:
             if (not isinstance(command, dict) or not isinstance(command.get("type"), str)
                     or command["type"] not in _COMMAND_FIELDS):
@@ -2253,7 +2168,6 @@ class TeamStore:
                 _paths(command["write_paths"], max_length=1024 if room["mode"] in {"project_folder", "native_project"} else 240)
                 if command["write_paths"] and read_only(room["work_mode"], json.loads(room["runtime_settings_json"] or "null")):
                     raise RoomError("team_files_forbidden")
-                extends = True
             elif kind == "allocate":
                 # How the round's work is split is the partners' own call, whoever makes it;
                 # one allocate per response, so a reply never argues with itself.
@@ -2335,12 +2249,6 @@ class TeamStore:
                 raise RoomError("team_plan_adjusted_meanwhile")
         combined.update({key: item["dependencies"] for key, item in adjustments.items()})
         combined.update({item["id"]: item["dependencies"] for item in proposals})
-        extended = self._scope_extension(tasks, context["task_id"], commands) if extends else {}
-        own_moves = self._own_moves(tasks, context["task_id"], extended) if extended else {}
-        if extended:
-            # The task as it will stand once extended must pass the same checks.
-            combined[context["task_id"]] = (combined[context["task_id"]]
-                                            + self._ordering_dependencies(tasks, context["task_id"], extended))
         # Proposed prerequisites and their parent must pass the same DAG check.
         for parent in self._replan_parents(db, job["room_id"], job["id"]):
             if proposals:
@@ -2360,24 +2268,10 @@ class TeamStore:
 
         for task_id in combined:
             visit(task_id)
-        paths = {}
-        task_paths = {key: json.loads(row["write_paths_json"]) for key, row in tasks.items()}
-        task_paths.update({key: item["write_paths"] for key, item in adjustments.items()})
-        task_paths.update({item["id"]: item["write_paths"] for item in proposals})
-        if extended:
-            task_paths[context["task_id"]] = task_paths[context["task_id"]] + list(extended)
-            for key, given in own_moves.items():
-                task_paths[key] = [value for value in task_paths[key] if value not in given]
-
-        def depends_on(task_id, other):
-            return any(value == other or depends_on(value, other) for value in combined[task_id])
-
-        for task_id, values in task_paths.items():
-            for path in values:
-                for other in paths.get(path.casefold(), []):
-                    if not depends_on(task_id, other) and not depends_on(other, task_id):
-                        raise RoomError("team_write_path_conflict")
-                paths.setdefault(path.casefold(), []).append(task_id)
+        # Two tasks may list the same path with no order between them: write_paths
+        # are what the board shows, not a lock. Each partner changes its own
+        # private copy, and the later of two results changing one file is merged
+        # onto the earlier when it lands.
         return True
 
     def _check_proposal(self, db, job, room, tasks, proposals, command):
@@ -2426,8 +2320,6 @@ class TeamStore:
     def schedule_native_repairs(self, db, room_id, parent_id, metadata, text, *, source_job_id):
         """Route explicit existing-file repairs to canonical owners, not helpers."""
         parent = self.task(db, room_id, parent_id)
-        tasks = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=?",
-                           (room_id, parent["run_id"])).fetchall()
         grouped = {}
         parent_paths = set(json.loads(parent["write_paths_json"]))
         members = set(self.store.member_ids_in_transaction(db, room_id))
@@ -2438,21 +2330,9 @@ class TeamStore:
                 grouped.setdefault(file["owner"], []).append(file["path"])
         repairs = []
         for owner, paths in grouped.items():
+            # A repair waits for nothing: other tasks listing the same files are not
+            # ordered against it, since results that change one file are merged.
             dependencies = []
-            for task in tasks:
-                if not set(paths).intersection(json.loads(task["write_paths_json"])):
-                    continue
-                # A repair cannot precede its own unfinished prerequisite.
-                pending = list(json.loads(task["dependencies_json"]))
-                visited = set()
-                while pending:
-                    dependency = pending.pop()
-                    if dependency == parent_id:
-                        raise RoomError("team_write_path_conflict")
-                    if dependency not in visited:
-                        visited.add(dependency)
-                        pending.extend(json.loads(next(item for item in tasks if item["id"] == dependency)["dependencies_json"]))
-                dependencies.append(task["id"])
             task_id = "R" + uuid4().hex[:15]
             db.execute("INSERT INTO shared_tasks(room_id,run_id,id,title,description,acceptance,dependencies_json,"
                        "write_paths_json,capability,status,owner) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -2659,7 +2539,8 @@ class TeamStore:
         self.note_task_attempts(db, room_id, [context["task_id"]], "confined_retry", error)
 
     def finish(self, db, job, commands, *, message, artifact_revision, artifact_digest, artifact_files, error, uncertain,
-               native_repair=None, local_rejection=False, usage=None, confined=False, handoff=False, held_back=False):
+               native_repair=None, local_rejection=False, usage=None, confined=False, handoff=False, held_back=False,
+               merge_conflicts=None):
         room_id, provider = job["room_id"], job["provider"]
         context = self.job_context(db, job["id"])
         if confined:
@@ -2758,24 +2639,18 @@ class TeamStore:
                 task = self.task(db, room_id, command["task_id"])
                 grant_row = db.execute("SELECT claim_grants_json FROM team_jobs WHERE job_id=?", (job["id"],)).fetchone()
                 grants = json.loads(grant_row[0]) if grant_row and grant_row[0] else {}
-                granted_paths = set(grants.get(command["task_id"], {}))
-                paths = {value.casefold() for value in json.loads(task["write_paths_json"])}
-                others = db.execute("SELECT owner,write_paths_json FROM shared_tasks WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id!=? AND owner IS NOT NULL",
-                                    (room_id, task["id"])).fetchall()
-                path_conflict = any(row["owner"] != provider and paths.intersection(
-                    value.casefold() for value in json.loads(row["write_paths_json"])) -
-                    {path.casefold() for path in granted_paths} for row in others)
+                # Another partner's task listing the same paths takes nothing from this claim:
+                # write_paths are what the board shows, and results changing one file are merged.
                 can_resume = (context["job_phase"] == "user" and task["status"] == "blocked"
                               and task["owner"] == provider and task["blocked_reason"] != "capability_unavailable")
-                if can_resume and not path_conflict:
+                if can_resume:
                     changed = db.execute("UPDATE shared_tasks SET status='assigned',blocked_reason=NULL WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?",
                                          (room_id, command["task_id"])).rowcount
                 else:
-                    changed = 0 if path_conflict else db.execute("UPDATE shared_tasks SET owner=?,status='assigned' WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=? "
+                    changed = db.execute("UPDATE shared_tasks SET owner=?,status='assigned' WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=? "
                                          "AND status='open' AND owner IS NULL", (provider, room_id, command["task_id"])).rowcount
                 if not changed:
-                    self.store._event(db, room_id, "warning", sender="system",
-                                      code="team_write_path_conflict" if path_conflict else "team_claim_conflict", task_id=command["task_id"])
+                    self.store._event(db, room_id, "warning", sender="system", code="team_claim_conflict", task_id=command["task_id"])
                 else:
                     if grants.get(command["task_id"]):
                         db.execute("UPDATE shared_tasks SET ownership_grant_json=? WHERE room_id=? AND run_id=? AND id=?",
@@ -2891,6 +2766,9 @@ class TeamStore:
         elif context["job_phase"] == "help":
             db.execute("UPDATE shared_tasks SET status='assigned',help_result=?,help_to=NULL,help_text=NULL "
                        "WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=? AND status='waiting_peer'", (message, room_id, context["task_id"]))
+        elif (context["job_phase"] == "work" and merge_conflicts
+              and not any(command["type"] in {"block", "request_help"} for command in commands)):
+            self._hand_back_merge_conflicts(db, job, context, merge_conflicts)
         elif context["job_phase"] in {"work", "review"} and not any(command["type"] in {"complete", "review", "block", "request_help"} for command in commands):
             if context["job_phase"] == "work" and self._resume_unfinished_work(db, job, context, message, artifact_files):
                 return
@@ -2898,11 +2776,11 @@ class TeamStore:
                        (room_id, context["task_id"]))
 
     def _extend_scope(self, db, job, context, commands):
-        """Add the paths a work call took into its own task, before its result lands.
+        """Add the paths a work call changed or named to its own task's write_paths.
 
-        The import that follows already treats them as this task's paths (the
-        service authorized them for this very submission); here they become
-        part of the task for review, later revisions and every later reply.
+        They only tell the board what this task is changing; another task
+        listing the same paths keeps them. A file another partner wrote last
+        is granted at the bytes this call started from (see make_grant).
         """
         room_id, task_id = job["room_id"], context["task_id"]
         tasks = {row["id"]: dict(row) for row in db.execute(
@@ -2911,30 +2789,15 @@ class TeamStore:
         if not added:
             return
         task = tasks[task_id]
-        ordering = self._ordering_dependencies(tasks, task_id, added)
         grants = json.loads(task["ownership_grant_json"] or "{}")
         row = db.execute("SELECT extension_grants_json FROM team_jobs WHERE job_id=?", (job["id"],)).fetchone()
         grants.update({path: grant for path, grant in json.loads(row[0] or "{}").items() if path in added})
-        db.execute("UPDATE shared_tasks SET write_paths_json=?,dependencies_json=?,ownership_grant_json=? "
+        db.execute("UPDATE shared_tasks SET write_paths_json=?,ownership_grant_json=? "
                    "WHERE room_id=? AND run_id=? AND id=? AND status='working' AND owner=?",
-                   (json.dumps(json.loads(task["write_paths_json"]) + list(added)),
-                    json.dumps(json.loads(task["dependencies_json"]) + ordering),
+                   (json.dumps(json.loads(task["write_paths_json"]) + added),
                     json.dumps(grants) if grants else None, room_id, context["run_id"], task_id, job["provider"]))
-        moves = self._own_moves(tasks, task_id, added)
-        for key, given in moves.items():
-            db.execute("UPDATE shared_tasks SET write_paths_json=? WHERE room_id=? AND run_id=? AND id=?",
-                       (json.dumps([value for value in json.loads(tasks[key]["write_paths_json"]) if value not in given]),
-                        room_id, context["run_id"], key))
         self.store._event(db, room_id, "task_scope_extended", sender=job["provider"], job_id=job["id"],
-                          run_id=context["run_id"], task_id=task_id, title=task["title"], paths=list(added),
-                          taken_from=[{"path": path, "task_ids": holders} for path, holders in added.items() if holders],
-                          dependencies_added=ordering,
-                          **({"moved_from_own_tasks": own} if (own := [{"task_id": key, "paths": given}
-                                                                       for key, given in moves.items()
-                                                                       if not self._untaken(tasks[key])]) else {}),
-                          **({"moved_from_untaken_tasks": untaken} if (untaken := [{"task_id": key, "paths": given}
-                                                                               for key, given in moves.items()
-                                                                               if self._untaken(tasks[key])]) else {}))
+                          run_id=context["run_id"], task_id=task_id, title=task["title"], paths=added)
 
     def _extend_round(self, db, job, context, assessment, added):
         """A wrap-up found the goal unmet and added what it still needs: the same round goes on.
@@ -3624,6 +3487,42 @@ class TeamStore:
                           settled=settled, run_id=run_id, job_id=job[0])
         return True
 
+    def _hand_back_merge_conflicts(self, db, job, context, conflicts):
+        """The task's result met another that changed the same lines: its owner merges them next.
+
+        Like a git merge that stopped on a conflict. Nothing of the result
+        landed; the owner's private copy holds it merged with the shared copy,
+        and each conflicting file holds both sides between git's markers. The
+        task goes back to its owner as its next step; the room keeps running
+        and the user is not asked. The same unresolved files coming back a
+        third time hand the task to the team (_hand_back_repeated).
+        """
+        room_id = job["room_id"]
+        task = self.task(db, room_id, context["task_id"])
+        if task is None:
+            return
+        paths = [item["path"] for item in conflicts]
+        scope = json.dumps([context["run_id"], task["id"], "merge_conflict", task["owner"]])
+        if self.objectives.repeated_without_progress(db, room_id, scope, sorted((item["path"], item["sha256"]) for item in conflicts),
+                include_tasks=False, stop_on_repeat=False,
+                subject={"what": "the task's result met the same unresolved merge conflict again",
+                         "task_id": task["id"], "run_id": context["run_id"]}):
+            self._hand_back_repeated(db, job, context, task["id"], "merge conflict left unresolved in " + ", ".join(paths))
+            return
+        note = ("Your result has not landed yet. While you worked, another partner's result changed the same lines of "
+                + ", ".join(paths) + " in the shared copy; this is a merge conflict, as in git. Everything else of "
+                "yours is already merged with the shared copy in your private copy. Each conflicting text file there "
+                "holds both versions between <<<<<<< " + MERGE_LABELS[0] + " / ======= / >>>>>>> "
+                + MERGE_LABELS[2] + " markers; native_workspace.conflicts gives the full shared, base and "
+                "your versions (incoming_path, baseline_path, yours_path). Combine both partners' intent, remove the "
+                "markers, rerun the checks your task needs, then return complete. To keep your version of a file as "
+                "it is, list it in resolved_conflicts and say why.")
+        db.execute("UPDATE shared_tasks SET status='assigned',help_to=NULL,help_text=NULL,help_result=?,"
+                   "reviewer=NULL,blocked_reason=NULL,block_cause=NULL WHERE room_id=? AND run_id=? AND id=?",
+                   (note, room_id, context["run_id"], task["id"]))
+        self.store._event(db, room_id, "merge_conflict_handed_back", sender="system", job_id=job["id"],
+                          task_id=task["id"], owner=task["owner"], paths=paths, assignment_epoch=task["assignment_epoch"])
+
     def _resume_unfinished_work(self, db, job, context, message, artifact_files):
         """Hand a progress-only work reply back to its owner instead of blocking.
 
@@ -4103,16 +4002,6 @@ class TeamStore:
         self.store._event(db, room_id, "queued_work_offered", sender="system", provider=provider, tasks=ids, run_id=run_id)
         return True
 
-    def _unfinished_holders(self, db, room_id):
-        """Case-folded path -> partners whose unfinished task in this run lists it."""
-        holders = {}
-        for row in db.execute("SELECT owner,write_paths_json FROM shared_tasks WHERE room_id=? "
-                              "AND run_id=(SELECT current_run_id FROM teams WHERE room_id=?) AND owner IS NOT NULL "
-                              "AND status NOT IN ('accepted','self_checked','withdrawn','cancelled')", (room_id, room_id)):
-            for path in json.loads(row["write_paths_json"]):
-                holders.setdefault(path.casefold(), set()).add(row["owner"])
-        return holders
-
     def _held_back(self, db, room_id, *, strict=False):
         """Members who take pool work only when nobody else could.
 
@@ -4144,28 +4033,22 @@ class TeamStore:
         """(able, can_take): who could ever do a pool task, and who may take it now, busy or not.
 
         able: the member has the capability and a role that builds (when
-        anyone in the room builds). can_take adds two rules: no other partner
-        may hold one of its files in unfinished work (the plan's path check
-        already forbids that; this is a guard against two editors at once),
-        and a member held back (see _held_back) takes it only when no one else could.
-        A file another partner wrote and is done with moves to the taker by
-        grant when its work call starts.
+        anyone in the room builds). can_take adds one rule: a member held back
+        (see _held_back) takes it only when no one else could. Files the task
+        lists that another partner's unfinished task lists too keep nobody from
+        taking it: each works in its own private copy, and the later result to
+        land is merged onto the earlier.
         """
         abilities = self._abilities(db, room_id)
         builders = [member for member in members if roles.can(abilities, member, "work")]
-        holders = self._unfinished_holders(db, room_id)
         reserved = self._held_back(db, room_id)
 
         def able(task, member):
             return task["capability"] in self.store.task_capabilities(member) and (member in builders or not builders)
 
-        def fits(task, member):
-            held = set().union(*(holders.get(path.casefold(), set()) for path in json.loads(task["write_paths_json"])))
-            return able(task, member) and held <= {member}
-
         def can_take(task, member):
-            return fits(task, member) and (member not in reserved
-                                            or all(other in reserved for other in members if fits(task, other)))
+            return able(task, member) and (member not in reserved
+                                           or all(other in reserved for other in members if able(task, other)))
         return able, can_take
 
     def _take_from_pool(self, db, room_id, members):
@@ -4242,10 +4125,8 @@ class TeamStore:
                 room[member] = (limit, busy.get(member, 0))
         return room
 
-    def _lane_for(self, db, room_id, partner, task, by_id, limit, holder=None):
-        """A session of this partner that is free to take the task: one it already has, else a new one.
-
-        holder: the only session that may take it, because its unfinished work holds one of the task's files."""
+    def _lane_for(self, db, room_id, partner, task, by_id, limit):
+        """A session of this partner that is free to take the task: one it already has, else a new one."""
         existing = [row[0] for row in db.execute("SELECT provider FROM members WHERE room_id=? ORDER BY rowid", (room_id,))
                     if is_lane(row[0]) and partner_of(row[0]) == partner]
         free = [lane for lane in existing if self.objectives.session_available(db, room_id, lane)
@@ -4253,8 +4134,6 @@ class TeamStore:
         # The session that did a step before this one keeps the chain's context.
         chained = [lane for lane in free if any(by_id[value]["owner"] == lane
                                                 for value in json.loads(task["dependencies_json"]) if value in by_id)]
-        if holder is not None:
-            return (holder, holder in chained) if holder in free else (None, False)
         if chained or free:
             return (chained or free)[0], bool(chained)
         for number in range(2, limit + 1):
@@ -4329,26 +4208,19 @@ class TeamStore:
                       (room_id,)).fetchone():
             return False
         able, _ = self._pool_takers(db, room_id, members)
-        holders = self._unfinished_holders(db, room_id)
         capacity = self.store.account_capacity()
         changed = False
         for task in ready:
             if not calls_available(self._remaining(db, room_id)):
                 break
-            # Two sessions never write one file: a file some unfinished task holds goes only to the session holding it.
-            held = set().union(*(holders.get(path.casefold(), set()) for path in json.loads(task["write_paths_json"])))
-            if len(held) > 1 or held and not is_lane(next(iter(held))):
-                continue
-            holder = next(iter(held), None)
             room = self._parallel_room(db, room_id, members)
             def left(member):
                 # Room left per session it would then run; a partner whose quota is not known comes after
                 # those that are, and among such partners the one running fewest sessions goes first.
                 percent = (capacity.get(member) or {}).get("left_percent")
                 return (percent is None, -(percent or 0) / (room[member][1] + 1), room[member][1], members.index(member))
-            for partner in sorted((member for member in room if able(task, member)
-                                   and (holder is None or partner_of(holder) == member)), key=left):
-                lane, chained = self._lane_for(db, room_id, partner, task, by_id, room[partner][0], holder)
+            for partner in sorted((member for member in room if able(task, member)), key=left):
+                lane, chained = self._lane_for(db, room_id, partner, task, by_id, room[partner][0])
                 if lane is not None and self._take(db, room_id, task, lane, chained=chained):
                     changed = True
                     break

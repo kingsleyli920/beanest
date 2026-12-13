@@ -11,18 +11,18 @@ NATIVE_RECOVERY_ERRORS = frozenset({
 # Mistakes in the reply itself: a command for a task, phase or role this call
 # does not hold, a proposal outside planning, a wrong help target, files from
 # a non-work call, JSON file bodies from a native call, an unavailable
-# capability, a proposal writing another task's path without depending on it,
-# a mid-run plan change made from a board another partner adjusted meanwhile,
-# an extend naming a path another unfinished task holds or another active
-# partner owns, an allocate that names nobody in the room or leaves everyone with
+# capability, a mid-run plan change made from a board another partner adjusted
+# meanwhile, an allocate that names nobody in the room or leaves everyone with
 # nothing. Nothing was applied, so the caller corrects its reply instead of the whole
-# objective stopping. State conflicts (reassignment, changed results, scope
-# trespass) stay terminal.
+# objective stopping. State conflicts (reassignment, changed results) stay terminal.
+# Files another task lists are no mistake: write_paths only show the board who is
+# changing what, and results changing one file are merged. The codes that refused
+# them (team_write_path_conflict, team_extend_path_held, team_extend_path_owned) are
+# raised no more; only old room histories still show them (room_ui keeps their words).
 REPLY_MISTAKES = frozenset({
     "team_task_permission", "team_plan_locked", "invalid_target", "team_files_forbidden",
-    "team_capability_unavailable", "native_json_files_forbidden", "team_write_path_conflict",
-    "team_plan_adjusted_meanwhile", "team_extend_path_held", "team_extend_path_owned",
-    "invalid_team_allocation",
+    "team_capability_unavailable", "native_json_files_forbidden",
+    "team_plan_adjusted_meanwhile", "invalid_team_allocation",
     # A checkpoint whose own fields do not fit its decision (continue without a next goal,
     # a question missing, more than the one checkpoint command): a slip in the reply, and
     # stopping the goal for it only makes the same partner repeat it on the next continue.
