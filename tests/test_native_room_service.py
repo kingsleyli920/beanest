@@ -17,7 +17,7 @@ from local_agent_coordinator.native_workspace import NativeWorkspaceError
 from local_agent_coordinator.room_response_schema import command_shape
 from test_team_store import proposal
 from test_folder_service import FolderProvider, response
-from wait_support import within
+from wait_support import poll_async, within
 
 
 def cached_partners(service, availability):
@@ -58,6 +58,21 @@ class NativeTransport:
         return {"session_id": session_id or str(uuid4()), "status": "completed", "usage": None,
                 "events": [activity], "cleanup_confirmed": True, "native_execution": observation,
                 "text": json.dumps(value), **(self.failure or {})}
+
+
+async def only_call_running(service, job_id):
+    """Wait until no other call of this job's room is queued or running.
+
+    NativeTransport.failure ends every call that returns while it is set. Work
+    starts on the author's list while another partner may still be planning, so
+    a failure injected into a work call must wait for that call, or it ends it
+    too. The host would then also confine the work call's failure (another call
+    was running) instead of stopping on it."""
+    def running():
+        with service.store._connection() as db:
+            return db.execute("SELECT 1 FROM jobs WHERE room_id=(SELECT room_id FROM jobs WHERE id=?) AND id<>? "
+                              "AND status IN ('queued','working') LIMIT 1", (job_id, job_id)).fetchone() is not None
+    await poll_async(running, lambda value: not value)
 
 
 def native_reply(context, commands=(), *, unchanged=(), resolved=()):
@@ -1116,7 +1131,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         planned_owners(self.service)  # the recovery cases below rely on who claimed what while planning
         original = self.handler
         paths = ["runner.py", "runner.txt", "pilot.py"] if new_files else ["main.py", "notes.md"]
-        def handler(agent, context, cwd):
+        async def handler(agent, context, cwd):
             phase = context["job"]["job_phase"]
             if new_files and phase in {"plan", "coordinate"}:
                 commands = []
@@ -1128,6 +1143,8 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
             if phase == "work":
                 for path in paths if new_files else ["main.py"]:
                     (cwd / path).write_text("VALUE = 2\n")
+                # The other partner may still be planning (claude's claim pins T1 at once).
+                await only_call_running(self.service, context["job"]["id"])
                 self.fake.failure = {"status": "failed", "failure_code": failure_code, "native_execution": {
                     "permission": "full_access", "tool_calls": 1, "tool_results": 1, "cleanup_confirmed": True,
                     "side_effects_possible": True, "exit_code": 1, "duration_seconds": 0.01}}
@@ -1145,6 +1162,8 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         self.fake.failure = None
         before = await self.service.read_room(created["room"]["id"])
         self.assertEqual(before["team"]["stop_reason"], "native_side_effects_unconfirmed" if failure_code == "subscription_limit_reached" else failure_code)
+        # The injected failure ended T1's first work call and nothing else.
+        self.assertEqual([(job["kind"], job["status"]) for job in before["jobs"] if job["error"]], [("team_work", "unknown")])
         self.assertEqual(before["current_run"]["native_recovery_kind"], "partial_work")
         self.assertTrue(before["current_run"]["can_recover_native"])
         self.assertEqual(self.service._project(created["room"]["id"]).snapshot()["revision"], 1)
@@ -2217,9 +2236,11 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_quota_after_actual_private_write_preserves_tree_and_does_not_blindly_replay(self):
         original = self.fake.handler
-        def handler(agent, context, cwd):
+        async def handler(agent, context, cwd):
             value = original(agent, context, cwd)
             if context["job"]["job_phase"] == "work":
+                # Work starts on the author's list; the other partner may still be planning.
+                await only_call_running(self.service, context["job"]["id"])
                 self.fake.failure = {"status": "failed", "failure_code": "subscription_limit_reached"}
             return value
         self.fake.handler = handler
@@ -2227,6 +2248,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
         self.assertEqual(result["team"]["stop_reason"], "native_side_effects_unconfirmed")
+        self.assertEqual([job["kind"] for job in result["jobs"] if job["error"]], ["team_work"], "the work call alone failed")
         self.assertEqual(len([call for call in self.fake.calls if call["context"]["job"]["job_phase"] == "work"]), 1)
         tree = next(call["cwd"] for call in self.fake.calls if call["context"]["job"]["job_phase"] == "work")
         self.assertEqual((tree / "main.py").read_text(), "VALUE = 2\n")
