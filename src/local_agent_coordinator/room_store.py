@@ -984,18 +984,59 @@ class RoomStore:
                     return True
         return False
 
+    @staticmethod
+    def _retained_records(db, room_id, provider, excluding_task=None, *, held_only=False):
+        """(task row, event) for each record of a task's unpublished edits kept in provider's private copy, oldest first.
+
+        held_only: only a refused reply's edits (and the host's later merges of them) whose task is blocked."""
+        kinds = ("'native_submission_rejected','held_work_merged'" if held_only
+                 else "'partner_handoff_ready','native_submission_rejected','held_work_merged'")
+        statuses = "('blocked')" if held_only else "('assigned','working','waiting_peer','blocked')"
+        return [(row, json.loads(row["value_json"])) for row in db.execute(
+            "SELECT t.id,t.run_id,t.assignment_epoch,t.result_version,e.value_json FROM events e JOIN shared_tasks t "
+            "ON t.room_id=e.room_id AND t.run_id=json_extract(e.value_json,'$.run_id') AND t.id=json_extract(e.value_json,'$.task_id') "
+            "WHERE e.room_id=? AND t.run_id=(SELECT current_run_id FROM teams WHERE room_id=e.room_id) "
+            "AND t.owner=? AND t.id IS NOT ? AND t.assignment_epoch=json_extract(e.value_json,'$.assignment_epoch') "
+            "AND t.result_version=json_extract(e.value_json,'$.result_version') "
+            "AND t.status IN " + statuses + " AND json_extract(e.value_json,'$.kind') IN (" + kinds + ") ORDER BY e.seq",
+            (room_id, provider, excluding_task))]
+
     def partner_retained_files(self, room_id, provider, excluding_task=None):
         with self._connection() as db:
             files = {}
-            for row in db.execute("SELECT e.value_json FROM events e JOIN shared_tasks t ON t.room_id=e.room_id "
-                "AND t.run_id=json_extract(e.value_json,'$.run_id') AND t.id=json_extract(e.value_json,'$.task_id') "
-                "WHERE e.room_id=? AND t.run_id=(SELECT current_run_id FROM teams WHERE room_id=e.room_id) "
-                "AND t.owner=? AND t.id IS NOT ? AND t.assignment_epoch=json_extract(e.value_json,'$.assignment_epoch') "
-                "AND t.result_version=json_extract(e.value_json,'$.result_version') "
-                "AND t.status IN ('assigned','working','waiting_peer','blocked') "
-                "AND json_extract(e.value_json,'$.kind') IN ('partner_handoff_ready','native_submission_rejected') ORDER BY e.seq", (room_id, provider, excluding_task)):
-                files.update({file["path"]: file for file in json.loads(row[0])["observation"]["files"]})
+            for _, event in self._retained_records(db, room_id, provider, excluding_task):
+                files.update({file["path"]: file for file in event["observation"]["files"]})
             return files
+
+    def held_retained_work(self, room_id, provider, excluding_task=None):
+        """A held-back task's edits a refused reply left in provider's private copy, per blocked task.
+
+        [{task_id, run_id, assignment_epoch, result_version, source_job_id, files: {path: file}}], where
+        source_job_id is the refused call's. The latest record of a file wins: the host records
+        again what it wrote when a newer shared version met the file (record_held_work_merged)."""
+        with self._connection() as db:
+            held = {}
+            for task, event in self._retained_records(db, room_id, provider, excluding_task, held_only=True):
+                entry = held.setdefault(task["id"], {
+                    "task_id": task["id"], "run_id": task["run_id"], "assignment_epoch": task["assignment_epoch"],
+                    "result_version": task["result_version"], "source_job_id": None, "files": {}})
+                entry["source_job_id"] = event.get("source_job_id", event.get("job_id"))
+                entry["files"].update({file["path"]: file for file in event["observation"]["files"]})
+            return list(held.values())
+
+    def record_held_work_merged(self, job_id, work):
+        """What a held-back task's kept files now hold after this call's start met them with a newer
+        shared version: the host merged them, as git merges, and records the bytes it wrote."""
+        with self._connection(write=True) as db:
+            job = db.execute("SELECT room_id,status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None or job["status"] != "working":
+                raise RoomError("team_context_changed")
+            for item in work:
+                self._event(db, job["room_id"], "held_work_merged", sender="system", job_id=job_id,
+                            run_id=item["run_id"], task_id=item["task_id"], assignment_epoch=item["assignment_epoch"],
+                            result_version=item["result_version"], source_job_id=item["source_job_id"],
+                            observation={"files": item["files"]}, conflict_paths=item["conflict_paths"],
+                            canonical_imported=False)
 
     @staticmethod
     def partner_receiver_reservation(db, room_id, provider):

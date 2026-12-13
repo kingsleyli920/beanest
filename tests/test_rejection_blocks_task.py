@@ -10,6 +10,7 @@ Fictional project, real SQLite and the real job loop; only the native transport
 is synthetic (see test_task_pool).
 """
 import asyncio
+import hashlib
 from unittest.mock import patch
 
 from local_agent_coordinator import room_service
@@ -140,10 +141,13 @@ class RejectionBlocksTask(confined.ConfinedCallFailure):
         self.assertEqual([(item["path"], item.get("markers")) for item in resumed["native_workspace"]["conflicts"]],
                          [("T1.py", True)])
 
-    async def test_a_held_file_keeps_its_exact_bytes_when_a_newer_shared_copy_meets_it(self):
-        # Catches the start-of-call merge reaching a file the host holds for its audit of exact bytes:
-        # T1's refused edits are kept as recorded while codex's T3 lands on the same file, and claude's
-        # next call (T3's review) must find its copy as recorded, not rewritten with git's markers.
+    async def test_a_held_file_meets_a_newer_shared_copy_through_the_merge_and_the_host_records_it(self):
+        # T1's refused edits are kept while codex's T3 lands on the same file, and claude's next call
+        # (T3's review: nobody else can) starts from it. Catches the kept file being frozen there: it then
+        # matched neither T3's result nor the host's record and the room stopped
+        # (native_recovery_unpublished_changes). It is merged instead; both wrote the whole file, so git's
+        # markers hold both sides, claude's own bytes stay whole under yours_path, and the host's record
+        # follows what it wrote. (test_held_work_review covers who reviews and the merge in full.)
         self.plan = [plan("T1"), plan("T2"), plan("T3", paths=["T1.py"])]
         original = self.service._validate_team_result
 
@@ -160,13 +164,20 @@ class RejectionBlocksTask(confined.ConfinedCallFailure):
         await self.settle()
         self.assertEqual(sorted(self.works[:3]), [("claude", "T1"), ("claude", "T1"), ("codex", "T2")])  # in either order
         self.assertEqual(self.works[3:], [("codex", "T3")])
-        self.assertEqual(list(self.service.store.partner_retained_files(self.room_id, "claude")), ["T1.py"])
-        private = pool.Path(self.service.store.native_workspace(self.room_id, "claude")["project"])
-        self.assertEqual((private / "T1.py").read_text(), "# T1 by claude\n")
         state = await self.state()
+        self.assertEqual(self.kinds(state, "objective_stopped"), [], state["team"])
+        self.assertEqual({task["id"]: task["status"] for task in state["team"]["tasks"]},
+                         {"T1": "blocked", "T2": "accepted", "T3": "accepted"})
         self.assertEqual(self.service._project(self.room_id).files_for_paths(["T1.py"])[0]["content"], "# T3 by codex\n")
-        self.assertEqual([(item["path"], item.get("markers")) for item in self.service.store.native_workspace(
-            self.room_id, "claude")["conflicts"]], [("T1.py", None)], state["team"])
+        workspace = self.service.store.native_workspace(self.room_id, "claude")
+        private = (pool.Path(workspace["project"]) / "T1.py").read_bytes()
+        self.assertEqual(private, b"<<<<<<< your private copy\n# T1 by claude\n=======\n"
+                                  b"# T3 by codex\n>>>>>>> shared copy (merged first)\n")
+        self.assertEqual([(item["path"], item.get("markers")) for item in workspace["conflicts"]], [("T1.py", True)])
+        self.assertEqual(pool.Path(workspace["conflicts"][0]["yours_path"]).read_text(), "# T1 by claude\n")
+        kept = self.service.store.partner_retained_files(self.room_id, "claude")
+        self.assertEqual(list(kept), ["T1.py"])
+        self.assertEqual(kept["T1.py"]["sha256"], hashlib.sha256(private).hexdigest())
 
     async def test_a_refused_reply_that_changed_files_outside_its_task_still_stops_the_room(self):
         # Catches the narrower block reaching a call whose effects reach past its own task.
