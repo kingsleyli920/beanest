@@ -867,7 +867,7 @@ def _merge_text_form(raw):
     return None if any(ord(char) < 32 and char not in "\r\n\t" for char in content) else content
 
 
-def merge_text(base, ours, theirs):
+def merge_text(base, ours, theirs, labels=MERGE_LABELS):
     """Three-way merge of exact bytes, the way `git merge-file` merges a file.
 
     Returns (merged bytes, clean). base None means neither side had the file
@@ -886,8 +886,8 @@ def merge_text(base, ours, theirs):
             target = Path(folder) / label
             target.write_bytes(raw)
             names.append(str(target))
-        process = subprocess.run(["git", "merge-file", "-p", "-L", MERGE_LABELS[0], "-L", MERGE_LABELS[1],
-                                  "-L", MERGE_LABELS[2], *names], env=environment, capture_output=True, timeout=60)
+        process = subprocess.run(["git", "merge-file", "-p", "-L", labels[0], "-L", labels[1],
+                                  "-L", labels[2], *names], env=environment, capture_output=True, timeout=60)
     # The exit status is the number of conflicts; a failure is negative (255 here).
     if not 0 <= process.returncode < 128:
         raise NativeWorkspaceError("native_merge_failed")

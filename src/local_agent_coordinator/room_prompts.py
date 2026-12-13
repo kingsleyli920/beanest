@@ -98,7 +98,7 @@ EXTEND_INSTRUCTION = (
     "rest of it and reviewed with it. Any file may be changed, also one another task lists, finished or not. When another "
     "result changed the same file before yours lands, the host merges the two as git does: changes at different places "
     "merge by themselves, and changes to the same lines come back to you as your task's next step, a merge conflict to "
-    "settle in your private copy. ")
+    "settle; the task's note says where both versions are. ")
 
 
 ALLOCATE_INSTRUCTION = (
@@ -838,12 +838,14 @@ class RoomPromptMixin:
                 "old_text and new_text must differ; no change should use edits:null and files:[]. "
                 "Use literal text, never regex/diff syntax. "
                 "Multiple edits use the same original snapshot and must not overlap; no sequential matching. "
-                "Only a work job may change files: its task.write_paths plus files its extend adds, whichever other task lists them; a file another partner wrote is handed to your task by the host. "
+                "Only a work job may change files: a file it sends outside its task.write_paths joins its task, as its extend would add it, whichever other task lists it; a file another partner wrote is handed to your task by the host. "
                 "All plan/coordinate/review/help/user jobs must return files:[] and edits:null or []; "
                 "they never write a peer's file. "
                 "A work response may submit an intermediate artifact with request_help, then consume help_result "
                 "when resumed. complete must reference concrete delivered work and all declared paths must exist. "
-                "Different files can safely merge at the coordinator; a changed same file is refused, never retried. "
+                "If another result changed a file you send since proposal_base_revision, the host merges the two as git does: "
+                "changes at different places land together; changes to the same lines land nothing of your reply and come back "
+                "as your task's next step with both versions. "
                 "Review the exact task result_version/result_revision/result_files, not a version guessed in prose. "
                 "current_project_files.source_bytes and current_project_size are host-measured UTF-8 sizes "
                 "of proposal_base_revision, including source_bytes_by_owner grouped by actual owner; they are "

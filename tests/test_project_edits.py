@@ -185,9 +185,6 @@ class TeamEditPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(event["kind"] == "artifact_pending" and event.get("run_id") == final["current_run"]["id"]
                              for event in final["events"]))
 
-    async def test_cross_owner_task_scope_is_rejected_before_publish(self):
-        await self.rejected_edit(lambda context: self.edited_reply(context, path="checks.py"), "team_scope_conflict")
-
     async def test_reconstructed_whole_file_secret_is_checked_across_edit_boundary(self):
         self.scenario(1).contents["main"] = "# " + "sk" + "-short\n"
         created = await self.service.create_room("Secret boundary", "all", str(uuid4()), collaboration=True, mode="python_artifacts")
