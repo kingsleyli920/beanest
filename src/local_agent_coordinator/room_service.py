@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import hashlib
 import inspect
 import json
@@ -24,7 +23,7 @@ from . import job_progress, native_adapters, native_workspace
 from . import room_projection, room_media, git_status, code_delivery
 from .agent_registry import AgentRegistry, bean_styles, bounded_session_id, default_registry, safe_agent_id, safe_member_id
 from .execution_policy import seconds_available, deadline_reached, task_settled
-from .stop_policy import continues_after_recovery_audit, continues_automatically, host_block_recoverable
+from .stop_policy import BY_HOST, continues_after_recovery_audit, continues_automatically, host_block_recoverable
 from .room_store import PROJECT_MODES, WORK_MODES, MAX_INSPECTION_CONTEXT_BYTES, NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, RoomError, RoomStore, checked_id, checked_text, checked_message, checked_target, checked_lifecycle_action
 from .project_workspace import ProjectWorkspace, ProjectWorkspaceError, project_digest
 from .project_catalog import ProjectCatalog, ProjectCatalogError
@@ -208,7 +207,7 @@ _ACTION_AUDIT_SECONDS = 60
 _USER_NAMED_SECONDS = 120
 # Set while the host continues a room by itself (an automatic continue, a
 # quota wait ending). What only the user's own word may do checks it.
-_BY_HOST = contextvars.ContextVar("beanest_by_host", default=False)
+_BY_HOST = BY_HOST
 # A display read is reused only when computing it took at least this long, so a
 # short room always reads afresh; then for ten times what it took, within these
 # bounds, so that reading one room costs the shared loop about a tenth of its time.

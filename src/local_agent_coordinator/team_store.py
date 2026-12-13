@@ -33,7 +33,7 @@ _OUTSIDE_WAIT_NOTE = ("Host: this task was waiting for a condition outside this 
                       "external_dependency and say only what is still missing; do not repeat work already done. "
                       "Your earlier report: ")
 _REPLAN_CAUSES_SQL = "(" + ",".join("'" + cause + "'" for cause in sorted(PARTNER_BLOCK_CAUSES)) + ")"
-from .stop_policy import KEEP_SCENE, OWN_RECOVERY, TASK_AUTO_ATTEMPTS, USER_STOPS, continues_automatically
+from .stop_policy import BY_HOST, KEEP_SCENE, OWN_RECOVERY, TASK_AUTO_ATTEMPTS, USER_STOPS, continues_automatically
 from .native_outcome import (CALL_DIED, CONFINED_CALL_LIMIT, CONFINED_CALL_PHASES, FORMAT_ERRORS, NATIVE_METADATA_ERROR,
                              NATIVE_PREFLIGHT_FAILED, REPLY_MISTAKES)
 from . import parallel_sessions, roles, workload
@@ -646,8 +646,11 @@ class TeamStore:
                                       help_result=_OUTSIDE_WAIT_NOTE + (task["blocked_reason"] or "")[:_OUTSIDE_WAIT_REPORT_CHARACTERS])
                         looked_again.append(task["id"])
                 elif task["status"] == "blocked" and task["block_cause"] in PARTNER_BLOCK_CAUSES:
-                    # Continuing asks a partner to look at it again, not the user.
-                    values["internal_replan_revision"] = -1 if autonomous else None
+                    # Continuing asks a partner to look at it again, not the user. A task the host already
+                    # tried as often as it will keeps waiting for the user through every round the host
+                    # opens by itself (as in resume_recoverable_block); the user's own continue is one more try.
+                    spent = BY_HOST.get() and self.task_attempts_spent(db, room_id, task["id"])
+                    values["internal_replan_revision"] = -1 if autonomous and not spent else None
             columns = list(values)
             db.execute("INSERT INTO shared_tasks(" + ",".join(columns) + ") VALUES (" +
                        ",".join("?" for _ in columns) + ")", [values[key] for key in columns])
