@@ -20,6 +20,11 @@ class NativeDiagnosticReviewGateTests(unittest.TestCase):
 
     def failed(self):
         snapshot = self.settled(self.create()["room"]["id"])
+        # The only failure is codex's review of claude's T2, and it stopped the room with its outcome unknown.
+        self.assertEqual(sorted((job["provider"], job["status"], job["error"]) for job in snapshot["jobs"]),
+                         [("claude", "completed", None)] * 3 + [("codex", "completed", None)] * 2
+                         + [("codex", "unknown", "unknown_provider_error")])
+        self.assertEqual(snapshot["team"]["stop_reason"], "unknown_provider_error")
         self.assertTrue(snapshot["current_run"]["can_recover_native"])
         candidate = self.service.store.native_review_recovery_candidate(self.room_id)
         self.assertIsNotNone(candidate)

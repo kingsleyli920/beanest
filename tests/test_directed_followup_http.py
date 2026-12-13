@@ -131,7 +131,11 @@ class DirectedFollowupHTTPTests(unittest.TestCase):
     def bootstrap_running(self):
         self.hold_original = True
         self.create()
-        return self.wait(lambda _: self.old_work_started.is_set())
+        # Work starts on the author's list while claude may still be planning. A message to a
+        # partner busy with a call is read in its next call rather than sent as a call of its
+        # own, so the running room is the one whose old work runs and claude is free.
+        return self.wait(lambda value: self.old_work_started.is_set() and not any(
+            job["provider"] == "claude" and job["status"] in {"queued", "working"} for job in value["jobs"]))
 
     def bootstrap_protocol_unknown(self, *, retained_work=False):
         """Real fake-CLI failure and a real host-cancelled, owned peer call."""

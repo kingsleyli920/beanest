@@ -17,7 +17,8 @@ from local_agent_coordinator import room_service
 from local_agent_coordinator.room_service import RoomError
 import test_native_room_service as native
 from test_native_room_service import native_reply
-from wait_support import within
+from test_native_unconfirmed_restart import until_alone
+from wait_support import poll_async, within
 
 QUESTION = "Codex, why does the value change?"
 ANSWER = "The task asks for the new value."
@@ -74,6 +75,8 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
                     result["session_id"] = None
             elif phase == "work" and self.crash_work and not context.get("native_partial_inspection"):
                 self.crash_work -= 1
+                # A crash while the other partner still plans is held back to its task and retried.
+                await until_alone(self.service, context["job"]["id"])
                 result.update(status="failed", failure_code="cli_nonzero_exit", text="", native_execution={
                     **result["native_execution"], "exit_code": 1})
             return result
@@ -134,7 +137,7 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         self.kill_replies, self.hold_work = 1, asyncio.Event()
         created = await self.create(permission="workspace_write")
         room_id = created["room"]["id"]
-        await within(self.work_started.wait(), 5)
+        await self.held_with_codex_free(room_id)
         state = await self.service.read_room(room_id)
         await self.service.send_message(room_id, QUESTION, "codex", str(uuid4()), intent="continue", binding=self.binding(state))
         await within(self._first_reply_killed(), 5)
@@ -161,7 +164,7 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         self.kill_code = "cli_nonzero_exit"
         created = await self.create(permission="workspace_write")
         room_id = created["room"]["id"]
-        await within(self.work_started.wait(), 5)
+        await self.held_with_codex_free(room_id)
         state = await self.service.read_room(room_id)
         await self.service.send_message(room_id, QUESTION, "codex", str(uuid4()), intent="continue", binding=self.binding(state))
         await within(self._first_reply_killed(), 5)
@@ -184,7 +187,7 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         self.kill_replies, self.hold_work, self.held_edit = 1, asyncio.Event(), True
         created = await self.create(permission="workspace_write")
         room_id = created["room"]["id"]
-        await within(self.work_started.wait(), 5)
+        await self.held_with_codex_free(room_id)
         state = await self.service.read_room(room_id)
         await self.service.send_message(room_id, QUESTION, "codex", str(uuid4()), intent="continue", binding=self.binding(state))
         await within(self._first_reply_killed(), 5)
@@ -208,7 +211,7 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         self.kill_replies, self.hold_work, self.hold_phase = 1, asyncio.Event(), "checkpoint"
         created = await self.create(permission="workspace_write")
         room_id = created["room"]["id"]
-        await within(self.work_started.wait(), 5)
+        await self.held_with_codex_free(room_id)
         state = await self.service.read_room(room_id)
         await self.service.send_message(room_id, QUESTION, "codex", str(uuid4()), intent="continue", binding=self.binding(state))
         await within(self._first_reply_killed(), 5)
@@ -250,6 +253,18 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(abandoned), 1)
         self.assertEqual(len(abandoned[0]["unverified_job_ids"]), 1)
 
+    async def held_with_codex_free(self, room_id):
+        """The held call has started and codex has no call queued or running.
+
+        Work starts on the author's list while codex may still be planning. A
+        message to a partner busy with a call is not sent as a call of its own
+        (it is read in that partner's next call), so a question to codex is
+        asked once codex is free to answer it.
+        """
+        await within(self.work_started.wait(), 5)
+        await poll_async(lambda: any(job["provider"] == "codex" and job["status"] in {"queued", "working"}
+                                     for job in self.service.store.snapshot(room_id)["jobs"]), lambda busy: not busy)
+
     async def _first_reply_killed(self):
         while not any(call["context"]["job"]["job_phase"] == "user" for call in self.fake.calls):
             await asyncio.sleep(0.01)
@@ -259,7 +274,7 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         self.kill_replies, self.hold_work = 2, asyncio.Event()
         created = await self.create(permission="workspace_write")
         room_id = created["room"]["id"]
-        await within(self.work_started.wait(), 5)
+        await self.held_with_codex_free(room_id)
         state = await self.service.read_room(room_id)
         await self.service.send_message(room_id, QUESTION, "codex", str(uuid4()), intent="continue", binding=self.binding(state))
         await within(self._first_reply_killed(), 5)
@@ -276,7 +291,7 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         # corrected reply already answered it.
         self.hold_work = asyncio.Event()
         room_id = (await self.create(permission="workspace_write"))["room"]["id"]
-        await within(self.work_started.wait(), 5)  # The objective runs; codex is idle and could take a call.
+        await self.held_with_codex_free(room_id)  # The objective runs; codex is idle and could take a call.
         store = self.service.store
         def user_call(db, run_id, text, status="cancelled", correction_of=None):
             job_id = str(uuid4())
