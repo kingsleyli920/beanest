@@ -9,6 +9,7 @@ from uuid import uuid4
 import test_long_team_result_http as http
 import test_native_room_service as native
 from test_team_store import proposal
+from wait_support import poll_async
 
 
 class PartialRecoveryQuotaHTTPTests(unittest.TestCase):
@@ -47,6 +48,12 @@ class PartialRecoveryQuotaHTTPTests(unittest.TestCase):
                 if getattr(self, "fail_first", False):
                     self.assertEqual(task["id"], "T1")
                     (cwd / "main.py").write_text("VALUE = 2\n")
+                    # Work starts on the author's list while the other partner may still be
+                    # planning. Fail only once no other call is running: otherwise the host
+                    # confines this failure and retries T1, and the shared failure below
+                    # would also end that other call, so the room stops for a second
+                    # failure and leaves no unknown work outcome to inspect.
+                    await poll_async(lambda: self.others_running(context["job"]["id"]), lambda running: not running)
                     self.native.failure = {"status": "failed", "failure_code": "cli_nonzero_exit", "native_execution": {
                         "permission": "full_access", "tool_calls": 1, "tool_results": 1, "cleanup_confirmed": True,
                         "side_effects_possible": True, "exit_code": 1, "duration_seconds": 0.01}}
@@ -64,6 +71,11 @@ class PartialRecoveryQuotaHTTPTests(unittest.TestCase):
             return http.LongTeamResultHTTPTests.handler(self, agent, context, cwd)
         return reply()
 
+    def others_running(self, job_id):
+        with self.service.store._connection() as db:
+            return db.execute("SELECT 1 FROM jobs WHERE room_id=(SELECT room_id FROM jobs WHERE id=?) AND id<>? "
+                              "AND status IN ('queued','working') LIMIT 1", (job_id, job_id)).fetchone() is not None
+
     def create_partial_failure(self):
         (self.source / "main.py").write_text("VALUE = 1\n")
         self.fail_first = True
@@ -76,6 +88,9 @@ class PartialRecoveryQuotaHTTPTests(unittest.TestCase):
         self.assertEqual(code, 200, created)
         before = self.settled(created["room"]["id"])
         self.fail_first, self.native.failure = False, None
+        # The only failure is T1's first work call, and it stopped the room with its outcome unknown.
+        self.assertEqual(sorted((job["provider"], job["status"], job["error"]) for job in before["jobs"]),
+                         [("claude", "completed", None), ("codex", "completed", None), ("codex", "unknown", "cli_nonzero_exit")])
         self.assertEqual(before["team"]["stop_reason"], "cli_nonzero_exit")
         self.assertTrue(before["current_run"]["can_recover_native"])
         return before
