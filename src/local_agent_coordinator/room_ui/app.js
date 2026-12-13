@@ -88,6 +88,7 @@ const executionLabels = localizedLabels({
   invoke_failed: '本轮调用未取得可确认的结果。',
   provider_failed: '供应商调用未完成，请在伙伴与额度中核对异常。',
   native_preflight_failed: '伙伴的模型服务连接失败，提示词没有发出。',
+  partner_account_refused: '这位伙伴的账号拒绝了调用，需要你处理它的账号；其余伙伴继续。',
   subscription_limit_reached: '订阅额度已用完，请在对应工具查看恢复时间。',
   cli_nonzero_exit: '本地 CLI 未正常完成，请在伙伴与额度中核对异常。',
   native_cleanup_slow: '伙伴这次没有动用工具，只是退出得慢；豆窝按普通失败记下，接着做。',
@@ -585,9 +586,13 @@ function nowSummary(snapshot) {
       const hands = membersWaitingOnUser(snapshot);
       if (hands.all) return { tone: 'stop', label: label(t("等你处理"), room.updated_at), title: t("伙伴的密钥或余额要你处理"),
         text: [doneNote, t("换好密钥或充值后，在“伙伴与额度”里点“检查连接”，豆窝会接着做。")].join(' ') };
+      // A partner whose own account refused its call does not come back with quota either.
+      const refused = (snapshot.members || []).filter((member) => objective?.retired_partners?.[member?.id]?.reason === 'partner_account_refused')
+        .map((member) => member.name || member.id);
       return { tone: 'stop', autoContinue: true, label: label(t("等额度恢复"), room.updated_at),
         title: t("伙伴额度都用完了，恢复后自动继续"), text: [doneNote, t("有伙伴额度恢复后豆窝会自己接着做，不用你操作。"),
-          ...(hands.names.length ? [t("{p0}的密钥或余额要你处理，换好后点“检查连接”。", { p0: hands.names.join(t("、")) })] : [])].join(' ') };
+          ...(hands.names.length ? [t("{p0}的密钥或余额要你处理，换好后点“检查连接”。", { p0: hands.names.join(t("、")) })] : []),
+          ...(refused.length ? [t("{p0}的账号拒绝了调用，需要你处理它的账号。", { p0: refused.join(t("、")) })] : [])].join(' ') };
     }
     // The host already tried as often as it will (auto_recovery below): no "will try again".
     if ((kind === 'auto' || kind === 'repeated') && snapshot.auto_recovery?.spent !== true) {
@@ -606,6 +611,11 @@ function nowSummary(snapshot) {
           text: [t("几秒后自动继续，不用你操作。"), doneNote].join(' ') };
     }
   }
+  // One partner's own account refused its call and nobody else can carry on
+  // (room_service._account_refused): say whose account, not "unconfirmed".
+  if (typeof snapshot.account_refused_by === 'string' && ['stopped', 'interrupted'].includes(status)) return { tone: 'stop',
+    label: label(t("等你处理账号"), room.updated_at), title: t("{p0} 的账号拒绝了调用", { p0: displayName(snapshot.account_refused_by) }),
+    text: [t("登录失效、密钥被拒或订阅没有权限，房间里没有别的伙伴能接着做。处理好它的账号后，说一声或点“继续”，豆窝会再试它一次。"), doneNote].join(' ') };
   // A stop with a known reason says that reason; only a result nobody can
   // name yet reads as "unconfirmed".
   const namedStop = ['stopped', 'interrupted'].includes(status) && (Object.hasOwn(executionLabels, stopReason) || Object.hasOwn(errorLabels, stopReason));
@@ -5633,11 +5643,13 @@ function memberActivity(snapshot, member) {
     ? t("现在是只读权限，伙伴只能看不能改。要改文件，在“设置”里把权限换成 {p0}。", { p0: writablePermissionName(snapshot) })
     : isReadOnlyDiscussion(snapshot) ? t("回复和建议都在聊天里。要开工，切到“动手”再发一句话。") : t("查看这个目标的成果；只做了自查的部分会单独注明。"); }
   else if (!job && retired?.cleanup_confirmed === true) {
-    status = 'needs_user'; label = t("本轮暂不参与");
+    status = 'needs_user'; label = retired.reason === 'partner_account_refused' ? t("等你处理账号") : t("本轮暂不参与");
     const takeover = [...(snapshot.events || [])].reverse().find((event) => event.kind === 'task_taken_over' && event.previous_owner === id
       && event.owner && (snapshot.team?.tasks || []).some((entry) => entry.owner === event.owner && ['assigned', 'working', 'waiting_peer', 'review'].includes(entry.status) && (!event.task_id || entry.id === event.task_id)));
     const handedOn = takeover ? t("{p0} 正在接着做。", { p0: displayName(takeover.owner) }) : t("本轮安排保持。");
-    task = retired.reason === 'native_preflight_failed' ? t("模型服务连接失败，本目标不再安排它。{p0}", { p0: handedOn }) : t("此前额度受限。{p0}当前额度见下方。", { p0: handedOn });
+    task = retired.reason === 'native_preflight_failed' ? t("模型服务连接失败，本目标不再安排它。{p0}", { p0: handedOn })
+      : retired.reason === 'partner_account_refused' ? t("这位伙伴的账号拒绝了调用，需要你处理它的账号；其余伙伴继续。{p0}", { p0: handedOn })
+      : t("此前额度受限。{p0}当前额度见下方。", { p0: handedOn });
   }
   else if (!job && objective?.status === 'awaiting_continue') { label = t("阶段已交付"); task = t("下一步已列在交付卡；无需逐阶段接受。"); }
   else if (objective?.status === 'paused' && !job) { label = objectiveLabel(objective); task = pauseCancelled(objective) ? t("暂停已撤销，当前处理结束后接着推进。") : objective.pause_requested ? t("等当前处理结束后，不再派发下一项。") : t("当前进度保留，继续后接着处理原目标。"); }
@@ -5991,7 +6003,7 @@ function renderMembers(snapshot) {
     const retiredActivity = member && ((objective?.status === 'running' && snapshot.room.status === 'running') || objective?.status === 'paused')
       && activeEntry(snapshot.room) && !terminalTeamState(snapshot) && !member.identity_uncertain
       && ['idle', 'needs_user'].includes(member.status) && retirement?.cleanup_confirmed === true
-      && ['agent_quota_exhausted', 'subscription_limit_reached', 'native_preflight_failed'].includes(retirement.reason)
+      && ['agent_quota_exhausted', 'subscription_limit_reached', 'native_preflight_failed', 'partner_account_refused'].includes(retirement.reason)
       && !snapshot.jobs.some((job) => job.provider === provider && ['queued', 'working'].includes(job.status))
       ? memberActivity(snapshot, member) : null;
     const paused = objective?.status === 'paused' && !pauseCancelled(objective) && activeEntry(snapshot?.room) && !member?.identity_uncertain

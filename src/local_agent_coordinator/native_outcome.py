@@ -104,6 +104,12 @@ def confinable_failure(job, result, code):
 # A call that ended before its prompt could reach the model. The partner is
 # retried, then leaves the objective; nothing here is an unknown outcome.
 NATIVE_PREFLIGHT_FAILED = "native_preflight_failed"
+# The partner's own account turned its call away (its login, key or
+# subscription answered 401/403). It leaves the objective and the others carry
+# on. Unlike a quota this does not come back by waiting: the host does not try
+# that account again until the user speaks or changes that partner's login or
+# settings.
+PARTNER_ACCOUNT_REFUSED = "partner_account_refused"
 _IDENTITY_OR_QUOTA_FACTS = frozenset({
     "native_session_identity_mismatch", "subscription_limit_reached", "native_cleanup_unconfirmed",
 })

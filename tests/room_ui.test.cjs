@@ -5893,6 +5893,30 @@ test('a partner retired because its model service never connected is not describ
   assert.doesNotMatch(ui.get('partner-activity-claude').textContent, /额度/);
 });
 
+test('a partner whose own account refused its call asks the user to see to that account while the others go on', async () => {
+  // Catches a refused login or subscription shown as a quota limit, or as nothing the user can act on.
+  const saved = objectiveSnapshot({ status: 'running' });
+  saved.objective.retired_partners = { claude: { reason: 'partner_account_refused', cleanup_confirmed: true } };
+  saved.team = { run_id: saved.current_run.id, phase: 'working', tasks: [{ id: 'takeover-task', owner: 'codex', status: 'working', title: '真实接手任务' }] };
+  saved.events = [{ seq: 1, kind: 'task_taken_over', owner: 'codex', previous_owner: 'claude', task_id: 'takeover-task', created_at: 1000 }]; saved.jobs = [];
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  assert.match(ui.get('partner-activity-claude').textContent, /等你处理账号.*这位伙伴的账号拒绝了调用，需要你处理它的账号；其余伙伴继续。.*Codex 正在接着做/);
+  assert.doesNotMatch(ui.get('partner-activity-claude').textContent, /额度|本轮暂不参与/);
+});
+
+test('a room stopped on one account refusal names whose account, not an unconfirmed result', async () => {
+  // Catches the top card reading "结果待确认" or "协作因异常停止" when the room waits on one partner's account.
+  const saved = restartSnapshot(); saved.objective.stop_reason = 'native_provider_error';
+  saved.objective.execution_policy = { ...saved.current_run.execution_policy };
+  saved.stop_kind = null; saved.account_refused_by = saved.members[0].id;
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, continuousObjectiveSupport: true });
+  await settle();
+  assert.equal(ui.get('now-title').textContent, `${saved.members[0].name} 的账号拒绝了调用`);
+  assert.match(ui.get('now-label').textContent, /等你处理账号/);
+  assert.match(ui.get('now-text').textContent, /登录失效、密钥被拒或订阅没有权限，房间里没有别的伙伴能接着做。处理好它的账号后，说一声或点“继续”，豆窝会再试它一次。/);
+  assert.doesNotMatch(ui.get('now-card').textContent, /结果待确认|马上自动继续|不用你操作/);
+});
+
 test('a task the host moved before work began is named in the chat in both languages', async () => {
   // Catches the rebalance line missing from the timeline or left untranslated.
   const saved = objectiveSnapshot({ status: 'running' });

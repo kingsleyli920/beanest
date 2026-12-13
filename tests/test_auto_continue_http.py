@@ -227,39 +227,29 @@ class AccountRefusalTests(unittest.TestCase):
         delay.start()
         self.addCleanup(delay.stop)
 
-    def stopped(self, fixture):
+    def test_a_call_the_partners_own_account_refused_goes_on_without_that_partner(self):
+        # Catches: Kimi answering "your subscription does not have access" with the
+        # call's end unconfirmed, and the room then waiting for the user for good
+        # (real room, 2026-12-13) though Claude could do the work. The stop itself
+        # stays the safe one; the host then continues without Kimi, and never
+        # tries Kimi's account again by itself.
+        fixture = AccountRefusalFixture({'native_case': 'nonzero'}, bad_phase='work', repeated=True)
         self.addCleanup(fixture.close)
         fixture.release_peer.set()
         fixture.create()
-        return fixture.wait(lambda value: value['objective']['status'] == 'stopped'
-                            and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
-
-    def test_a_call_the_partners_own_account_refused_is_not_pressed_again_for_the_user(self):
-        # Catches: Kimi answering "your subscription does not have access" and
-        # the host pressing 继续 every few minutes for hours, showing "about to
-        # continue" over a refusal only the user can clear.
-        fixture = AccountRefusalFixture({'native_case': 'nonzero'}, bad_phase='work', repeated=True)
-        value = self.stopped(fixture)
-        self.assertEqual(value['team']['stop_reason'], 'native_provider_error')
-        self.assertIsNone(value['stop_kind'])
+        value = fixture.wait(lambda value: value['objective']['status'] == 'complete'
+                             and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
+        self.assertEqual([event['code'] for event in value['events'] if event['kind'] == 'objective_stopped'],
+                         ['native_provider_error'])
+        self.assertEqual([(event['provider'], event['code']) for event in value['events'] if event['kind'] == 'partner_retired'],
+                         [('kimi', 'partner_account_refused')])
+        refused = [item for item in fixture.results if item['result'].get('provider_said') == SAID]
+        self.assertEqual(len(refused), 1, "Kimi's account was not tried again")
+        self.assertEqual([call['phase'] for call in fixture.calls if call['agent'] == 'kimi' and call['phase'] == 'work'], ['work'])
         # Catches: the refusal reaching the room as a bare code. In the real
         # room the failed team call's text was dropped, so nothing said why.
         said = [event for event in value['events'] if event['kind'] == 'message' and event.get('text') == SAID]
-        self.assertEqual([(event['sender'], event.get('job_id')) for event in said],
-                         [('kimi', fixture.results[-1]['job_id'])])
-        calls = len(fixture.calls)
-        # The watchdog's own step, as it runs every few seconds: it must not
-        # even note this stop as one to continue.
-        room_id = value['room']['id']
-        for _ in range(3):
-            fixture.service._schedule_auto_continue(room_id, fixture.service.store.snapshot(room_id, events=False))
-            self.assertNotIn(room_id, fixture.service._auto_continues)
-        code, later = fixture.request('GET', '/api/rooms/' + value['room']['id'])
-        self.assertEqual(code, 200)
-        self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in later['events']), 0)
-        self.assertEqual(len(fixture.calls), calls)
-        listed = next(room for room in fixture.request('GET', '/api/rooms')[1]['rooms'] if room['id'] == value['room']['id'])
-        self.assertIsNone(listed['stop_kind'])
+        self.assertEqual([(event['sender'], event.get('job_id')) for event in said], [('kimi', refused[0]['job_id'])])
 
     def test_a_continue_refused_because_nobody_has_quota_reads_as_waiting_for_quota(self):
         # Catches: every partner out of quota, the host's own continue turned
@@ -343,7 +333,7 @@ class AccountRefusalLeavesPeersWorkingTests(unittest.TestCase):
         refused = fixture.results[-1] if fixture.results[-1]['result'].get('provider_said') == SAID else next(
             item for item in fixture.results if item['result'].get('provider_said') == SAID)
         retired = [(event['provider'], event['code']) for event in value['events'] if event['kind'] == 'partner_retired']
-        self.assertEqual(retired, [('kimi', 'native_preflight_failed')])
+        self.assertEqual(retired, [('kimi', 'partner_account_refused')])
         self.assertEqual([event['code'] for event in value['events'] if event['kind'] == 'objective_stopped'], [])
         self.assertEqual(value['objective']['status'], 'complete', value['team'])
         said = [(event['sender'], event.get('job_id')) for event in value['events']

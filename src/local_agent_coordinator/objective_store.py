@@ -449,6 +449,29 @@ class ObjectiveStore:
                 if member not in retired and self.store._partner_dispatch_reason(db, member) is None
                 and not db.execute("SELECT identity_uncertain FROM members WHERE room_id=? AND provider=?", (room_id, member)).fetchone()[0]]
 
+    def account_successors(self, db, room_id, provider, capability=None):
+        """The partners who carry on when this one's own account turns its calls away.
+
+        Another partner (its own parallel sessions share its account) whose
+        session is usable and who can do the work in question: free to work now,
+        or out of quota only, which comes back by waiting. Not one whose own
+        account refused it too, nor one that left for anything else.
+        """
+        row = self.current(db, room_id)
+        retired = json.loads(row["retired_json"]) if row else {}
+        found = []
+        for member in self.store.partner_ids_in_transaction(db, room_id):
+            entry = retired.get(member)
+            if (partner_of(member) == partner_of(provider)
+                    or entry is not None and entry.get("reason") not in {"agent_quota_exhausted", "subscription_limit_reached"}
+                    or self.store._partner_dispatch_reason(db, member) is not None
+                    or db.execute("SELECT identity_uncertain FROM members WHERE room_id=? AND provider=?",
+                                  (room_id, member)).fetchone()[0]
+                    or capability is not None and capability not in self.store.task_capabilities(member)):
+                continue
+            found.append(member)
+        return found
+
     def session_available(self, db, room_id, provider):
         """Whether this identity may be handed a call: a partner, or one of its parallel sessions.
 

@@ -35,7 +35,7 @@ _OUTSIDE_WAIT_NOTE = ("Host: this task was waiting for a condition outside this 
 _REPLAN_CAUSES_SQL = "(" + ",".join("'" + cause + "'" for cause in sorted(PARTNER_BLOCK_CAUSES)) + ")"
 from .stop_policy import BY_HOST, KEEP_SCENE, OWN_RECOVERY, TASK_AUTO_ATTEMPTS, USER_STOPS, continues_automatically
 from .native_outcome import (CALL_DIED, CONFINED_CALL_LIMIT, CONFINED_CALL_PHASES, FORMAT_ERRORS, NATIVE_METADATA_ERROR,
-                             NATIVE_PREFLIGHT_FAILED, REPLY_MISTAKES)
+                             NATIVE_PREFLIGHT_FAILED, PARTNER_ACCOUNT_REFUSED, REPLY_MISTAKES)
 from . import parallel_sessions, roles, workload
 from .parallel_sessions import is_lane, partner_of
 from .native_workspace import MERGE_LABELS
@@ -585,8 +585,11 @@ class TeamStore:
         return new_id
 
     def carry_unfinished(self, db, room_id, source_run_id, target_run_id, *, source_room_id=None, recovery_errors=(),
-                         recovery_task_errors=None, quota_back=None):
-        """Carry a frozen board, not old calls or previous ownership grants."""
+                         recovery_task_errors=None, quota_back=None, user_started=None):
+        """Carry a frozen board, not old calls or previous ownership grants.
+
+        user_started: the user's own continue started this run, not the host
+        (default: unless the host is continuing by itself, BY_HOST)."""
         resumable = {"budget_exhausted", "objective_calls_exhausted", "objective_deadline_exceeded",
                      "deadline_exceeded", "cancelled", "service_shutdown",
                      "invoke_interrupted", "explicit_new_attempt", "invalid_team_commands",
@@ -594,6 +597,8 @@ class TeamStore:
                      "all_partners_quota_exhausted", "agent_quota_exhausted", "subscription_limit_reached",
                      # The call never reached a model; the task simply was not started.
                      NATIVE_PREFLIGHT_FAILED,
+                     # Its partner's own account turned the call away; another partner takes the task.
+                     PARTNER_ACCOUNT_REFUSED,
                      # Another call held the shared project too long; nothing about the task itself.
                      "project_busy",
                      # The stop named no task: no task list was written, or nobody here could take a ready
@@ -689,6 +694,18 @@ class TeamStore:
                         and partner_of(provider) not in set(quota_back)}
             else:
                 kept = {}
+            refused = {provider: entry for provider, entry in earlier.items() if entry.get("reason") == PARTNER_ACCOUNT_REFUSED}
+            if user_started is None:
+                user_started = not BY_HOST.get()
+            if refused and not user_started:
+                # A partner whose own account refused it stays out of every run the host starts
+                # by itself: the same call would get the same answer. The user's own continue
+                # lets it try once more.
+                kept.update(refused)
+            elif refused and kept is not earlier:
+                for partner in sorted({partner_of(provider) for provider in refused}):
+                    self.store._event(db, room_id, "partner_account_retry", sender="system", provider=partner,
+                                      source="user_continue")
             if kept:
                 retired = {**kept, **json.loads(objective["retired_json"] or "{}")}
                 db.execute("UPDATE objectives SET retired_json=? WHERE id=?", (json.dumps(retired), objective["id"]))
@@ -1505,7 +1522,8 @@ class TeamStore:
     def retire_quota(self, db, room_id, provider, reason, files, revision, *, preserve_task_id=None, defer_reconcile=False):
         objective = self.objectives.current(db, room_id)
         if (objective is None or not json.loads(objective["policy_json"])["quota_failover"]
-                or reason not in {"agent_quota_exhausted", "subscription_limit_reached", NATIVE_PREFLIGHT_FAILED}):
+                or reason not in {"agent_quota_exhausted", "subscription_limit_reached", NATIVE_PREFLIGHT_FAILED,
+                                  PARTNER_ACCOUNT_REFUSED}):
             return False
         if not self.provider_clean(db, room_id, provider):
             self.stop(db, room_id, "team_cleanup_unconfirmed", status="unknown")
