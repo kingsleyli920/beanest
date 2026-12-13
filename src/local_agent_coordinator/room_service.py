@@ -6694,7 +6694,16 @@ class RoomService(RoomPromptMixin):
                 state = native_workspace.prepare_workspace(destination / name, export, incoming,
                                                              cancelled=cancelled, **kwargs)
             else:
-                state = native_workspace.sync_workspace(state["project"], state, export, incoming, cancelled=cancelled)
+                # Unpublished work that meets a newer shared version is merged as git
+                # merges, except files the host holds frozen for an audit of exact bytes.
+                frozen = set(self.store.partner_retained_files(job["room_id"], job["provider"]))
+                if directed_retained:
+                    frozen.update(file["path"] for file in directed_retained["observation"]["files"])
+                if job["team"]["job_phase"] == "plan":
+                    earlier = self.store.native_preexisting_work_candidate(job["room_id"], job["id"])
+                    frozen.update(earlier["write_paths"] if earlier else [])
+                state = native_workspace.sync_workspace(state["project"], state, export, incoming, cancelled=cancelled,
+                                                        merge=True, frozen=frozen)
             state.update(revision=incoming["revision"], index_sha256=incoming["index_sha256"], blocked=[])
             if directed_retained and state["project"] == directed_retained["source_project"]:
                 paths = [file["path"] for file in directed_retained["observation"]["files"]]

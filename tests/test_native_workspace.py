@@ -376,6 +376,39 @@ class NativeWorkspaceTests(unittest.TestCase):
         change = collect_changes(project, synced, ["own.py"], resolved_conflicts=["own.py"])["files"][0]
         self.assertEqual(change["previous_sha256"], incoming[1]["files"][0]["sha256"])
 
+    def test_a_merging_sync_merges_what_it_can_and_marks_or_keeps_the_rest(self):
+        # Catches the merging sync leaving a bare conflict where git merges cleanly, writing a
+        # conflict without markers or the private version, merging a frozen file, or dropping
+        # the markers flag when a file that still holds them meets a newer shared copy again.
+        lines = "".join(f"line {number}\n" for number in range(1, 9))
+        source = self.export("source", {"app.py": lines, "same.py": "one\n", "kept.py": "one\n", "blob.bin": b"\x00\x01"})
+        receipt = self.prepare(source)
+        project = Path(receipt["project"])
+        (project / "app.py").write_text(lines.replace("line 8", "line 80"))
+        (project / "same.py").write_text("mine\n")
+        (project / "kept.py").write_text("mine\n")
+        (project / "blob.bin").write_bytes(b"\x00\x02")
+        incoming = self.export("incoming", {"app.py": lines.replace("line 1\n", "line 10\n"), "same.py": "theirs\n",
+                                            "kept.py": "theirs\n", "blob.bin": b"\x00\x03"})
+        synced = sync_workspace(project, receipt, *incoming, merge=True, frozen={"kept.py"})
+        self.assertEqual((project / "app.py").read_text(), lines.replace("line 1\n", "line 10\n").replace("line 8", "line 80"))
+        conflicts = {item["path"]: item for item in synced["conflicts"]}
+        self.assertEqual(sorted(conflicts), ["blob.bin", "kept.py", "same.py"])
+        self.assertIn("<<<<<<< your private copy\nmine\n=======\ntheirs\n>>>>>>>", (project / "same.py").read_text())
+        self.assertTrue(conflicts["same.py"]["markers"])
+        self.assertEqual(Path(conflicts["same.py"]["yours_path"]).read_text(), "mine\n")
+        self.assertEqual(Path(conflicts["same.py"]["incoming_path"]).read_text(), "theirs\n")
+        self.assertEqual(((project / "kept.py").read_text(), conflicts["kept.py"].get("markers")), ("mine\n", None))
+        self.assertEqual(((project / "blob.bin").read_bytes(), conflicts["blob.bin"].get("markers")), (b"\x00\x02", None))
+        changes = collect_changes(project, synced, ["app.py", "same.py"], resolved_conflicts=["same.py"])
+        self.assertEqual([item["path"] for item in changes["files"]], ["app.py"])
+        self.assertEqual(changes["files"][0]["previous_sha256"],
+                         next(file["sha256"] for file in incoming[1]["files"] if file["path"] == "app.py"))
+        again = self.export("again", {"app.py": lines, "same.py": "newer\n", "kept.py": "theirs\n", "blob.bin": b"\x00\x03"})
+        resynced = sync_workspace(project, synced, *again, merge=True)
+        self.assertTrue(next(item for item in resynced["conflicts"] if item["path"] == "same.py")["markers"],
+                        "a file still holding markers stays unpublishable")
+
     def test_a_stale_private_copy_outside_the_task_is_settled_by_taking_the_shared_bytes(self):
         # Catches: a partner's old draft of a file another partner later published stayed a
         # conflict for days (九烛 room 4208b905, sprite-quality report), because only a task
