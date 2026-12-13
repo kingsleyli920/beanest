@@ -144,6 +144,61 @@ _CLAUDE_BASH_ENV = {
 _CLAUDE_WAKEUP_TOOLS = 'Monitor,CronCreate,CronDelete,CronList,ScheduleWakeup'
 
 
+def _inbox_hook_command():
+    """The command line of inbox_hook, the same for Claude Code and Codex."""
+    return shlex.join([sys.executable, '-I', str(Path(__file__).with_name('inbox_hook.py'))])
+
+
+_INBOX_HOOK_TIMEOUT = 5
+# Codex's key for the first PostToolUse hook given on its own command line: the
+# -c layer's synthetic source path, the event, the group and handler index
+# (config_toml_source_path in codex-rs/hooks/src/engine/discovery.rs and hook_key
+# in codex-rs/hooks/src/lib.rs, rust-v0.144.4; `codex app-server` hooks/list
+# reports this key for such a hook).
+_CODEX_FLAG_HOOK_KEY = '/<session-flags>/config.toml:post_tool_use:0:0'
+
+
+def _toml_string(text):
+    """A TOML basic string for any text: quotes, backslashes and control characters escaped."""
+    return '"' + ''.join('\\' + character if character in '"\\' else
+                         '\\u%04x' % ord(character) if ord(character) < 0x20 or ord(character) == 0x7f else character
+                         for character in text) + '"'
+
+
+def _codex_hook_trust(command, timeout):
+    """The hash Codex compares before it runs a PostToolUse command hook with matcher '*'.
+
+    Computed as Codex computes it (command_hook_hash in
+    codex-rs/hooks/src/engine/discovery.rs, version_for_toml in
+    codex-rs/config/src/fingerprint.rs, rust-v0.144.4): the hook's normalized
+    group as JSON with sorted keys and no spaces, then SHA-256.
+    """
+    identity = {'event_name': 'post_tool_use', 'matcher': '*',
+                'hooks': [{'type': 'command', 'command': command, 'timeout': timeout, 'async': False}]}
+    canonical = json.dumps(identity, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return 'sha256:' + hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def _codex_inbox_hook_flags():
+    """-c flags that give one Codex call the inbox hook, trusted for that call only.
+
+    Codex runs a hook no administrator manages only once its exact definition
+    is trusted, and reads that trust from two places: the user's config.toml
+    and the call's own -c flags (hook_states_from_stack in
+    codex-rs/hooks/src/config_rules.rs, rust-v0.144.4). So the hook and its
+    trust both travel on this command line. Nothing is written to the user's
+    config, and the trust names this one hook by key and by the hash of its
+    definition, so no hook of the user's gains anything; the user's own hooks
+    keep running as they would. --dangerously-bypass-hook-trust would instead
+    run every enabled hook the user never trusted.
+    """
+    command = _inbox_hook_command()
+    hook = '[{matcher="*",hooks=[{type="command",command=%s,timeout=%d}]}]' % (_toml_string(command), _INBOX_HOOK_TIMEOUT)
+    state = '{%s={trusted_hash=%s}}' % (_toml_string(_CODEX_FLAG_HOOK_KEY),
+                                        _toml_string(_codex_hook_trust(command, _INBOX_HOOK_TIMEOUT)))
+    return ['-c', 'hooks.PostToolUse=' + hook, '-c', 'hooks.state=' + state]
+
+
 def _claude_settings(rule=None):
     """Settings for a Beanest-owned Claude Code turn.
 
@@ -152,8 +207,8 @@ def _claude_settings(rule=None):
     nothing new, and a failure or its five-second limit never stops the tool call.
     Two more hooks keep the language rule across a compaction (see compact_hook).
     """
-    hook = shlex.join([sys.executable, '-I', str(Path(__file__).with_name('inbox_hook.py'))])
-    hooks = {'PostToolUse': [{'matcher': '*', 'hooks': [{'type': 'command', 'command': hook, 'timeout': 5}]}]}
+    hooks = {'PostToolUse': [{'matcher': '*', 'hooks': [{'type': 'command', 'command': _inbox_hook_command(),
+                                                         'timeout': _INBOX_HOOK_TIMEOUT}]}]}
     if rule:
         script = str(Path(__file__).with_name('compact_hook.py'))
         for event, matcher in (('PreCompact', '*'), ('SessionStart', 'compact')):
@@ -762,12 +817,17 @@ def native_command(agent, session_id=None, *, permission='read_only',
                    'workspace_write': 'workspace-write', 'full_access': 'danger-full-access'}[permission]
         command = [adapters.find_codex(), 'exec', '--json', '--skip-git-repo-check',
                    '-s', sandbox, '-c', 'forced_login_method="chatgpt"',
-                   '-c', 'approval_policy="never"', '-c', 'model_provider="openai"']
+                   '-c', 'approval_policy="never"', '-c', 'model_provider="openai"',
+                   *_codex_inbox_hook_flags()]
         if permission in {'read_only', 'workspace_write'}:
             # Historical modes retain their original bounds. New native modes
             # inherit the user's rules, tools and integrations without overrides.
+            # Hooks stay on for the inbox hook: the user's config, and with it the
+            # trust that lets any hook of the user's or of a project run, is not
+            # read here, so those still do not run. An administrator's managed
+            # hooks (/etc/codex, MDM) run, as in every Codex session of this machine.
             command += ['--ignore-user-config', '--ignore-rules', '-c', 'mcp_servers={}']
-            for feature in ('hooks', 'plugins', 'apps', 'remote_plugin', 'multi_agent', 'multi_agent_v2'):
+            for feature in ('plugins', 'apps', 'remote_plugin', 'multi_agent', 'multi_agent_v2'):
                 command += ['--disable', feature]
         if schema_json is not None:
             if schema_path is None:
