@@ -85,6 +85,24 @@ CONNECTION_RESTORED_NOTICE = (
     "The task, its rules and the reply you owe are unchanged; they follow once more for reference.\n\n")
 
 
+# A call the model service itself ended with an error (not the partner's account,
+# not the network) goes on in its own session after these pauses, unless another
+# partner can take its task at once. At worst that is three more turns of one
+# session over under two minutes per failing call; after them the failure is the
+# room's to handle, whose own continue pauses from a minute up to an hour.
+_PROVIDER_RETRY_SECONDS = (15, 30, 60)
+_PROVIDER_RETRY_FAILURES = frozenset({"native_provider_error", "unknown_provider_error"})
+PROVIDER_ERROR_NOTICE = (
+    "NOTICE FROM THE HOST: the model service returned an error and this call ended before you finished. "
+    "This is the same session. Go on with the same task from where you stopped: "
+    "look at what your last steps actually completed before repeating any of them. "
+    "The task, its rules and the reply you owe are unchanged; they follow once more for reference.\n\n")
+
+
+def _provider_retry_delay(attempt):
+    return _PROVIDER_RETRY_SECONDS[min(attempt, len(_PROVIDER_RETRY_SECONDS)) - 1]
+
+
 def rate_limited_cleanly(result):
     """The provider refused for rate before any tool ran: the call changed nothing and can be made again."""
     observation = result.get("native_execution") if isinstance(result, dict) else None
@@ -126,6 +144,13 @@ _AUTO_CONTINUE_BACKOFF_SECONDS = (60, 300, 900, 1800, 3600)
 # An attempt that could not start (the continue was refused just then) is
 # tried again no sooner than this.
 _AUTO_CONTINUE_RETRY_SECONDS = 60
+# A kept scene (a call whose outcome is unknown) is recovered by the host this
+# many times since the user last spoke, each after the growing pause above;
+# then the room waits for the user and says why. Each recovery is a new run:
+# one read-only scene check by the partner whose call ended, then its work. At
+# worst that is 3 recoveries in about 6 minutes (15 s, 60 s, 300 s), about six
+# calls, per stuck scene until the user speaks, instead of one run an hour for ever.
+_KEPT_SCENE_RECOVERIES = 3
 
 
 # Reasons a blocked quota handoff resolves by itself once quota or a partner is back.
@@ -1908,12 +1933,18 @@ class RoomService(RoomPromptMixin):
                 snapshot["continuation"]["recipients"][member["id"]] = {
                     key: recipient[key] for key in ("can_send", "reason")}
         snapshot["stop_kind"] = self._stop_kind(snapshot, continuation)
+        # A kept scene the host has recovered, or a task it has tried, as often as it will:
+        # the page says why it waits.
+        recovery, budget = snapshot.pop("kept_scene_recovery", None), snapshot.pop("task_budget", None)
+        snapshot["auto_recovery"] = (recovery if (recovery or {}).get("spent") else
+                                     {key: budget[key] for key in ("code", "attempts", "limit", "spent")}
+                                     if (budget or {}).get("spent") else None)
         if snapshot["stop_kind"] == "auto":
             # How often this same stop has already been continued, and when the next attempt is due.
             scheduled = self._auto_continues.get(snapshot["room"]["id"])
             current = scheduled is not None and scheduled["key"][0] == (snapshot.get("current_run") or {}).get("id")
             snapshot["auto_continue"] = {
-                "repeats": self.store.auto_continue_state(snapshot["room"]["id"])[1],
+                "repeats": max(self.store.auto_continue_state(snapshot["room"]["id"])[1], (budget or {}).get("continues", 0)),
                 "next_at": scheduled["at"] + scheduled["delay"] if current and scheduled["delay"] is not None else None}
         self._stop_kinds[snapshot["room"]["id"]] = (self._stop_kind_key(snapshot), snapshot["stop_kind"])
         snapshot["room"]["work_activity"] = self._room_work_activity(snapshot, self.store.job_roles(snapshot["room"]["id"]))
@@ -2027,7 +2058,29 @@ class RoomService(RoomPromptMixin):
                 and (continuation is None or not continuation["can_send"]
                      or continuation["action"] not in self._auto_continue_actions(snapshot["team"].get("stop_reason")))):
             return None
+        if (self._kept_scene_recovery(snapshot) or {}).get("spent") or (self._task_budget(snapshot) or {}).get("spent"):
+            return None
         return kind
+
+    def _task_budget(self, snapshot):
+        """The host's own tries on the tasks this stop or block is about (stop_policy.TASK_AUTO_ATTEMPTS).
+
+        Judged once per snapshot; None when it is about no task."""
+        if "task_budget" not in snapshot:
+            snapshot["task_budget"] = self.store.task_budget(snapshot["room"]["id"])
+        return snapshot["task_budget"]
+
+    def _kept_scene_recovery(self, snapshot):
+        """How often the host recovered this kept scene, and whether that is all it will do.
+
+        Judged once per snapshot; None when the stop is not a kept scene."""
+        if "kept_scene_recovery" not in snapshot:
+            code = (snapshot.get("team") or {}).get("stop_reason")
+            scene = self.store.kept_scene(snapshot["room"]["id"]) if continues_after_recovery_audit(code) else None
+            snapshot["kept_scene_recovery"] = scene and {
+                "code": code, "attempts": scene["attempts"], "limit": _KEPT_SCENE_RECOVERIES,
+                "spent": scene["attempts"] >= _KEPT_SCENE_RECOVERIES}
+        return snapshot["kept_scene_recovery"]
 
     @staticmethod
     def _auto_continue_actions(code):
@@ -3308,12 +3361,54 @@ class RoomService(RoomPromptMixin):
             # owners' own unfinished task paths; those stay for the owner.
             attestation = {"recovery_kind": "native_unconfirmed_restart", "candidate": requirements["unconfirmed_restart"],
                            "retained_owner_work": board_retained, "unowned_private_changes": unowned,
+                           # Nobody has looked when the host continues by itself: the owner of
+                           # each ended call does, read-only, first. A user who continues has seen the stop.
+                           "scene_checks": self._scene_checks(snapshot, requirements["unconfirmed_restart"], states)
+                                           if _BY_HOST.get() else [],
                            "current_binding": {"run_id": snapshot["current_run"]["id"], "revision": snapshot["current_run"]["revision"],
                                                "digest": snapshot["current_run"]["digest"]},
                            "old_commands_accepted": False}
             checked.append({"unconfirmed_restart": attestation})
         return (hashlib.sha256(json.dumps([checked, metadata_correction, partial_works], sort_keys=True).encode()).hexdigest(),
                 attestation, metadata_correction, partial_works)
+
+    def _scene_checks(self, snapshot, restart, states):
+        """What each work call that ended on its own task left in its owner's tree.
+
+        The restart abandons those calls; before working again, each owner
+        looks at exactly this scene read-only (see inspect_native_partial_after_recovery).
+        Changes the tree already held outside the task's paths are recorded as
+        found, so the check is held only to not adding to them. A tree that
+        cannot be read gets no check: its owner is told in previous_stop instead.
+        """
+        # Only a stop whose outcome is unknown, and only the calls that ended that way:
+        # a call the stop itself cut off (invoke_interrupted) is no mystery to its owner.
+        if not continues_after_recovery_audit(restart.get("stop_reason")):
+            return []
+        tasks = {task["id"]: task for task in snapshot["team"]["tasks"]}
+        checks = []
+        for ended in restart.get("ended_work", []):
+            task, state = tasks.get(ended["task_id"]), states.get(ended["provider"])
+            if (task is None or state is None or task["owner"] != ended["provider"]
+                    or ended["error"] in {"invoke_interrupted", "service_shutdown", "service_restarted"}):
+                continue
+            try:
+                changes = native_workspace.collect_changes(state["project"], state, task["write_paths"], resolved_conflicts=[])
+            except (native_workspace.NativeWorkspaceError, OSError, ValueError):
+                continue
+            observation = self._native_metadata_observation(state, changes, task["write_paths"], [])
+            observation.update(scene_check={"source_job_id": ended["job_id"], "error": ended["error"],
+                                            "stop_reason": restart["stop_reason"]},
+                               found_outside_task={item["path"]: self._private_digest(state, item["path"])
+                                                   for item in changes["blocked"]})
+            checks.append({**ended, "observation": observation})
+        return checks
+
+    def _unexpected_outside(self, changes, expected, state):
+        """Changes outside the task's paths that a scene check did not find there, byte for byte, already."""
+        found = (expected or {}).get("found_outside_task") or {}
+        return [item for item in changes["blocked"]
+                if item["path"] not in found or self._private_digest(state, item["path"]) != found[item["path"]]]
 
     def _audit_native_quota_checkpoint(self, snapshot, candidate):
         state = self.store.native_workspace(snapshot["room"]["id"], candidate["provider"])
@@ -6073,7 +6168,21 @@ class RoomService(RoomPromptMixin):
             self._auto_continues[room_id] = {"key": key, "at": self.clock(), "task": None, "delay": None, "refused": None}
             return
         if state["delay"] is None:
-            state["delay"] = _auto_continue_delay(self.store.auto_continue_state(room_id)[1])
+            # Counted per task, not per board state: each continue may start a new run, and
+            # a stop that reads differently each time is still the same task failing.
+            budget = self.store.task_budget(room_id)
+            if budget is not None and budget["spent"]:
+                self._auto_continues.pop(room_id, None)
+                return
+            if continues_after_recovery_audit(code):
+                scene = self.store.kept_scene(room_id)
+                if scene is None or scene["attempts"] >= _KEPT_SCENE_RECOVERIES:
+                    self._auto_continues.pop(room_id, None)
+                    return
+                state["delay"] = _auto_continue_delay(scene["attempts"])
+            else:
+                state["delay"] = _auto_continue_delay(max(self.store.auto_continue_state(room_id)[1],
+                                                          (budget or {}).get("continues", 0)))
         if state["task"] is not None:
             if state["task"].done():
                 # It ended without moving the room on (the continue was
@@ -6100,6 +6209,12 @@ class RoomService(RoomPromptMixin):
         if (snapshot["current_run"]["id"] != run_id or not continuation or not continuation["can_send"]
                 or continuation["action"] not in self._auto_continue_actions(code)):
             return
+        scene = self.store.kept_scene(room_id) if continues_after_recovery_audit(code) else None
+        if scene is not None and scene["attempts"] >= _KEPT_SCENE_RECOVERIES:
+            return
+        budget = self.store.task_budget(room_id)
+        if budget is not None and budget["spent"]:
+            return
         token = _BY_HOST.set(True)
         try:
             await self._send_natural_action(snapshot, continuation["action"], None, "auto-continue-" + str(uuid4()),
@@ -6111,6 +6226,10 @@ class RoomService(RoomPromptMixin):
             return
         finally:
             _BY_HOST.reset(token)
+        if scene is not None:
+            self.store.note_auto_attempt(room_id, scene["scopes"], "scene_recovery", code)
+        elif budget is not None:
+            self.store.note_auto_attempt(room_id, budget["scopes"], "continue", code)
         self.store.note_auto_continued(room_id, fingerprint, code, run_id)
         self.store.deliver_held_messages(room_id)
 
@@ -6607,7 +6726,7 @@ class RoomService(RoomPromptMixin):
                          task["write_paths"] if task else [])
                 changes = self._audited_native_changes(job, state, paths, correction.get("resolved_conflicts", []))
                 observed = self._native_metadata_observation(state, changes, paths, [])
-                if changes["blocked"] or observed["files"] != correction["files"]:
+                if self._unexpected_outside(changes, correction, state) or observed["files"] != correction["files"]:
                     raise RoomError("native_recovery_unpublished_changes")
             self.store.save_native_workspace(job["room_id"], job["provider"], state)
             return state
@@ -6857,6 +6976,58 @@ class RoomService(RoomPromptMixin):
             accounted.update(self._free_changed_paths(job, task, collected))
         return all(item["path"] in accounted for item in collected["blocked"])
 
+    def _rejection_contained(self, job, parsed):
+        """Did a refused native reply leave its owner's private tree within its own task?
+
+        Then refusing it touches nothing another task holds, and the board may
+        hold back that task alone (TeamStore.finish). A review or help call
+        must have changed nothing; a tree that cannot be read is not contained."""
+        if not job.get("team") or job.get("native_partial_inspection") or job.get("partner_handoff_inspection"):
+            return False
+        try:
+            state = self.store.native_workspace(job["room_id"], job["provider"])
+            task = next((item for item in self.store.snapshot(job["room_id"])["team"]["tasks"]
+                         if item["id"] == job["team"]["task_id"]), None)
+            if state is None or task is None:
+                return False
+            paths = (task["write_paths"] if job["team"]["job_phase"] == "work"
+                     and not read_only(job.get("work_mode"), job.get("runtime_settings")) else [])
+            paths = _with_extension(paths, self._extension_paths(job, parsed))
+            return not self._audited_native_changes(job, state, paths, [])["blocked"]
+        except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError, OSError, ValueError, KeyError, TypeError):
+            return False
+
+    @staticmethod
+    def _model_service_error(result):
+        """The partner's tool says the model service itself answered with an error.
+
+        Only that typed diagnosis: not the partner's account, quota or context
+        (each has its own path), and not a tool process that died for reasons
+        nobody named, whose stop keeps the recoveries it already has."""
+        observation = result.get("native_execution") if isinstance(result, dict) else None
+        return (isinstance(observation, dict) and result.get("failure_code") in _PROVIDER_RETRY_FAILURES
+                and (observation.get("failure_diagnostic") or {}).get("reason") == "provider_error")
+
+    def _provider_error_resumable(self, job, result):
+        """The model service ended this call with an error of its own; its session can go on."""
+        observation = result.get("native_execution") if isinstance(result, dict) else None
+        return (self._model_service_error(result) and observation.get("tool_calls") == observation.get("tool_results")
+                and bool(job.get("team")) and resumable_after_outage(job["session_id"], result))
+
+    def _failure_handoff(self, job, result, code):
+        """Can this failed work call's task go whole to another partner, free right now?
+
+        Only for a model-service error, when the call left nothing in its
+        owner's private tree (so nothing private stays behind) and the board
+        names someone who can take it."""
+        if (not job.get("team") or job["team"]["job_phase"] != "work" or not self._model_service_error(result)
+                or not confinable_failure(job, result, code)
+                or job.get("native_readonly_discussion") or job.get("native_partial_inspection")
+                or job.get("partner_handoff_inspection") or job.get("native_preexisting_work")
+                or read_only(job.get("work_mode"), job.get("runtime_settings"))):
+            return False
+        return self.store.failure_handoff_recipient(job["id"]) is not None and self._tree_unchanged(job)
+
     def _tree_unchanged(self, job, own_paths=()):
         """No change in the provider's private tree beyond retained work and
         the failed task's own write paths."""
@@ -6921,7 +7092,7 @@ class RoomService(RoomPromptMixin):
         state = self.store.native_workspace(job["room_id"], job["provider"])
         changes = native_workspace.collect_changes(state["project"], state, task["write_paths"], resolved_conflicts=[])
         actual = self._native_metadata_observation(state, changes, task["write_paths"], [])
-        if changes["blocked"] or actual["files"] != expected["files"]:
+        if self._unexpected_outside(changes, expected, state) or actual["files"] != expected["files"]:
             raise RoomError("native_recovery_unpublished_changes")
         self.store.finish_job(job["id"], session_id=identity, message=parsed["message"], usage=usage,
                               team_commands=commands, native_partial_inspection=expected)
@@ -7163,7 +7334,7 @@ class RoomService(RoomPromptMixin):
                         operation = spec.invoke(prompt, cwd, session_id=job["session_id"], timeout=timeout, **runtime_kwargs)
                     return self._with_account_home(spec.adapter, home, operation, endpoint)
                 attempts = 0
-                outages, outage_work = 0, None
+                outages, outage_work, provider_waits = 0, None, 0
                 while True:
                     operation = begin_call()
                     # The transport owns any deadline the user set and its process-group
@@ -7211,6 +7382,24 @@ class RoomService(RoomPromptMixin):
                             elif outages == 1:
                                 prompt = CONNECTION_RESTORED_NOTICE + prompt
                             self.store.record_call_retry(job["id"], outages, "connection_restored")
+                            continue
+                        if (native and provider_waits < len(_PROVIDER_RETRY_SECONDS)
+                                and self._provider_error_resumable(job, result)
+                                # Another partner can take the task now: hand it over instead of waiting.
+                                and not self._failure_handoff(job, result, result["failure_code"])):
+                            provider_waits += 1
+                            invoked, cleanup_confirmed = False, True
+                            outage_work = result["native_execution"]
+                            self._retain_native_session_identity(job, outage_work, result["session_id"])
+                            self.store.record_call_retry(job["id"], provider_waits, "provider_error")
+                            await asyncio.sleep(_provider_retry_delay(provider_waits))
+                            timeout = seconds_available(job["deadline"], self.clock())
+                            if timeout is not None and timeout <= 0:
+                                raise RoomError("deadline_exceeded")
+                            job["session_id"] = result["session_id"]
+                            if provider_waits == 1 and outages == 0:
+                                prompt = PROVIDER_ERROR_NOTICE + prompt
+                            self.store.record_call_retry(job["id"], provider_waits, "provider_resumed")
                             continue
                         died = reply_call_died(job, result)
                         limited = rate_limited_cleanly(result)
@@ -7613,8 +7802,10 @@ class RoomService(RoomPromptMixin):
                 text = _visible(result["provider_said"])[:1000]
             # The session was confirmed above; outside a native project the
             # failure leaves the outcome open, not who the partner is.
+            handoff = native and self._failure_handoff(job, result, code)
             self.store.finish_job(job["id"], session_id=identity, message=text, usage=usage,
-                                  error=code, uncertain=True, confine=native and self._failure_confined(job, result, code),
+                                  error=code, uncertain=True, handoff=handoff,
+                                  confine=native and (handoff or self._failure_confined(job, result, code)),
                                   **({"identity_uncertain": False} if job.get("team") and not native else {}))
             return
         parsed = None
@@ -7709,7 +7900,8 @@ class RoomService(RoomPromptMixin):
                     "retained_files": changes.get("retained_files", [])}
             self.store.finish_job(job["id"], session_id=identity, message=text, usage=usage, error=code,
                                   correct_format=bool(job.get("team")) and not job.get("native_partial_inspection"),
-                                  native_rejection=job.get("native_submission_rejection"), rejection_evidence=rejection_evidence)
+                                  native_rejection=job.get("native_submission_rejection"), rejection_evidence=rejection_evidence,
+                                  contained=native and code not in FORMAT_ERRORS and self._rejection_contained(job, parsed))
             return
         artifact_revision = artifact_digest = artifact_files = None
         if job.get("mode") in PROJECT_MODES:

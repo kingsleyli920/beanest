@@ -1341,5 +1341,9 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "暂停已撤销，当前处理结束后接着推进。": "Pause withdrawn. Work carries on once the current call finishes.",
   "暂停已撤销，当前调用结束后接着推进。": "Pause withdrawn. Work carries on once the current call finishes.",
   "不用再点继续。": "No need to press continue.",
+  "等你看一下": "Needs a look",
+  "模型服务出错，稍等后用原来的会话接着做": "The model service returned an error; continuing in the same session shortly",
+  "同一处自动接着做了 {p0} 次，还是停下": "Continued automatically {p0} {p0:time|times}, stopped at the same place",
+  "豆窝不会再自动重试。看看讨论里伙伴查到了什么，点“继续推进”再试一次，或在下面说换个做法。": "Beanest won't retry this on its own again. See what the partner found in the discussion, then click Resume progress to try once more or say below how to do it differently.",
 
 });

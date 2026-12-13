@@ -306,11 +306,15 @@ class AccountRefusalTests(unittest.TestCase):
             return result
         fixture.service.native_invoke = plain
         fixture.create()
-        final = fixture.wait(lambda value: sum(event['kind'] == 'objective_auto_continued' for event in value['events']) >= 1
-                             and value['objective']['status'] != 'running'
+        final = fixture.wait(lambda value: value['objective']['status'] == 'complete'
                              and not any(job['status'] in {'queued', 'working'} for job in value['jobs']))
-        self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in final['events']), 1)
         self.assertEqual(final['objective']['status'], 'complete', final['team'])
+        # The failed call left nothing behind and the other partner was free: the task went
+        # to it at once (room_service._failure_handoff), with no stop to continue.
+        moved = [(event['previous_owner'], event['owner'], event['code']) for event in final['events']
+                 if event['kind'] == 'task_taken_over']
+        self.assertEqual(moved, [('kimi', 'claude', 'native_provider_error')])
+        self.assertFalse(any(event['kind'] == 'objective_stopped' for event in final['events']))
 
 
 class CleanAccountRefusalFixture(AccountRefusalFixture):

@@ -1,9 +1,10 @@
 """Which stops of an autonomous objective wait for the user.
 
 Anything the user's 继续 would fix is continued by the host. A stop that
-comes back with no new progress is continued again after a growing pause; it
-is never given up to the user. Only the explicit lists below wait for the
-user; every other code, including ones added later, continues automatically.
+comes back with no new progress is continued again after a growing pause.
+Only the explicit lists below wait for the user; every other code, including
+ones added later, continues automatically, until the host has tried the same
+task TASK_AUTO_ATTEMPTS times since the user last spoke.
 
 The host does not judge the partners' progress or scope for them: repeated
 identical results and a checkpoint that wants to keep going are theirs to
@@ -12,6 +13,21 @@ sort out, so neither is a user stop. A single call that ran out of time
 as objective_calls_exhausted and objective_deadline_exceeded.
 """
 from .block_contract import USER_BLOCK_CAUSES
+
+# The host's own tries on one task since the user last spoke: continuing a stop
+# its call caused, reopening its block, retrying or handing over its failed call
+# in place, asking for a corrected reply, recovering a scene it left. Then the
+# task waits for the user, who is told why; each continue the user presses is
+# one more try, and anything the user says starts the count again. Worst case
+# per stuck task: six tries in about two hours (the host's pauses grow 15 s, 1,
+# 5, 15, 30, 60 min; a retry in place or a correction goes at once), each one
+# work call, at most with a read-only scene check before it and three resumes
+# after a model-service error: about 30 calls, where the host used to go on
+# about once an hour for as long as nobody looked.
+TASK_AUTO_ATTEMPTS = 6
+# Of those, the ones that continue a stopped room or reopen a block: their
+# count sets the pause before the next one.
+HOST_CONTINUES = frozenset({"continue", "reopen", "replan", "scene_recovery"})
 
 # The user chose to stop, or a limit the user set was reached, or a partner
 # asked the user a question.

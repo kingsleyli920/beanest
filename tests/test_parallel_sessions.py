@@ -256,13 +256,15 @@ class ParallelSessions(pool.PoolService):
                 return {**result, "status": "failed", "failure_code": "cli_nonzero_exit", "text": ""}
             return result
         self.service.native_invoke = invoke
-        # The whole round stops when a task's call has died too often to be done again in place;
-        # allowing none puts this single death there.
+        # A task whose call has died too often to be done again in place is held back while the
+        # rest of the round runs, then reopened by the host; allowing no retry puts this single death there.
         with patch.object(team_store, "CONFINED_CALL_LIMIT", 0):
             await self.create(["claude", "codex", "third", "ember"])
             await self.settle()
         stopped = self.service._snapshot(self.room_id)
-        self.assertEqual((stopped["team"]["stop_reason"], stopped["stop_kind"]), ("cli_nonzero_exit", "auto"))
+        t5 = next(task for task in stopped["team"]["tasks"] if task["id"] == "T5")
+        self.assertEqual((t5["status"], t5["blocked_reason"], t5["owner"]), ("blocked", "cli_nonzero_exit", "ember~x2"))
+        self.assertEqual((stopped["objective"]["status"], stopped["stop_kind"]), ("needs_user", "auto"))
         with patch.object(room_service, "_AUTO_CONTINUE_DELAY_SECONDS", 0):
             self.service._schedule_auto_continue(self.room_id, stopped)
             self.service._schedule_auto_continue(self.room_id, stopped)
