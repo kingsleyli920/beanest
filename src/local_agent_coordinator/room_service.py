@@ -34,7 +34,7 @@ from .partner_manager import PartnerManager, PartnerError, unavailable_discovery
 from .native_setup import NATIVE_IDS, native_spec_supported
 from .collaboration_view import collaboration_view
 from .team_store import _COMMAND_FIELDS, _paths as _task_paths
-from .native_outcome import (CONNECTION_LOST, FORMAT_ERRORS, NATIVE_PREFLIGHT_FAILED, confinable_failure, preflight_failed,
+from .native_outcome import (CONNECTION_LOST, FORMAT_ERRORS, NATIVE_PREFLIGHT_FAILED, PARTNER_ACCOUNT_REFUSED, confinable_failure, preflight_failed,
                              prompt_never_sent, reply_call_died, resumable_after_outage)
 from . import network_state
 from .runtime_settings import PERMISSIONS, RuntimeSettingsError, normalized_settings, configuration_update, validate_choices, read_only, native_permission, model_choice
@@ -577,6 +577,16 @@ class RoomService(RoomPromptMixin):
                                                   clock=clock, startup_discovery=True)
         if self.partner_manager is not None:
             self.registry = self.partner_manager.registry()
+            login = getattr(self.partner_manager, "native_login", None)
+            if login is not None:
+                # A finished login of a tool: its partners' calls may go again (see _partner_account_changed).
+                ready = login.on_ready
+                def logged_in(adapter):
+                    if ready is not None:
+                        ready(adapter)
+                    self._partner_account_changed([item["id"] for item in self.registry.describe()
+                                                   if item.get("adapter") == adapter])
+                login.on_ready = logged_in
         self.catalog = ProjectCatalog(self.workspace.parent.resolve() / "projects")
         # The old override remains useful for existing controlled tests; explicit
         # registries always own their adapters, so two invocation sources cannot mix.
@@ -1196,14 +1206,20 @@ class RoomService(RoomPromptMixin):
             raise RoomError("partner_management_unavailable")
         if type(enabled) is not bool:
             raise RoomError("invalid_partner_enabled")
-        return await self._request_partner_operation(partner_id, "enable" if enabled else "disable", request_id)
+        response = await self._request_partner_operation(partner_id, "enable" if enabled else "disable", request_id)
+        if enabled:
+            self._partner_account_changed([partner_id])
+        return response
 
     async def set_partner_lifecycle(self, partner_id, action, request_id=None):
         self._available()
         checked_lifecycle_action(action)
         if self.partner_manager is None:
             raise RoomError("partner_management_unavailable")
-        return await self._request_partner_operation(partner_id, "soft_remove" if action == "remove" and request_id is None else action, request_id)
+        response = await self._request_partner_operation(partner_id, "soft_remove" if action == "remove" and request_id is None else action, request_id)
+        if action == "restore":
+            self._partner_account_changed([partner_id])
+        return response
 
     @staticmethod
     def _public_partner_operation(operation):
@@ -1492,6 +1508,7 @@ class RoomService(RoomPromptMixin):
             raise RoomError("partner_management_unavailable")
         await self.partner_manager.check(partner_id)
         self._sync_partners()
+        self._partner_account_changed([partner_id])
         return await self.list_partners()
 
     def _partner_home(self, provider):
@@ -1574,6 +1591,7 @@ class RoomService(RoomPromptMixin):
             raise RoomError("partner_account_source_busy")
         self.partner_manager.set_account_source(partner_id, source)
         self._runtime_catalogs.pop(self.partner_manager.account_scope(partner_id), None)
+        self._partner_account_changed([partner_id])
         return await self.list_partners()
 
     def _task_capabilities(self, provider):
@@ -1615,6 +1633,7 @@ class RoomService(RoomPromptMixin):
             raise RoomError("partner_management_unavailable")
         self.partner_manager.set_api_model(partner_id, api_model)
         self._sync_partners()
+        self._partner_account_changed([partner_id])
         return await self.list_partners()
 
     async def set_partner_workload(self, partner_id, level):
@@ -1678,6 +1697,7 @@ class RoomService(RoomPromptMixin):
             raise RoomError("partner_management_unavailable")
         self.partner_manager.configure(partner_id,connection)
         self._sync_partners()
+        self._partner_account_changed([partner_id])
         return await self.list_partners()
 
     def _runner(self):
@@ -1798,6 +1818,8 @@ class RoomService(RoomPromptMixin):
                 "missing_or_changed": [{"path": file["path"], "expected_sha256": file["sha256"],
                                         "reason": "changed" if file["path"] in actual else "missing"}
                                        for file in files if not file["verified"] and not file.get("reworking")]}
+        # Whose account the room waits on, when nobody else can carry on (see _account_refused).
+        snapshot["account_refused_by"] = self._account_refused(snapshot)
         snapshot["collaboration"] = collaboration_view(snapshot, active=active)
         text_failure = self.store.host_text_failure(room_id)
         if text_failure and not text_failure.get("local_response"):
@@ -2048,12 +2070,17 @@ class RoomService(RoomPromptMixin):
                     and state["key"] == (snapshot["current_run"]["id"], (snapshot.get("team") or {}).get("stop_reason")))
 
     def _account_refused(self, snapshot):
-        """The partner whose own account refused the call this stop came from.
-        Pressing 继续 gets the same refusal until the user fixes that account,
-        so the host does not keep pressing it for them; the user still can."""
+        """The partner whose own account refused the call this stop came from,
+        when no other partner can carry on without it. Pressing 继续 gets the
+        same refusal until the user fixes that account, so the host does not
+        keep pressing it for them; the user still can. With someone to carry
+        on, the host continues without that partner (_schedule_auto_continue)."""
         if (snapshot.get("team") or {}).get("stop_reason") not in _ACCOUNT_REFUSAL_STOPS:
             return None
-        return self.store.stop_refused_by(snapshot["room"]["id"])
+        refused = self.store.stop_refused_by(snapshot["room"]["id"])
+        if refused is None or self.store.stop_refusal_successors(snapshot["room"]["id"]):
+            return None
+        return refused
 
     def _quota_handoff_waiting(self, snapshot):
         """A call that ran out of quota left retained work, and no partner,
@@ -2075,7 +2102,7 @@ class RoomService(RoomPromptMixin):
         kind = self._stop_kind_candidate(snapshot)
         if kind != "auto":
             return kind
-        if self._account_refused(snapshot):
+        if (snapshot["account_refused_by"] if "account_refused_by" in snapshot else self._account_refused(snapshot)):
             return None
         if (self._auto_continue_refused_for_quota(snapshot)
                 or self._recovery_waits_for_quota(snapshot, (snapshot.get("current_run") or {}).get("native_recovery_reason"))):
@@ -2224,8 +2251,10 @@ class RoomService(RoomPromptMixin):
         retired = (snapshot.get("objective") or {}).get("retired_partners", {})
         eligible = {profile["id"] for profile in self.partner_manager.profiles()
                     if profile["enabled"] and profile["lifecycle_state"] == "active"}
+        # Not a partner whose own account refused it: reading as available proves nothing about that.
         return [member["id"] for member in snapshot["members"]
-                if member["id"] in retired and not member["identity_uncertain"]
+                if member["id"] in retired and retired[member["id"]].get("reason") != PARTNER_ACCOUNT_REFUSED
+                and not member["identity_uncertain"]
                 and member["id"] in eligible
                 and self.registry.get(member["id"]) is not None
                 and self.registry.get(member["id"]).adapter == member["adapter"]
@@ -2317,6 +2346,8 @@ class RoomService(RoomPromptMixin):
         if action == "reassess-objective" and any(value is not None for value in (execution_policy, objective_id, text)):
             raise RoomError("invalid_request")
         self._require_active_room(room_id)
+        if action != "pause" and _message_source == "user":
+            self._user_spoke(room_id, _message_target, "user_continue")
         binding = {"run_id": run_id, "revision": revision, "digest": digest}
         parameters = [objective_id] if action in {"pause", "resume"} else [binding]
         if action == "answer":
@@ -2612,6 +2643,7 @@ class RoomService(RoomPromptMixin):
             raise RoomError("user_native_permission_required")
         options = dict(run_id=run_id, revision=revision, digest=digest, user_message=user_message, source=source,
                        _request_identity=_request_identity, _runtime_update=_runtime_update, _message_target=_message_target)
+        self._user_spoke(room_id, _message_target, "user_continue")
         with self._one_action(room_id):
             try:
                 return await self._recover_native(room_id, request_id, **options)
@@ -2703,6 +2735,11 @@ class RoomService(RoomPromptMixin):
                     snapshot["objective"]["execution_policy"], True)
             if quota_failure:
                 quota_blocked = sorted(set(quota_blocked) | {quota_failure["provider"]})
+            if source != "user" or _BY_HOST.get():
+                # A partner whose own account refused it neither looks at the scene its call left
+                # nor takes retained work: the host's own continue does not try it again.
+                quota_blocked = sorted(set(quota_blocked) | {provider for provider, entry in retired.items()
+                                                             if entry.get("reason") == PARTNER_ACCOUNT_REFUSED})
             runtime_change = None
             if _runtime_update:
                 snapshot = self._snapshot(room_id)
@@ -5155,6 +5192,29 @@ class RoomService(RoomPromptMixin):
                     worker.add_done_callback(self._worker_done)
         return self._snapshot(room_id)
 
+    def _user_spoke(self, room_id, target, source):
+        """The user's own word to the room. A partner whose own account refused
+        its call may try once more: the user may have fixed that account. The
+        host never does this by itself (BY_HOST)."""
+        if _BY_HOST.get():
+            return
+        partners = None if target in {"all", "both"} else {partner_of(target)}
+        try:
+            self.store.release_account_refusals(room_id, partners, source=source)
+        except RoomError:
+            pass  # The action itself says what is wrong with the room.
+
+    def _partner_account_changed(self, partners):
+        """The user changed these partners' login or settings, or enabled them
+        again: in every active room, a call their account refused may go again."""
+        for room in self.store.list_rooms()["rooms"]:
+            try:
+                released = self.store.release_account_refusals(room["id"], set(partners), source="partner_settings")
+            except RoomError:
+                continue
+            if released:
+                self._wake(room["id"])
+
     def user_continues(self, room_id, target="all"):
         """The user told the room to go on. This host only holds the partners
         in one room; whether a partner can work is the partner's to answer.
@@ -5192,6 +5252,8 @@ class RoomService(RoomPromptMixin):
                     if intent is not None or update else None)
         if identity is not None and self.store.natural_message_seen(room_id, request_id, identity):
             return self._snapshot(room_id)
+        if source == "user":
+            self._user_spoke(room_id, target, "user_message")
         try:
             with self._one_action(room_id):
                 return self._after_message(room_id,
@@ -6187,7 +6249,11 @@ class RoomService(RoomPromptMixin):
         else:
             self._auto_continues.pop(room_id, None)
             return
-        if code != "task_block" and self._account_refused(snapshot):
+        refused = (self.store.stop_refused_by(room_id)
+                   if code != "task_block" and team.get("stop_reason") in _ACCOUNT_REFUSAL_STOPS else None)
+        # A partner whose own account refused the call leaves the objective, and the
+        # host continues without it; with nobody to carry on, the stop is the user's.
+        if refused is not None and not self.store.retire_refused_account(room_id, refused):
             self._auto_continues.pop(room_id, None)
             return
         key = (snapshot["current_run"]["id"], code)
@@ -6350,7 +6416,9 @@ class RoomService(RoomPromptMixin):
             return
         if self.partner_manager is not None:
             retired_partners = (snapshot.get("objective") or {}).get("retired_partners") or {}
-            retired = list(retired_partners)
+            # A partner whose own account refused it is not waited for: its account does not
+            # come back by itself, and reading as available proves nothing about that.
+            retired = [provider for provider, item in retired_partners.items() if item.get("reason") != PARTNER_ACCOUNT_REFUSED]
             if self.invoke is None:
                 await self.partner_manager.refresh_availability(retired)
             refused_at = {provider: item.get("at") for provider, item in retired_partners.items()
@@ -7975,14 +8043,16 @@ class RoomService(RoomPromptMixin):
                     retire_reason = NATIVE_PREFLIGHT_FAILED
                 elif (account_refused_cleanly(result)
                         and self.store.finish_quota_job(
-                            job["id"], NATIVE_PREFLIGHT_FAILED, peer_required=True,
+                            job["id"], PARTNER_ACCOUNT_REFUSED,
                             message=_visible(result["provider_said"])[:1000]
                             if isinstance(result.get("provider_said"), str) else "")):
                     # One partner's account refusing it is that partner's
                     # trouble: it leaves this objective with what its provider
-                    # said shown as its message, and the others carry on.
-                    # Stopping here interrupted partners in the middle of work.
-                    retire_reason = NATIVE_PREFLIGHT_FAILED
+                    # said shown as its message, and the others carry on, or
+                    # wait for their own quota. Stopping here interrupted
+                    # partners in the middle of work. Only with nobody able to
+                    # take its work does the room stop for the user.
+                    retire_reason = PARTNER_ACCOUNT_REFUSED
                 else:
                     self._finish(job, result)
                     self._carry_requests_to_holders(room_id)
@@ -8092,6 +8162,9 @@ class RoomService(RoomPromptMixin):
             for lane in self.store.idle_parallel_sessions(room_id, provider):
                 self.store.retire_quota(room_id, lane, reason, files=project["files"] if project else (),
                                         revision=project["revision"] if project else None)
+        elif handled and reason == PARTNER_ACCOUNT_REFUSED and self.store.session_idle(room_id, partner_of(provider)):
+            # The account refused one parallel session: the partner and its other sessions share it.
+            return self._retire_quota(room_id, partner_of(provider), reason)
         return handled
 
     async def _halt_team_peers(self, room_id):
