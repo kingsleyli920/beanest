@@ -2395,7 +2395,8 @@ class TeamStore:
                 others.add(row["owner"])
         for member in members:
             if (partner_of(member) == partner_of(provider) or member in reserved or not able(task, member)
-                    or not others <= {member} or not self.objectives.session_available(db, room_id, member)
+                    or not others <= {member} or paths & self._set_aside_paths(db, room_id, context["run_id"], member)
+                    or not self.objectives.session_available(db, room_id, member)
                     or db.execute("SELECT status FROM members WHERE room_id=? AND provider=?", (room_id, member)).fetchone()[0] != "idle"
                     or db.execute("SELECT 1 FROM jobs WHERE room_id=? AND provider=? AND status IN ('queued','working') LIMIT 1",
                                   (room_id, member)).fetchone()):
@@ -2448,13 +2449,17 @@ class TeamStore:
                           (room_id, job["id"])).fetchone() is not None
 
     def _hold_back_task(self, db, job, context, error):
-        """Block a failed call's task by the host's hand; its partner waits, the rest goes on."""
+        """Block a failed call's task by the host's hand; the rest goes on.
+
+        Holding back is about that one task: it stays its partner's, and the
+        host's continue hands it back to it. The partner itself waits for
+        nobody: it is not marked as waiting for the user and takes other work
+        meanwhile, except a task on the files the held task lists, whose
+        unpublished edits its private copy still holds (_set_aside_paths).
+        """
         room_id, provider = job["room_id"], job["provider"]
         db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause=NULL "
                    "WHERE room_id=? AND run_id=? AND id=?", (error, room_id, context["run_id"], context["task_id"]))
-        # The partner keeps what it wrote for this task in its private tree: it gets no other
-        # task meanwhile, and the host's continue hands this one back to it.
-        db.execute("UPDATE members SET status='needs_user' WHERE room_id=? AND provider=?", (room_id, provider))
         running = [row[0] for row in db.execute("SELECT id FROM jobs WHERE room_id=? AND id<>? AND status='working' "
                                                 "ORDER BY rowid", (room_id, job["id"]))]
         self.store._event(db, room_id, "task_blocked_on_failure", sender="system", job_id=job["id"],
@@ -4055,14 +4060,29 @@ class TeamStore:
         abilities = self._abilities(db, room_id)
         builders = [member for member in members if roles.can(abilities, member, "work")]
         reserved = self._held_back(db, room_id)
+        run_id, aside = self.team(db, room_id)["current_run_id"], {}
 
         def able(task, member):
             return task["capability"] in self.store.task_capabilities(member) and (member in builders or not builders)
 
+        def apart(task, member):
+            if member not in aside:
+                aside[member] = self._set_aside_paths(db, room_id, run_id, member)
+            return not aside[member] & {path.casefold() for path in json.loads(task["write_paths_json"])}
+
         def can_take(task, member):
-            return able(task, member) and (member not in reserved
-                                           or all(other in reserved for other in members if able(task, other)))
+            return able(task, member) and apart(task, member) and (
+                member not in reserved or all(other in reserved for other in members if able(task, other)))
         return able, can_take
+
+    @staticmethod
+    def _set_aside_paths(db, room_id, run_id, member):
+        """Files a member's own blocked task lists. Its private copy may still hold that task's
+        unpublished edits to them, so it is not handed another task on those files meanwhile:
+        that task's result would carry them along. Other work it may take."""
+        return {path.casefold() for row in db.execute(
+            "SELECT write_paths_json FROM shared_tasks WHERE room_id=? AND run_id=? AND owner=? AND status='blocked'",
+            (room_id, run_id, member)) for path in json.loads(row[0])}
 
     def _take_from_pool(self, db, room_id, members):
         """Hand each free member the next ready task nobody has taken.

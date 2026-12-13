@@ -6321,7 +6321,8 @@ class RoomStore:
             if uncertain:
                 status, member_status = "unknown", "unknown"
             elif error:
-                status, member_status = "failed", "idle" if confined else "needs_user" if held_back else "failed"
+                # A held-back task waits for the host's continue, not its partner for the user.
+                status, member_status = "failed", "idle" if confined or held_back else "failed"
             else:
                 status = "completed"
                 member_status = "needs_user" if state == "needs_user" else "idle"
