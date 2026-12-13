@@ -79,7 +79,9 @@ class NativePermissionPolicyHTTPTests(unittest.TestCase):
             self.assertNotIn("source writeback restriction", call["prompt"])
             self.assertIn("no separate source-writeback approval", call["prompt"])
             # Catches the Full Access prompt telling partners to leave the source alone, so some land the result there and some do not.
-            self.assertIn("apply the same owned changes to the source project", call["prompt"])
+            self.assertIn("apply the same changes to the source project", call["prompt"])
+            # Catches the old ownership limit on the source ("change only your owned paths there").
+            self.assertNotIn("owned paths there", call["prompt"])
             self.assertNotIn("without changing it", call["prompt"])
 
     def test_full_access_preserves_a_real_user_source_prohibition(self):
