@@ -19,7 +19,9 @@ Files in the call directory:
 An abandoned call does not run for ever: once no service has touched the lease
 for the unclaimed limit, or the call's own deadline passes, this ends the CLI
 and everything it started that it saw. Time asleep does not count toward the
-unclaimed limit.
+unclaimed limit. A call whose directory is gone can never be followed, so it
+is ended at once; and whatever else goes wrong here, the CLI is ended rather
+than left running with nobody to end it.
 
 Standard library only, all imported here at the start: an upgrade replaces the
 application, this file and the interpreter's files with it, while a call it
@@ -53,6 +55,15 @@ def _write(directory, name, value):
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, os.path.join(directory, name))
+
+
+def _save(directory, name, value):
+    """_write, reporting failure instead of raising (a directory removed under the call)."""
+    try:
+        _write(directory, name, value)
+        return True
+    except OSError:
+        return False
 
 
 def _table():
@@ -95,11 +106,13 @@ def _track(cli, owned, table):
     return added
 
 
-def _signal_owned(cli, owned, sig):
-    try:
-        os.killpg(cli, sig)
-    except OSError:
-        pass
+def _signal_owned(cli, owned, sig, group=True):
+    """Signal the CLI's group (while the CLI is unreaped its PID is not reused) and what was seen of the call."""
+    if group:
+        try:
+            os.killpg(cli, sig)
+        except OSError:
+            pass
     table = _table()
     for pid, started in owned.items():
         row = table.get(pid)
@@ -135,9 +148,6 @@ def main(argv):
     finally:
         os.close(stdin)
         os.close(output)
-    table = _table()
-    _write(directory, 'started.json', {'version': VERSION, 'runner': _identity(table, os.getpid()),
-                                       'cli': _identity(table, child.pid)})
     finished, status = threading.Event(), {}
 
     def wait():
@@ -145,6 +155,26 @@ def main(argv):
         finished.set()
 
     threading.Thread(target=wait, daemon=True).start()
+    owned = {}
+    try:
+        return _follow(directory, deadline, unclaimed, child, finished, status, terminate, owned)
+    except BaseException:
+        # Whatever went wrong here, the CLI is not left running without its runner.
+        _end(child.pid, owned, finished)
+        raise
+
+
+def _end(cli, owned, finished):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        _signal_owned(cli, owned, sig, group=not finished.is_set())
+        finished.wait(TERM_GRACE_SECONDS)
+    finished.wait()
+
+
+def _follow(directory, deadline, unclaimed, child, finished, status, terminate, owned):
+    table = _table()
+    started = _save(directory, 'started.json', {'version': VERSION, 'runner': _identity(table, os.getpid()),
+                                                'cli': _identity(table, child.pid)})
     lease = os.path.join(directory, 'lease')
 
     def touched():
@@ -154,14 +184,17 @@ def main(argv):
             return None
 
     seen, changed_at, tracked_at = touched(), time.monotonic(), None
-    owned, ended = {}, None
-    while not finished.wait(POLL_SECONDS):
+    ended = None if started else 'directory_gone'
+    while ended is None and not finished.wait(POLL_SECONDS):
         now = time.monotonic()
         current = touched()
         if current != seen:
             seen, changed_at = current, now
         if terminate.is_set():
             ended = 'terminated'
+        elif current is None and not os.path.isdir(directory):
+            # No record is left to follow the call by.
+            ended = 'directory_gone'
         elif deadline is not None and time.time() >= deadline:
             ended = 'deadline'
         elif now - changed_at >= unclaimed:
@@ -171,15 +204,12 @@ def main(argv):
         if now - changed_at >= AWAY_SECONDS and (tracked_at is None or now - tracked_at >= TRACK_EVERY_SECONDS):
             tracked_at = now
             if _track(child.pid, owned, _table()):
-                _write(directory, 'owned.json', {'version': VERSION, 'processes': owned})
+                _save(directory, 'owned.json', {'version': VERSION, 'processes': owned})
     if ended is not None:
         _track(child.pid, owned, _table())
-        _write(directory, 'owned.json', {'version': VERSION, 'processes': owned})
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            _signal_owned(child.pid, owned, sig)
-            finished.wait(TERM_GRACE_SECONDS)
-        finished.wait()
-    _write(directory, 'exit.json', {'version': VERSION, 'returncode': status['code'], 'ended': ended})
+        _save(directory, 'owned.json', {'version': VERSION, 'processes': owned})
+        _end(child.pid, owned, finished)
+    _save(directory, 'exit.json', {'version': VERSION, 'returncode': status['code'], 'ended': ended})
     return 0
 
 

@@ -310,6 +310,19 @@ sys.exit({exit_code})
             await until(lambda: gone(grandchild) and all(gone(pid) for pid in self.started_pids()))
             self.assertEqual(native.native_call_problem(call.directory), 'ended_unclaimed')
 
+    async def test_a_call_whose_records_are_deleted_is_ended_by_its_runner(self):
+        # Catches: a call nobody can ever follow again (its directory removed with the
+        # app's data) running on, or its runner dying and leaving the CLI on its own.
+        with self.make_stub():
+            call, activity = self.new_call(), []
+            task = self.start(call, activity)
+            await until(lambda: len(activity) >= 2)
+            await self.detach(task, call)
+            launch = json.loads((call.directory / 'launch.json').read_text())
+            shutil.rmtree(call.directory)
+            await until(lambda: gone(launch['cli']['pid']) and gone(launch['runner']['pid']), seconds=20,
+                        message='the call ran on after its records were deleted')
+
     async def test_a_call_past_its_deadline_while_unfollowed_ends_as_a_timeout(self):
         # Catches: the call's own deadline lapsing because the host that enforced it was gone.
         with self.make_stub():
