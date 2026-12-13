@@ -601,6 +601,50 @@ def _claude_native_error_code(event: dict, session_id: str | None = None) -> str
     return 'unknown_provider_error'
 
 
+# Claude Code's typed labels for a model service that failed on its own side: the
+# stream-json assistant message reporting the error carries `error` (server_error when
+# a 5xx or 529 ends the turn, overloaded at capacity), and the terminal result carries
+# `api_error_status`, the HTTP status of the error that ended the turn.
+_CLAUDE_SERVER_LABELS = frozenset({'server_error', 'overloaded'})
+
+
+def claude_server_fault(lines) -> dict | None:
+    """{'http_status': N}, or {} with no status, when the model service itself ended
+    this Claude turn with an error; None otherwise.
+
+    Only typed fields are read, never the error prose. The one terminal result must be
+    an error (terminal_reason, when given, api_error) whose api_error_status is 500-599,
+    or that gives no status while the last main-chain assistant message is labelled
+    server_error or overloaded. A rate limit, quota, login, refused request, a subagent's
+    error or a connection that dropped without a status is not one and keeps its path.
+    """
+    results, label = [], None
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return None
+        if not isinstance(event, dict):
+            continue
+        if event.get('type') == 'assistant':
+            if (event.get('parent_tool_use_id') is None and event.get('parentToolUseID') is None
+                    and event.get('isSidechain') in (None, False)):
+                label = event.get('error')
+        elif event.get('type') == 'result':
+            results.append(event)
+    if len(results) != 1 or results[0].get('is_error') is not True:
+        return None
+    result = results[0]
+    if result.get('terminal_reason', 'api_error') != 'api_error':
+        return None
+    status = result.get('api_error_status')
+    if type(status) is int:
+        return {'http_status': status} if 500 <= status <= 599 else None
+    if status is None and isinstance(label, str) and label in _CLAUDE_SERVER_LABELS:
+        return {}
+    return None
+
+
 def _strict_json(raw):
     def unique(pairs):
         value = {}

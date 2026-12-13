@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import hashlib
 import inspect
 import json
@@ -24,7 +23,7 @@ from . import job_progress, native_adapters, native_workspace
 from . import room_projection, room_media, git_status, code_delivery
 from .agent_registry import AgentRegistry, bean_styles, bounded_session_id, default_registry, safe_agent_id, safe_member_id
 from .execution_policy import seconds_available, deadline_reached, task_settled
-from .stop_policy import continues_after_recovery_audit, continues_automatically, host_block_recoverable
+from .stop_policy import BY_HOST, continues_after_recovery_audit, continues_automatically, host_block_recoverable
 from .room_store import PROJECT_MODES, WORK_MODES, MAX_INSPECTION_CONTEXT_BYTES, NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, RoomError, RoomStore, checked_id, checked_text, checked_message, checked_target, checked_lifecycle_action
 from .project_workspace import ProjectWorkspace, ProjectWorkspaceError, project_digest
 from .project_catalog import ProjectCatalog, ProjectCatalogError
@@ -208,7 +207,7 @@ _ACTION_AUDIT_SECONDS = 60
 _USER_NAMED_SECONDS = 120
 # Set while the host continues a room by itself (an automatic continue, a
 # quota wait ending). What only the user's own word may do checks it.
-_BY_HOST = contextvars.ContextVar("beanest_by_host", default=False)
+_BY_HOST = BY_HOST
 # A display read is reused only when computing it took at least this long, so a
 # short room always reads afresh; then for ten times what it took, within these
 # bounds, so that reading one room costs the shared loop about a tenth of its time.
@@ -6695,7 +6694,16 @@ class RoomService(RoomPromptMixin):
                 state = native_workspace.prepare_workspace(destination / name, export, incoming,
                                                              cancelled=cancelled, **kwargs)
             else:
-                state = native_workspace.sync_workspace(state["project"], state, export, incoming, cancelled=cancelled)
+                # Unpublished work that meets a newer shared version is merged as git
+                # merges, except files the host holds frozen for an audit of exact bytes.
+                frozen = set(self.store.partner_retained_files(job["room_id"], job["provider"]))
+                if directed_retained:
+                    frozen.update(file["path"] for file in directed_retained["observation"]["files"])
+                if job["team"]["job_phase"] == "plan":
+                    earlier = self.store.native_preexisting_work_candidate(job["room_id"], job["id"])
+                    frozen.update(earlier["write_paths"] if earlier else [])
+                state = native_workspace.sync_workspace(state["project"], state, export, incoming, cancelled=cancelled,
+                                                        merge=True, frozen=frozen)
             state.update(revision=incoming["revision"], index_sha256=incoming["index_sha256"], blocked=[])
             if directed_retained and state["project"] == directed_retained["source_project"]:
                 paths = [file["path"] for file in directed_retained["observation"]["files"]]
@@ -6850,6 +6858,97 @@ class RoomService(RoomPromptMixin):
         self.store.save_native_workspace(job["room_id"], job["provider"], state)
         self.store.record_native_merge(job["id"], revision=revision, merged=merged, conflicts=conflicted)
         return state, merged, conflicted
+
+    def _extend_to_reply_files(self, job, parsed):
+        """Files a work reply sends outside its task join the task, as its own extend
+        would add them: write_paths only show the board what a task changes, as in a
+        native room (_grant_free_paths). Team validation still decides the extend."""
+        if job["team"]["job_phase"] != "work" or not parsed.get("files"):
+            return
+        task = next((item for item in self.store.snapshot(job["room_id"])["team"]["tasks"]
+                     if item["id"] == job["team"]["task_id"]), None)
+        if task is None:
+            return
+        allowed = _with_extension(task["write_paths"], self._extension_paths(job, parsed))
+        free = [file["path"] for file in parsed["files"] if isinstance(file, dict)
+                and isinstance(file.get("path"), str) and file["path"] not in allowed]
+        self._grant_free_paths(job, parsed, task, allowed, list(dict.fromkeys(free)))
+
+    @staticmethod
+    def _shared_versions(project, paths, revision):
+        """{path: (entry, exact bytes)} of the files among paths that exist at revision."""
+        if isinstance(project, FolderWorkspace):
+            entries = {}
+            for offset in range(0, len(paths), 16):
+                entries.update({entry["path"]: entry for entry in
+                                project.metadata_for_paths(paths[offset:offset + 16], revision=revision)})
+            present = [path for path in paths if path in entries]
+            raw = {}
+            for offset in range(0, len(present), 16):
+                raw.update(project.raw_files_for_paths(present[offset:offset + 16], revision=revision))
+            return {path: (entries[path], raw[path]) for path in present}
+        wanted = set(paths)
+        return {file["path"]: (file, file["content"].encode("utf-8"))
+                for file in project.snapshot(revision=revision)["files"] if file["path"] in wanted}
+
+    def _merge_newer_reply(self, job, parsed):
+        """Merge into a work reply's files what other results published since the revision it was written on.
+
+        A reply room's counterpart of _merge_newer_shared. Each file the shared
+        copy changed since then is merged three ways, as git merges it, from that
+        revision's bytes, the shared bytes and the reply's. When all merge, the
+        reply's files carry the merged text, each on the shared bytes as its
+        previous version, and land on the newer revision; who wrote a file last
+        does not refuse it (TeamStore.make_grant). When one conflicts, nothing of
+        the reply lands: its complete is dropped and the task goes back to its
+        partner with each conflicting file between git's markers (TeamStore.finish,
+        merge_conflicts). A file whose stated previous version is not the one at
+        that revision is left as it is; the commit refuses it as before.
+        """
+        project = self._project(job["room_id"])
+        base = parsed["base_revision"]
+        head = (project.metadata_snapshot() if isinstance(project, FolderWorkspace) else project.snapshot())["revision"]
+        if head == base:
+            return
+        files = [file for file in parsed["files"] if isinstance(file, dict) and isinstance(file.get("path"), str)]
+        current = self._shared_versions(project, [file["path"] for file in files], head)
+        moved = [file for file in files if (current[file["path"]][0]["sha256"] if file["path"] in current else None)
+                 != file.get("previous_sha256")]
+        if not moved:
+            return
+        before = self._shared_versions(project, [file["path"] for file in moved], base)
+        if any((before[file["path"]][0]["sha256"] if file["path"] in before else None) != file.get("previous_sha256")
+               for file in moved):
+            return
+        results = []
+        for file in moved:
+            path = file["path"]
+            ours = file["content"].encode("utf-8") if isinstance(file.get("content"), str) else None
+            try:
+                text, clean = native_workspace.merge_text(before[path][1] if path in before else None, ours,
+                                                          current[path][1] if path in current else None,
+                                                          labels=("your reply", "base both started from", "shared copy (landed first)"))
+            except (OSError, subprocess.SubprocessError):
+                return  # git cannot run here: the commit refuses the file as before
+            results.append((file, text, clean))
+        conflicts = [(file["path"], text) for file, text, clean in results if not clean]
+        self.store.record_native_merge(job["id"], revision=head, merged=[] if conflicts else [file["path"] for file in moved],
+                                       conflicts=[path for path, _ in conflicts])
+        if conflicts:
+            job["native_merge_conflicts"] = [{"path": path, "sha256": hashlib.sha256(text).hexdigest() if text is not None else None,
+                                              **({"text": text.decode("utf-8")} if text is not None else {})}
+                                             for path, text in conflicts]
+            parsed["commands"] = [command for command in parsed["commands"] if command["type"] != "complete"]
+            parsed["files"] = []
+            return
+        grants = {}
+        for file, text, _ in results:
+            entry = current[file["path"]][0]
+            file.update(content=text.decode("utf-8"), previous_sha256=entry["sha256"])
+            if entry.get("owner") not in {None, job["provider"]}:
+                grants[file["path"]] = {"old_owner": entry["owner"], "new_owner": job["provider"], "sha256": entry["sha256"]}
+        job["reply_apply_revision"] = head
+        job["reply_merge_grants"] = grants
 
     @staticmethod
     def _private_digest(state, name):
@@ -7907,6 +8006,8 @@ class RoomService(RoomPromptMixin):
                                                        if isinstance(edit, dict))), revision=parsed["base_revision"])}
                         if job["mode"] == "project_folder" else project.snapshot(revision=parsed["base_revision"]))
                 parsed["files"] = expand_edits(base, parsed["edits"])
+            if job.get("team") and not native:
+                self._extend_to_reply_files(job, parsed)
             if job.get("team") and not self._validate_team_result(job, parsed):
                 self.store.finish_job(job["id"], session_id=identity, usage=usage,
                                       error="team_room_stopped")
@@ -7957,6 +8058,8 @@ class RoomService(RoomPromptMixin):
             try:
                 if parsed["base_revision"] != job.get("artifact_base_revision"):
                     raise RoomError("project_revision_conflict")
+                if job.get("team") and not native and parsed["files"]:
+                    self._merge_newer_reply(job, parsed)
                 if not self.store.accept_artifact_result(job["id"], identity,
                     base_revision=parsed["base_revision"], has_files=bool(parsed["files"])):
                     return
@@ -7971,8 +8074,12 @@ class RoomService(RoomPromptMixin):
                     # fail its task. Text proposed in a reply is still checked.
                     if not native and any(_SECRET.search(str(item.get("content", ""))) for item in parsed["files"] if isinstance(item, dict)):
                         raise RoomError("artifact_sensitive_content")
-                    committed = self._project(job["room_id"]).apply(job["provider"], job["id"], parsed["base_revision"], parsed["files"],
-                        **({"allow_disjoint": True, "ownership_grants": self.store.ownership_grant(job["id"])} if job.get("team") else {}),
+                    # A reply merged onto a newer revision lands on that one (_merge_newer_reply).
+                    committed = self._project(job["room_id"]).apply(job["provider"], job["id"],
+                        job.get("reply_apply_revision", parsed["base_revision"]), parsed["files"],
+                        **({"allow_disjoint": True, "ownership_grants": {**self.store.ownership_grant(job["id"]),
+                                                                          **job.get("reply_merge_grants", {})}}
+                           if job.get("team") else {}),
                         **({"native": True} if native else {}))
                     artifact_revision = committed["revision"]
                 if native:

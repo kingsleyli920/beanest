@@ -251,23 +251,58 @@ class NoDeclaredFilesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["objective"]["status"], "complete")
 
     async def test_a_read_only_room_still_writes_nothing(self):
-        # Catches the merge path or the dropped write_paths check opening a way to write
-        # under read-only permission.
-        original = self.handler
+        # Catches a read-only room handing a partner's tool write permission, or the merge path or the
+        # dropped write_paths check opening a way to write under read-only permission: a work call that
+        # changes a file its task does not list, whether it names the file in an extend or not, would
+        # have the file join its task and land. Tasks that list no file are handed out in a read-only
+        # room (they only run commands); the fake tool here writes anyway, as one ignoring its sandbox.
+        works = []
 
         def handler(agent, context, cwd):
-            if context["job"]["job_phase"] in {"work", "review", "help", "plan", "coordinate"}:
-                (cwd / "main.py").write_text("VALUE = 99\n")
-            return original(agent, context, cwd) if context["job"]["job_phase"] != "work" else native.native_reply(
-                context, [{"type": "complete", "task_id": context["task"]["id"], "result": "Changed main."}])
+            phase, board, task = context["job"]["job_phase"], context["team"], context["task"]
+            if phase in {"plan", "coordinate", "review", "help"}:
+                (cwd / "notes.md").write_text(f"Rewritten by {agent} while {phase}.\n")
+            if phase in {"plan", "coordinate"}:
+                commands = []
+                if not board["tasks"] and agent == board["plan_author"]:
+                    commands += [proposal("T1", paths=[], capability="python"), {"type": "claim", "task_id": "T1"}]
+                if board["tasks"] or commands:
+                    commands.append({"type": "plan_ready"})
+                return native.native_reply(context, commands)
+            if phase == "work":
+                works.append(task["id"])
+                (cwd / "main.py").write_text(f"VALUE = {len(works) + 1}\n")
+                commands = [{"type": "complete", "task_id": task["id"], "result": "Changed main."}]
+                if extend:
+                    commands.insert(0, {"type": "extend", "task_id": task["id"], "write_paths": ["main.py"]})
+                return native.native_reply(context, commands)
+            if phase == "review":
+                return native.native_reply(context, [{"type": "review", "task_id": task["id"], "verdict": "accept",
+                                                      "reason": "Read the exact result."}])
+            return native.NativeRoomServiceTests.handler(self, agent, context, cwd)
         self.fake.handler = handler
-        created = await self.create(permission="read_only")
-        await self.settle()
-        room = created["room"]["id"]
-        project = self.service._project(room)
-        self.assertEqual(project.metadata_snapshot()["revision"], 1)
-        self.assertEqual(project.files_for_paths(["main.py"])[0]["content"], "VALUE = 1\n")
-
+        for extend in (False, True):
+            with self.subTest(extend=extend):
+                works.clear()
+                self.fake.calls.clear()
+                created = await self.create(permission="read_only")
+                await self.settle()
+                room = created["room"]["id"]
+                result = await self.service.read_room(room)
+                self.assertTrue(works, "a work call ran")
+                self.assertEqual({call["permission"] for call in self.fake.calls}, {"read_only"},
+                                 "every tool call was started read-only")
+                project = self.service._project(room)
+                self.assertEqual(project.metadata_snapshot()["revision"], 1)
+                self.assertEqual([file["content"] for file in project.files_for_paths(["main.py", "notes.md"])],
+                                 ["VALUE = 1\n", "Original notes.\n"])
+                self.assertEqual(((self.source / "main.py").read_text(), (self.source / "notes.md").read_text()),
+                                 ("VALUE = 1\n", "Original notes.\n"))
+                task = result["team"]["tasks"][0]
+                self.assertEqual((task["write_paths"], task["result_version"]), ([], 0))
+                # Refused where the changes are collected, before any extend is weighed.
+                errors = [job["error"] for job in result["jobs"] if job["kind"] == "team_work"]
+                self.assertEqual(errors[0], "native_changes_not_imported")
 
 if __name__ == "__main__":
     unittest.main()

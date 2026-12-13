@@ -774,8 +774,19 @@ def discard_paths(workspace, previous_manifest, paths):
     return receipt, discarded
 
 
-def sync_workspace(workspace, previous_manifest, source_directory, source_manifest, *, cancelled=None):
-    """Sync one exact shared revision without replacing unsubmitted local work."""
+def sync_workspace(workspace, previous_manifest, source_directory, source_manifest, *, cancelled=None,
+                   merge=False, frozen=()):
+    """Sync one exact shared revision without replacing unsubmitted local work.
+
+    A file this tree changed and the shared revision changed too is a
+    concurrent change. Without merge the tree keeps its bytes and a
+    concurrent_changes conflict names the incoming and base versions. With
+    merge it is merged as merge_shared merges it: changes at different places
+    leave the merged text as this tree's change on top of the shared version,
+    and changes to the same lines leave git's markers with the three versions
+    kept under handoff. A path in frozen, a file already in conflict, and a
+    binary file or a removal on either side are never merged.
+    """
     root, source = _directory(workspace), _directory(source_directory)
     previous, incoming = _entries(previous_manifest), _entries(source_manifest)
     result = dict(previous)
@@ -821,9 +832,33 @@ def sync_workspace(workspace, previous_manifest, source_directory, source_manife
             continue
         if wanted_sha == before_sha:
             continue  # Preserve unpublished native bytes for the same owner.
+        text = clean = None
+        if merge and wanted and local_sha is not None and name not in conflicts and name not in frozen:
+            raw_wanted = _file(source, name).read_bytes()
+            if hashlib.sha256(raw_wanted).hexdigest() != wanted_sha:
+                raise NativeWorkspaceError("native_export_changed")
+            local = path.read_bytes()
+            text, clean = merge_text(_read_baseline(root, before) if before else None, local, raw_wanted)
+            if clean:
+                _replace_private(path, text)
+                _remember_baseline(root, source, wanted, cancelled)
+                result[name] = dict(wanted)
+                continue
         context.mkdir(mode=0o700, parents=True, exist_ok=True)
         conflict = {"kind": "concurrent_changes", "path": name, "baseline_sha256": before_sha,
                     "source_sha256": wanted_sha, "candidate_sha256": local_sha}
+        if name in conflicts and conflicts[name].get("markers") and conflicts[name].get("candidate_sha256") == local_sha:
+            # The file still holds the markers an earlier merge wrote: still nobody's version.
+            conflict["markers"] = True
+        if text is not None:
+            yours = context / "yours" / name
+            yours.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with yours.open("xb") as output:
+                output.write(local)
+            yours.chmod(0o600)
+            conflict["yours_path"] = str(yours)
+            _replace_private(path, text)
+            conflict.update(candidate_sha256=hashlib.sha256(text).hexdigest(), markers=True)
         if wanted:
             export = context / "incoming"
             export.mkdir(mode=0o700, exist_ok=True)
@@ -867,7 +902,7 @@ def _merge_text_form(raw):
     return None if any(ord(char) < 32 and char not in "\r\n\t" for char in content) else content
 
 
-def merge_text(base, ours, theirs):
+def merge_text(base, ours, theirs, labels=MERGE_LABELS):
     """Three-way merge of exact bytes, the way `git merge-file` merges a file.
 
     Returns (merged bytes, clean). base None means neither side had the file
@@ -886,8 +921,8 @@ def merge_text(base, ours, theirs):
             target = Path(folder) / label
             target.write_bytes(raw)
             names.append(str(target))
-        process = subprocess.run(["git", "merge-file", "-p", "-L", MERGE_LABELS[0], "-L", MERGE_LABELS[1],
-                                  "-L", MERGE_LABELS[2], *names], env=environment, capture_output=True, timeout=60)
+        process = subprocess.run(["git", "merge-file", "-p", "-L", labels[0], "-L", labels[1],
+                                  "-L", labels[2], *names], env=environment, capture_output=True, timeout=60)
     # The exit status is the number of conflicts; a failure is negative (255 here).
     if not 0 <= process.returncode < 128:
         raise NativeWorkspaceError("native_merge_failed")

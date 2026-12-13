@@ -1270,6 +1270,8 @@ class _Stream:
         self.model_retries = 0
         # Claude Code says when it compacted the session (system compact_boundary).
         self.compacted = False
+        # What adapters.claude_server_fault found in the finished turn, if anything.
+        self.server_fault = None
 
     def ignore(self, code, *, effects=False):
         """Skip content this parser does not recognize; the call carries on.
@@ -1644,8 +1646,16 @@ class _Stream:
             self.failure = self.failure or 'native_tool_result_missing'
         if actual is None or expected_session is not None and actual != expected_session:
             self.failure = self.failure or 'native_session_identity_mismatch'
+        self.server_fault = None
         if self.failure:
             result.update(status='failed', text='', failure_code=self.failure)
+        elif (self.agent == 'claude' and result['status'] != 'completed'
+              and result.get('failure_code') != 'subscription_limit_reached'
+              and (fault := adapters.claude_server_fault(self.final_lines)) is not None):
+            # Claude Code says the model service ended the turn with its own error: the
+            # room retries or hands the task over, as for any partner's provider_error.
+            self.server_fault = fault
+            result.update(status='failed', text='', failure_code='native_provider_error')
         elif exit_code and result.get('failure_code') != 'subscription_limit_reached':
             result.update(status='failed', failure_code='cli_nonzero_exit')
         elif result['status'] != 'completed' and 'failure_code' not in result:
@@ -1927,6 +1937,9 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
     if result.get('failure_code') == 'subscription_limit_reached':
         result['native_execution']['failure_diagnostic'] = {
             'phase': 'prompt', 'reason': 'provider_quota_exhausted', 'prompt_sent': True}
+    elif result.get('failure_code') == 'native_provider_error' and stream.server_fault is not None:
+        result['native_execution']['failure_diagnostic'] = {
+            'phase': 'prompt', 'reason': 'provider_error', 'prompt_sent': True, **stream.server_fault}
     result['cleanup_confirmed'] = cleanup_confirmed
     if not cleanup_confirmed:
         result.update(status='failed', failure_code='native_cleanup_unconfirmed')

@@ -9,6 +9,26 @@ from unittest.mock import patch
 
 import test_native_room_service as native
 from test_native_room_service import native_reply
+from wait_support import poll_async
+
+
+def others_running(service, job_id):
+    """Whether another call of this job's room is queued or running."""
+    with service.store._connection() as db:
+        return db.execute("SELECT 1 FROM jobs WHERE room_id=(SELECT room_id FROM jobs WHERE id=?) AND id<>? "
+                          "AND status IN ('queued','working') LIMIT 1", (job_id, job_id)).fetchone() is not None
+
+
+async def until_alone(service, job_id):
+    """Wait until no other call of this job's room is queued or running.
+
+    Work starts on the plan author's list while the other partner may still be
+    planning. A work or review call that fails while another call runs is held
+    back to its own task and retried instead of stopping the room, and a stop
+    then also ends that other call. A test about one call stopping the room
+    lets that call end only once it is alone.
+    """
+    await poll_async(lambda: others_running(service, job_id), lambda running: not running)
 
 
 # (phase, failure code, native status) pairs that previously stopped a room
@@ -38,6 +58,10 @@ class UnconfirmedRestartTests(unittest.IsolatedAsyncioTestCase):
             context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
             if context["job"]["job_phase"] == phase and not fired["done"]:
                 fired["done"] = True
+                if phase in {"work", "review"}:
+                    # Only these can be held back to their task. A failed planning call stops the
+                    # room anyway, and waiting for the other planner could wait on this partner.
+                    await until_alone(self.service, context["job"]["id"])
                 self.fake.failure = {"status": status, "failure_code": code}
                 try:
                     return await base(self.fake, adapter, prompt, cwd, session_id=session_id, timeout=timeout, **options)
@@ -176,6 +200,7 @@ class UnconfirmedRestartTests(unittest.IsolatedAsyncioTestCase):
             context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
             if context["job"]["job_phase"] == "work" and not fired["done"]:
                 fired["done"] = True
+                await until_alone(self.service, context["job"]["id"])  # Only this call ends with the stop.
                 self.fake.failure = {"status": "failed", "failure_code": "cli_nonzero_exit", "cleanup_confirmed": False,
                     "native_execution": {"permission": options["permission"], "tool_calls": 1, "tool_results": 1,
                                          "cleanup_confirmed": False, "side_effects_possible": True, "exit_code": 1,
@@ -273,7 +298,7 @@ class KilledHostTests(unittest.IsolatedAsyncioTestCase):
 
     async def kill_host_during_work(self, *, tracked=True):
         """Returns the room and the process the cut-off call had launched, still running."""
-        working, base, launched = asyncio.Event(), type(self.fake).__call__, []
+        working, base, launched, held = asyncio.Event(), type(self.fake).__call__, [], []
         async def transport(adapter, prompt, cwd, session_id=None, timeout=None, **options):
             context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
             if context["job"]["job_phase"] == "work" and not working.is_set():
@@ -281,12 +306,15 @@ class KilledHostTests(unittest.IsolatedAsyncioTestCase):
                 self.addCleanup(lambda: launched[0].poll() is None and launched[0].kill())
                 if tracked:
                     options["on_process"](launched[0].pid)
+                held.append(context["job"]["id"])
                 working.set()
                 await asyncio.Event().wait()
             return await base(self.fake, adapter, prompt, cwd, session_id=session_id, timeout=timeout, **options)
         self.service.native_invoke = transport
         room_id = (await self.create())["room"]["id"]
         await asyncio.wait_for(working.wait(), 5)
+        # The host dies under this work call alone, not also under the other partner's planning.
+        await until_alone(self.service, held[0])
         # The database exactly as a killed process leaves it: a call still working.
         database = self.root / "rooms.sqlite3"
         frozen = sqlite3.connect(":memory:")

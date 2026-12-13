@@ -81,6 +81,93 @@ class RejectionBlocksTask(confined.ConfinedCallFailure):
         self.assertEqual(self.work_jobs(final, "T1"), [("failed", "team_scope_conflict"), ("completed", None)])
         self.assertEqual(final["current_run"]["number"], 1, "no new run was started")
 
+    async def test_a_partner_whose_task_is_held_back_does_not_read_as_waiting_for_the_user(self):
+        # Catches the held-back partner being marked needs_user: the room read as waiting for the user while
+        # the other partner was still at work, though only the host's own continue was needed for the task.
+        self.plan = [plan("T1"), plan("T2")]
+        self.refuse("T1", "team_scope_conflict")
+        seen = {}
+
+        async def look_once_t1_is_blocked():
+            state = await self.state()
+            if {task["id"]: task["status"] for task in state["team"]["tasks"]}.get("T1") != "blocked":
+                return False
+            seen.update(members={member["id"]: member["status"] for member in state["members"]}, room=state["room"]["status"])
+            return True
+        self.holds["T2"] = look_once_t1_is_blocked
+        await self.create(["claude", "codex"])
+        await self.settle()
+        self.assertEqual(seen, {"members": {"claude": "idle", "codex": "working"}, "room": "running"})
+        final = await self.continue_by_host()
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+        self.assertEqual(self.workers()["T1"], "claude", "the held-back task stayed its owner's")
+
+    async def test_a_partner_whose_task_is_held_back_takes_other_ready_work(self):
+        # Catches the opposite mistake: the held-back partner sitting idle while ready work waits.
+        self.plan = [plan("T1"), plan("T2"), plan("T3")]
+        self.refuse("T1", "team_scope_conflict")
+        self.holds["T2"] = self.started("T3", 1)
+        await self.create(["claude", "codex"])
+        await self.settle()
+        self.assertEqual(sorted(self.works[:2]), [("claude", "T1"), ("codex", "T2")])  # side by side, in either order
+        self.assertEqual(self.works[2], ("claude", "T3"))
+        final = await self.continue_by_host()
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+        self.assertEqual({task["id"]: task["owner"] for task in final["team"]["tasks"]}, {"T1": "claude", "T2": "codex", "T3": "claude"})
+
+    async def test_a_held_back_partner_is_not_given_a_task_on_the_files_its_held_task_lists(self):
+        # Catches the held-back partner taking another task on the same file from its own private copy, which
+        # still holds the refused task's unpublished edits: they landed with the other task's result, unreviewed.
+        self.plan = [plan("T1"), plan("T2"), plan("T3", paths=["T1.py"])]
+        self.refuse("T1", "team_scope_conflict")
+        self.holds["T2"] = self.until_blocked("T1")
+        await self.create(["claude", "codex"])
+        await self.settle()
+        state = await self.state()
+        self.assertEqual(sorted(self.works[:2]), [("claude", "T1"), ("codex", "T2")])  # side by side, in either order
+        self.assertEqual(self.works[2], ("codex", "T3"))
+        t3 = next(task for task in state["team"]["tasks"] if task["id"] == "T3")
+        self.assertEqual((t3["owner"], t3["status"]), ("codex", "accepted"))
+        shared = self.service.store.native_workspace(self.room_id, "codex")
+        self.assertEqual((pool.Path(shared["project"]) / "T1.py").read_text(), "# T3 by codex\n")
+        # T1 goes back to claude and meets T3's result through the merge, not inside it. (This fake
+        # partner rewrites the whole file, so the two meet on the same line.) Its unpublished edit
+        # meets T3's result as the call starts: claude's copy holds both between git's markers.
+        await self.continue_by_host()
+        self.assertEqual(self.works[3], ("claude", "T1"))
+        resumed = [call["context"] for call in self.fake.calls if call["context"]["self"] == "claude"
+                   and call["context"]["job"]["job_phase"] == "work" and (call["context"]["task"] or {}).get("id") == "T1"][-1]
+        self.assertEqual([(item["path"], item.get("markers")) for item in resumed["native_workspace"]["conflicts"]],
+                         [("T1.py", True)])
+
+    async def test_a_held_file_keeps_its_exact_bytes_when_a_newer_shared_copy_meets_it(self):
+        # Catches the start-of-call merge reaching a file the host holds for its audit of exact bytes:
+        # T1's refused edits are kept as recorded while codex's T3 lands on the same file, and claude's
+        # next call (T3's review) must find its copy as recorded, not rewritten with git's markers.
+        self.plan = [plan("T1"), plan("T2"), plan("T3", paths=["T1.py"])]
+        original = self.service._validate_team_result
+
+        def validate(job, parsed):
+            team = job.get("team") or {}
+            if team.get("job_phase") == "work" and team.get("task_id") == "T1":
+                raise RoomError("invalid_team_task")
+            return original(job, parsed)
+        patcher = patch.object(self.service, "_validate_team_result", side_effect=validate)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.holds["T2"] = self.until_blocked("T1")
+        await self.create(["claude", "codex"])
+        await self.settle()
+        self.assertEqual(sorted(self.works[:3]), [("claude", "T1"), ("claude", "T1"), ("codex", "T2")])  # in either order
+        self.assertEqual(self.works[3:], [("codex", "T3")])
+        self.assertEqual(list(self.service.store.partner_retained_files(self.room_id, "claude")), ["T1.py"])
+        private = pool.Path(self.service.store.native_workspace(self.room_id, "claude")["project"])
+        self.assertEqual((private / "T1.py").read_text(), "# T1 by claude\n")
+        state = await self.state()
+        self.assertEqual(self.service._project(self.room_id).files_for_paths(["T1.py"])[0]["content"], "# T3 by codex\n")
+        self.assertEqual([(item["path"], item.get("markers")) for item in self.service.store.native_workspace(
+            self.room_id, "claude")["conflicts"]], [("T1.py", None)], state["team"])
+
     async def test_a_refused_reply_that_changed_files_outside_its_task_still_stops_the_room(self):
         # Catches the narrower block reaching a call whose effects reach past its own task.
         self.plan = [plan("T1"), plan("T2")]

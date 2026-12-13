@@ -459,14 +459,19 @@ class TeamProtocolArtifactBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["jobs"][0]["error"], "team_capability_unavailable")
         self.assertEqual(snapshot["team"]["tasks"], [])
 
-    def test_work_file_payload_cannot_expand_its_declared_task_scope(self):
+    def test_a_work_file_outside_its_declared_task_joins_the_task(self):
+        # Was team_scope_conflict. write_paths only show the board what a task changes;
+        # as in a native room, a file the work reply also sends joins its task.
         room_id = self.project_room()
         job = self.work(room_id)
         self.deliver(job, response([{"type": "complete", "task_id": "main", "result": "Candidate."}],
-            project=True, files=[{"path": "other.py", "previous_sha256": None, "content": "value = 1\n"}]))
+            project=True, files=[{"path": "main.py", "previous_sha256": None, "content": "value = 1\n"},
+                                 {"path": "other.py", "previous_sha256": None, "content": "value = 2\n"}]))
         snapshot = self.service.store.snapshot(room_id)
-        self.assertEqual(next(item for item in snapshot["jobs"] if item["id"] == job["id"])["error"], "team_scope_conflict")
-        self.assertEqual(self.service._project(room_id).snapshot()["revision"], 0)
+        self.assertIsNone(next(item for item in snapshot["jobs"] if item["id"] == job["id"])["error"])
+        self.assertEqual([file["path"] for file in self.service._project(room_id).snapshot()["files"]], ["main.py", "other.py"])
+        self.assertEqual(next(task for task in snapshot["team"]["tasks"] if task["id"] == "main")["write_paths"],
+                         ["main.py", "other.py"])
 
 
 if __name__ == "__main__":

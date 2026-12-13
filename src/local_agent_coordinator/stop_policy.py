@@ -12,8 +12,13 @@ sort out, so neither is a user stop. A single call that ran out of time
 (deadline_exceeded) is an ordinary failed call; the limits the user set stop
 as objective_calls_exhausted and objective_deadline_exceeded.
 """
+import contextvars
+
 from .block_contract import USER_BLOCK_CAUSES
 
+# Set while the host continues a room by itself (an automatic continue, a quota
+# wait ending). What only the user's own word may do checks it.
+BY_HOST = contextvars.ContextVar("beanest_by_host", default=False)
 # The host's own tries on one task since the user last spoke: continuing a stop
 # its call caused, reopening its block, retrying or handing over its failed call
 # in place, asking for a corrected reply, recovering a scene it left. Then the

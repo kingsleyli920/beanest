@@ -11,7 +11,9 @@ from uuid import uuid4
 import test_long_team_result_http as http
 import test_native_revision_ancestor_http as ancestor
 import test_native_room_service as native
+from test_native_unconfirmed_restart import others_running
 from test_team_store import proposal
+from wait_support import poll_async, scaled
 
 
 class NativeDiagnosticReviewHTTPTests(unittest.TestCase):
@@ -49,13 +51,14 @@ class NativeDiagnosticReviewHTTPTests(unittest.TestCase):
                 if task_id == "T2" and not self.failure_injected:
                     # The successful T1 delivery and review are real HTTP-run
                     # results, not rows manufactured for recovery eligibility.
-                    for _ in range(400):
-                        snapshot = self.service.store.snapshot(self.room_id)
-                        first = next(item for item in snapshot["team"]["tasks"] if item["id"] == "T1")
-                        if first["status"] == "accepted":
-                            break
-                        await asyncio.sleep(0.005)
-                    self.assertEqual(first["status"], "accepted")
+                    # Fail only once they are in and no other call runs: a
+                    # failure while another call runs is held back to its own
+                    # task and retried instead of stopping the room.
+                    def first_and_others():
+                        tasks = self.service.store.snapshot(self.room_id)["team"]["tasks"]
+                        return (next(item["status"] for item in tasks if item["id"] == "T1"),
+                                others_running(self.service, context["job"]["id"]))
+                    await poll_async(first_and_others, lambda state: state == ("accepted", False))
                     # Make the frozen review revision genuinely older than the
                     # canonical head without changing either task's file SHA.
                     project = self.service._project(self.room_id)
@@ -82,6 +85,13 @@ class NativeDiagnosticReviewHTTPTests(unittest.TestCase):
         self.phases, self.failure_injected = [], False
         self.work_counts = {task: 0 for task in ("T1", "T2", "T3")}
         self.review_started, self.review_release = threading.Event(), threading.Event()
+        # The failure below is codex's review of T2, so T2 must be claude's. Work
+        # starts on the author's list from the pool while claude may still be
+        # planning: codex could take T1 and then T2 as well, claude would review
+        # both, no failure would be injected and the room would just complete.
+        # Keep the planning claims (codex: T1 and T3, claude: T2) and send
+        # claude's plan only once the author's list is in.
+        native.planned_owners(self.service, after_the_author=True)
         transport = self.native
 
         async def old_diagnostic_host(agent, prompt, cwd, **options):
@@ -182,7 +192,7 @@ class NativeDiagnosticReviewHTTPTests(unittest.TestCase):
         try:
             code, accepted = self.request("POST", f"/api/rooms/{room}/messages", body)
             self.assertEqual(code, 200, {"error": accepted.get("error")})
-            self.assertTrue(self.review_started.wait(3), "fresh review did not start")
+            self.assertTrue(self.review_started.wait(scaled(3)), "fresh review did not start")
             calls = self.native.calls[prior_calls:]
             self.assertEqual(len(calls), 1)
             call = calls[0]

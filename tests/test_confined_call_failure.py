@@ -273,6 +273,64 @@ class ConfinedCallFailure(pool.PoolService):
         self.assertEqual(self.works, [("claude", "T1")])
 
 
+    async def test_unfinished_edits_meet_a_newer_shared_copy_as_the_next_call_starts_and_are_merged(self):
+        # Catches the start-of-call sync keeping the failed call's private bytes beside a bare
+        # conflict record: the next call edited what it saw, and its result landed over T1's
+        # change to the same file, which was lost. T2's first call leaves a change to app.py in
+        # its private tree and fails after T1 changed app.py elsewhere; claude is still at T3.
+        app = ("def alpha():\n    return 1\n\n\n"
+               "def middle():\n    return 0\n\n\n"
+               "def beta():\n    return 2\n")
+        source = self.root / "app-source"
+        source.mkdir()
+        (source / "app.py").write_text(app)
+        self.registration = await self.service.register_project("App", str(source), selection_kind="folder")
+        self.plan = [plan("T1", paths=["app.py"]), plan("T2", paths=["app.py"]), plan("T3")]
+        self.fail_calls("work", "T2")
+        self.holds.pop("T1", None)
+        seen = []
+
+        def shared():
+            return self.service._project(self.room_id).files_for_paths(["app.py"])[0]["content"]
+
+        async def until(condition):
+            for _ in range(500):
+                if condition():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail("the other partner never got there")
+
+        async def handler(agent, context, cwd):
+            member, phase, task = context["self"], context["job"]["job_phase"], context["task"]
+            if phase != "work":
+                return await pool.PoolService.handler(self, agent, context, cwd)
+            self.works.append((member, task["id"]))
+            path = cwd / "app.py"
+            if task["id"] == "T1":
+                path.write_text(path.read_text().replace("return 1", "return 10"))
+            elif task["id"] == "T2" and len([1 for _, worked in self.works if worked == "T2"]) == 1:
+                path.write_text(path.read_text().replace("return 2", "return 20"))
+                await until(lambda: "return 10" in shared() and any(worked == "T3" for _, worked in self.works))
+            elif task["id"] == "T2":
+                seen.append((path.read_text(), [item["path"] for item in (context.get("native_workspace") or {}).get("conflicts", [])]))
+                path.write_text(path.read_text().replace("return 0", "return 5"))
+            else:
+                await until(lambda: len([1 for _, worked in self.works if worked == "T2"]) >= 2)
+                (cwd / "T3.py").write_text("# T3\n")
+            return pool.native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Written."}])
+        self.fake.handler = handler
+        await self.create(["claude", "codex"])
+        await self.settle()
+        state = await self.state()
+        self.assertEqual([(event["provider"], event["task_id"]) for event in self.kinds(state, "call_failure_confined")],
+                         [("codex", "T2")])
+        self.assertEqual(shared(), "def alpha():\n    return 10\n\n\n"
+                                   "def middle():\n    return 5\n\n\n"
+                                   "def beta():\n    return 20\n", "no partner's change is lost")
+        self.assertEqual(seen, [(app.replace("return 1", "return 10").replace("return 2", "return 20"), [])],
+                         "the next call starts from both changes, with nothing left to settle")
+        self.assertEqual(state["objective"]["status"], "complete", state["team"])
+
 if __name__ == "__main__":
     import unittest
     unittest.main()
