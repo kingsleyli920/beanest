@@ -359,12 +359,11 @@ complete必须有具体result，文件任务还要有其声明路径的实际交
 - 用户在调用进行中发来的消息。发给全体就写给每个正在干活的伙伴，发给某个伙伴就只写给它；同一个伙伴同时做几项时，每一项的调用都收到。
 - 别的任务的求助或受阻说明里，点名了这个任务正占着的文件（按任务 `write_paths` 里的完整路径匹配）。被问到的伙伴可能由它另一个会话来答，那个会话只能给建议；能改文件的是正在做这项任务的会话，所以请求直接送到它那里。同一条请求对同一次调用只送一次。
 
-光靠伙伴记得去读不可靠：实测一次两小时的 Claude Code 调用里，收件文件只在开头被读了一次。所以 Claude Code 另有一层：启动设置里带一个 PostToolUse 钩子（`inbox_hook.py`），每次工具调用结束后把收件文件里新增的内容作为额外上下文交给模型，同一条只交一次，没有新内容时什么都不输出，出任何问题都静默退出，不影响那次工具调用。
+光靠伙伴记得去读不可靠：实测一次两小时的 Claude Code 调用里，收件文件只在开头被读了一次。所以 Claude Code 和 Codex 另有一层：每次调用都带一个 PostToolUse 钩子（`inbox_hook.py`），每次工具调用结束后把收件文件里新增的内容作为额外上下文交给模型，同一条只交一次，没有新内容时什么都不输出，出任何问题都静默退出，不影响那次工具调用。钩子先把工具写给它的输入读完，再去动收件文件。Codex 会先把整份输入（含工具结果）写进钩子的 stdin，写失败就丢掉钩子的输出；以前钩子不读输入就退出，一条长输出的命令之后，消息被标成已读，模型却没收到。
 
-Codex 和 Kimi 仍只靠上面那段说明，原因各不相同（2026-12 按本机 Codex CLI 0.144.4、Kimi Code CLI 2.5.2 核对）：
-
-- Codex 有官方的 PostToolUse 钩子，输出格式和 Claude Code 一样（`hookSpecificOutput.additionalContext`），也能用 `-c hooks.PostToolUse=…` 按次加上（app-server 的 `hooks/list` 显示来源为 `sessionFlags`）。但非托管的钩子要先经用户信任才运行，信任按钩子内容的哈希记在用户自己 `config.toml` 的 `hooks.state` 里；同样的信任用 `-c` 按次给不算数。唯一能跳过信任的是 `--dangerously-bypass-hook-trust`，它会把用户没信任过的其他钩子一起放行，比 Codex 自己还松，所以没有接。Codex app-server 的 `turn/steer` 能往进行中的一轮里加话，但豆窝用的是 `codex exec --json`，要换掉整套传输才能用。
-- Kimi 的钩子只能写在用户自己的 `config.toml`（`[[hooks]]`）或本地插件里，没有按次加的入口；它的 PostToolUse 只能整个替换工具输出（`updatedToolOutput`），不能附加上下文。`kimi acp` 在一轮进行中收到新的 `session/prompt` 会回 `turn.agent_busy`，不会并入正在跑的那一轮。
+- Claude Code：钩子放在启动设置（`--settings`）里。
+- Codex（按 0.144.4 核对）：钩子和对它的信任都用 `-c` 按次给，不写用户的 `config.toml`。Codex 只运行内容被信任过的非托管钩子，信任按钩子定义的哈希记在 `hooks.state`，它从用户层和本次命令行的 `-c` 层读这份信任（源码 `codex-rs/hooks/src/config_rules.rs`）。豆窝先给 `hooks.PostToolUse=[{matcher="*",hooks=[{type="command",command=…,timeout=5}]}]`，再给 `hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash="sha256:…"}}`，哈希照 Codex 的算法算：规范化后的 JSON，键排序、无空格，取 SHA-256。这份信任只认这一个钩子的这一份内容，用户自己的钩子照旧按用户的信任运行。`--dangerously-bypass-hook-trust` 会放行用户没信任过的全部钩子，没有用。旧版的只读、工作区写入两档不读用户配置，用户和项目的钩子读不到信任，在那里照样不跑，所以这两档不再整个关掉 hooks 功能；管理员下发的托管钩子会在这两档运行，和本机任何一次 Codex 会话一样。用户在自己配置里关掉了 hooks 功能（`[features] hooks = false`）时，这个钩子也不跑，只剩上面那段说明。
+- Kimi 仍只靠上面那段说明（按 Kimi Code CLI 2.5.2 及其源码核对）。钩子只能写在 `$KIMI_CODE_HOME/config.toml` 的 `[[hooks]]` 或已安装插件里，`kimi acp` 没有按次加的参数，也没有项目级钩子。2.5.2 的 PostToolUse 只发通知，改不了模型看到的内容；2.9.0 起能用 `updatedToolOutput` 整个替换工具输出，可钩子拿到的原输出只有前 2000 个字符，拿它拼上收件内容去替换，会截掉长输出。`kimi acp` 在一轮进行中收到新的 `session/prompt` 回 `turn.agent_busy`（到 2.10.0 仍如此），ACP 也没有插话的方法；Kimi 引擎本身能插话，只是只给它自己的界面和 SDK 用。ACP 里由宿主产出、又会进模型上下文的只有客户端终端：客户端声明 `terminal` 能力后，Kimi 的 Bash 命令改由客户端执行并回传输出，宿主可以在输出后面附上收件内容。这等于豆窝替 Kimi 执行全部命令，还没做。
 
 同一份设置里还有两个管语言的钩子（`compact_hook.py`），只在长会话压缩时起作用。压缩前（PreCompact）要求摘要按用户的语言写，并把语言规则原样抄进摘要；压缩后（SessionStart，来源 `compact`）把同一条规则作为额外上下文放在摘要后面。起因：自动压缩出的摘要是英文的，美术房间的伙伴接着连写了 16 条英文进度，而系统提示里一直点名中文。
 
