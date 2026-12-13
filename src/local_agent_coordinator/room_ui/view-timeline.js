@@ -286,6 +286,8 @@ function progressText(event, jobs, archive = false) {
   if (!archive && event.kind === 'run_started') return Number.isSafeInteger(event.number) && event.number === 1 && !event.retry ? t("开始工作") : t("已继续");
   if (event.kind === 'run_started') return t("{p0}协作已开始{p1}", { p0: Number.isSafeInteger(event.number) ? t("第 {p0} 轮", { p0: event.number }) : t("新一轮"), p1: event.retry ? t("，使用新的专用会话") : event.session_rotated ? t("，保留此前交付，这一轮换了新会话") : t("，保留此前交付和会话") });
   if (event.kind === 'round_handoff_recorded') return t("{p0} 写好了本轮交接", { p0: displayName(event.sender) });
+  // A partner whose reply has no handoff field moves sessions with a record the host wrote from the board.
+  if (event.kind === 'task_handoff_recorded' && event.written_by === 'host') return t("豆窝按任务板替 {p0} 写好了交接", { p0: displayName(event.provider) });
   if (event.kind === 'task_handoff_recorded') return t("{p0} 写好了任务交接", { p0: displayName(event.sender) });
   if (event.kind === 'partner_session_rotated') return t("{p0} 换了新会话，只带这份交接", { p0: displayName(event.provider) });
   if (event.kind === 'user_message_redelivered') return t("{p0} 上次没回完你的消息，已重新发给它。", { p0: displayName(event.recipient) });

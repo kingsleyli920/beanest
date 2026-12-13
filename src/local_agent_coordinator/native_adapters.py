@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 
-from . import adapters, job_progress
+from . import adapters, job_progress, session_context
 from .reply_language import language_rule
 
 _PERMISSIONS = {'plan', 'read_only', 'workspace_write', 'full_access'}
@@ -1268,6 +1268,8 @@ class _Stream:
         # Codex reports each failed attempt to reach its model as a top-level
         # error and tries again by itself; the room shows that it is retrying.
         self.model_retries = 0
+        # Claude Code says when it compacted the session (system compact_boundary).
+        self.compacted = False
 
     def ignore(self, code, *, effects=False):
         """Skip content this parser does not recognize; the call carries on.
@@ -1494,8 +1496,9 @@ class _Stream:
                     self.ignore('native_protocol_invalid')
                 # Advisory denial is not a tool_result, completion or authority.
                 # Keep waiting for the actual result; readonly argv is unchanged.
-            elif event.get('subtype') not in ('compact_boundary', 'status', 'task_started',
-                                              'task_progress', 'task_notification'):
+            elif event.get('subtype') == 'compact_boundary':
+                self.compacted = True
+            elif event.get('subtype') not in ('status', 'task_started', 'task_progress', 'task_notification'):
                 valid = _claude_metadata_valid(event)
                 if valid is None and not _claude_future_system_notice(event):
                     self.ignore('native_protocol_unknown')
@@ -1647,6 +1650,9 @@ class _Stream:
             result.update(status='failed', failure_code='cli_nonzero_exit')
         elif result['status'] != 'completed' and 'failure_code' not in result:
             result['failure_code'] = 'protocol_turn_incomplete'
+        if self.agent == 'claude':
+            # The whole stream was read to its terminal, so no compact_boundary means none happened.
+            result['context_compacted'] = self.compacted
         return result
 
 
@@ -1727,6 +1733,16 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                      or isinstance(cause, asyncio.CancelledError) and getattr(cause, 'cleanup_confirmed', False) is True)
         not_started(error, confirmed)
         raise
+    codex_home = rollout = rollout_before = None
+    if agent == 'codex':
+        # Where this resumed thread's rollout ends now: what the call appends after it
+        # says whether Codex compacted the thread and how large its context became.
+        try:
+            codex_home = adapters.native_home('codex')
+            rollout = session_context.codex_rollout(codex_home, session_id) if session_id else None
+            rollout_before = session_context.mark(rollout)
+        except OSError:
+            rollout = rollout_before = None
     stream = _Stream(agent, response_schema is not None, on_activity, expected_session=session_id)
     process = None
     owned = {}
@@ -1914,4 +1930,29 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
     result['cleanup_confirmed'] = cleanup_confirmed
     if not cleanup_confirmed:
         result.update(status='failed', failure_code='native_cleanup_unconfirmed')
+    if agent == 'codex' and result.get('status') == 'completed' and codex_home is not None:
+        result.update(await asyncio.to_thread(_codex_context, codex_home, session_id, result.get('session_id'),
+                                              rollout, rollout_before))
     return result
+
+
+def _codex_context(home, resumed, session_id, rollout, before):
+    """context_compacted and context_tokens of one finished Codex call, from its rollout; {} when unknown.
+
+    A new thread's rollout is read whole; a resumed one only past where it
+    ended before the call. A resumed thread whose rollout was not found then
+    stays unknown.
+    """
+    try:
+        if resumed:
+            if rollout is None or before is None or session_id != resumed:
+                return {}
+            facts = session_context.codex_turn(rollout, before)
+        else:
+            facts = session_context.codex_turn(session_context.codex_rollout(home, session_id), None)
+    except (OSError, ValueError):
+        return {}
+    if facts is None:
+        return {}
+    return {'context_compacted': facts['compacted'],
+            **({'context_tokens': facts['context_tokens']} if facts['context_tokens'] is not None else {})}

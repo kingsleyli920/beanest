@@ -389,6 +389,56 @@ def turn_usage(path, initial):
         return None
 
 
+# Kimi Code writes these when it summarizes a session's history to make room.
+_COMPACTION_RECORDS = frozenset({"full_compaction.begin", "full_compaction.complete", "context.apply_compaction"})
+
+
+def turn_context(path, initial):
+    """{"compacted", "context_tokens"} for this call's newly appended records, or None when unknown.
+
+    context_tokens is the last model call's whole input plus its output: what
+    the session carries into its next call. Read from the same record kind
+    turn_usage reads; if that kind sums a turn, the number is an upper bound.
+    """
+    identity, offset = initial
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or identity is not None and identity != (info.st_dev, info.st_ino)
+                    or info.st_size < offset):
+                return None
+            stream.seek(offset)
+            compacted, sources = False, ([], [], [])
+            while raw := stream.readline():
+                if not raw.endswith(b"\n"):
+                    return None
+                row = adapters._strict_json(raw)
+                if not isinstance(row, dict):
+                    return None
+                if row.get("agentId") not in {None, "main"}:
+                    continue
+                kind, event, message = row.get("type"), row.get("event"), row.get("message")
+                meta = message.get("meta") if isinstance(message, dict) else None
+                if kind in _COMPACTION_RECORDS or kind == "llm.request" and row.get("kind") in {"compaction", "full_compaction"}:
+                    compacted = True
+                elif kind == "usage.record":
+                    sources[0].append(row.get("usage"))
+                elif kind == "context.append_loop_event" and isinstance(event, dict) and event.get("type") == "step.end":
+                    sources[1].append(event.get("usage"))
+                elif kind == "agent.message.appended" and isinstance(meta, dict) and "usage" in meta:
+                    sources[2].append(meta["usage"])
+        calls = next((source for source in sources if source), None)
+        tokens = None
+        if calls is not None and isinstance(calls[-1], dict):
+            values = [calls[-1].get(name, 0) for name in ("inputOther", "inputCacheRead", "inputCacheCreation", "output")]
+            if all(type(value) is int and value >= 0 for value in values):
+                tokens = sum(values)
+        return {"compacted": compacted, "context_tokens": tokens}
+    except Exception:
+        return None
+
+
 def context_limit_recovery_proof(cwd, session_id, **kwargs):
     """Prove one exact, failed compaction; never replay or discard its history."""
     return _failed_turn_recovery_proof(cwd, session_id, quota=False, **kwargs)
@@ -597,6 +647,7 @@ class _KimiTurn:
         self.cwd, self.model, self.effort, self.permission = cwd, model, effort, permission
         self.updates, self.progress_file, self.sandbox = updates, progress_file, sandbox
         self.path, self.before, self.usage, self.said = None, None, None, None
+        self.context = None
 
     async def launch(self):
         return await start(self.cwd, on_update=self.updates, permission=self.permission,
@@ -632,6 +683,7 @@ class _KimiTurn:
         if prompt_sent and self.path is not None and self.before is not None:
             self.usage = turn_usage(self.path, self.before)
             self.said = failed_turn_message(self.path, self.before)
+            self.context = turn_context(self.path, self.before)
         if diagnostic is not None and diagnostic.get("reason") == "provider_quota_exhausted" and result["status"] == "failed":
             result["failure_code"] = "subscription_limit_reached"
         return diagnostic
@@ -647,6 +699,10 @@ class _KimiTurn:
 
     def finish(self, result):
         result["usage"] = self.usage
+        if self.context is not None:
+            result["context_compacted"] = self.context["compacted"]
+            if self.context["context_tokens"] is not None:
+                result["context_tokens"] = self.context["context_tokens"]
         # A turn Kimi refused has no answer; what it said instead is its message.
         if result["status"] == "failed" and self.said:
             # Kimi's own words about why it refused, apart from any model

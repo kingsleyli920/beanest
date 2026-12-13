@@ -2926,7 +2926,12 @@ class TeamStore:
         """
         room_id, provider = job["room_id"], job["provider"]
         context = self.job_context(db, job["id"])
-        if context is None or context["job_phase"] != "work" or self.store._room(db, room_id)["mode"] != "native_project":
+        if context is None or self.store._room(db, room_id)["mode"] != "native_project":
+            return False
+        adapter = db.execute("SELECT adapter FROM members WHERE room_id=? AND provider=?", (room_id, provider)).fetchone()
+        if adapter is not None and adapter["adapter"] != "claude":
+            return self._rotate_with_host_handoff(db, job, context)
+        if context["job_phase"] != "work":
             return False
         row = db.execute("SELECT seq,value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='task_handoff_recorded' "
                          "AND json_extract(value_json,'$.provider')=? ORDER BY seq DESC LIMIT 1", (room_id, provider)).fetchone()
@@ -2952,6 +2957,115 @@ class TeamStore:
                           previous_run_id=context["run_id"], handoff_seq=row["seq"], context_tokens=recorded["context_tokens"],
                           old_calls_replayed=False, scope="task")
         return True
+
+    # Calls that may start a partner without its own record on a new session: planning, and work or
+    # review of a task. Help, answers to the user and checkpoints build on what the session remembers.
+    _HOST_HANDOFF_PHASES = frozenset({"plan", "coordinate", "work", "review"})
+
+    def _rotate_with_host_handoff(self, db, job, context):
+        """Start this call on a new session, with a record the host writes, once the old session is large.
+
+        For a partner whose reply has no handoff field. Only at a boundary: its
+        first planning, work or review call of a round, or work or review of a
+        task it has not touched in this round. Rework, help, user answers and
+        checkpoints keep the session that remembers. Any doubt keeps the session.
+        """
+        from . import round_handoff
+        room_id, provider, run_id, task_id = job["room_id"], job["provider"], context["run_id"], context["task_id"]
+        if context["job_phase"] not in self._HOST_HANDOFF_PHASES:
+            return False
+        member = db.execute("SELECT adapter,session_id,identity_uncertain FROM members WHERE room_id=? AND provider=?",
+                            (room_id, provider)).fetchone()
+        if member is None or not member["session_id"] or member["identity_uncertain"]:
+            return False
+        earlier = db.execute("SELECT t.phase,t.task_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? "
+                             "AND t.run_id=? AND j.provider=? AND j.id!=? AND j.status!='queued'",
+                             (room_id, run_id, provider, job["id"])).fetchall()
+        if task_id is not None and any(row["task_id"] == task_id for row in earlier):
+            return False  # rework, another review or help: the session that remembers this task keeps it
+        started = any(row["phase"] in self._HOST_HANDOFF_PHASES for row in earlier)
+        if started and task_id is None:
+            return False  # planning in the middle of a round
+        if (db.execute("SELECT 1 FROM jobs WHERE room_id=? AND provider=? AND status='unknown' LIMIT 1",
+                       (room_id, provider)).fetchone() or not self.provider_clean(db, room_id, provider)):
+            return False
+        session = member["session_id"]
+        tokens = self._session_context(db, room_id, provider, session, member["adapter"])
+        if tokens is None:
+            # The call that opened the session was claimed without one.
+            calls = 1 + db.execute("SELECT COUNT(*) FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed' "
+                                   "AND json_extract(value_json,'$.sender')=? AND json_extract(value_json,'$.session_id')=?",
+                                   (room_id, provider, session)).fetchone()[0]
+            if calls < round_handoff.HOST_HANDOFF_ROTATION_CALLS:
+                return False
+        elif tokens < round_handoff.HOST_HANDOFF_ROTATION_TOKENS:
+            return False
+        scope = "task" if started else "round"
+        # The rounds this session took part in: what it remembers, and so what the record covers.
+        current = db.execute("SELECT number FROM team_runs WHERE id=?", (run_id,)).fetchone()["number"]
+        earliest = db.execute("SELECT MIN(r.number) FROM events e JOIN team_jobs t ON t.job_id=json_extract(e.value_json,'$.job_id') "
+                              "JOIN team_runs r ON r.id=t.run_id WHERE e.room_id=? AND json_extract(e.value_json,'$.kind')='job_claimed' "
+                              "AND json_extract(e.value_json,'$.sender')=? AND json_extract(e.value_json,'$.session_id')=?",
+                              (room_id, provider, session)).fetchone()[0]
+        earliest = earliest if earliest is not None else current - (scope == "round")
+        runs = [row["id"] for row in db.execute("SELECT id FROM team_runs WHERE room_id=? AND number BETWEEN ? AND ? ORDER BY number",
+                                                (room_id, min(earliest, current), current))]
+        handoff = round_handoff.normalized_handoff(self._host_handoff(db, room_id, provider, runs))
+        if handoff is None:
+            return False
+        source = runs[0] if scope == "round" else run_id
+        self.store._event(db, room_id, "task_handoff_recorded", sender=provider, provider=provider, job_id=job["id"],
+                          run_id=source, task_id=task_id, handoff=handoff, context_tokens=tokens, written_by="host", scope=scope)
+        seq = db.execute("SELECT seq FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='task_handoff_recorded' "
+                         "AND json_extract(value_json,'$.provider')=? ORDER BY seq DESC LIMIT 1", (room_id, provider)).fetchone()["seq"]
+        db.execute("UPDATE members SET session_id=NULL WHERE room_id=? AND provider=?", (room_id, provider))
+        self.store._event(db, room_id, "partner_session_rotated", sender="system", provider=provider, run_id=run_id,
+                          previous_run_id=source, handoff_seq=seq, context_tokens=tokens, old_calls_replayed=False,
+                          scope=scope, written_by="host")
+        return True
+
+    def _session_context(self, db, room_id, provider, session, adapter):
+        """Tokens this session carries into its next call, from its last reported usage; None when unknown."""
+        from . import round_handoff
+        rows = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='usage' "
+                          "AND json_extract(value_json,'$.sender')=? AND json_extract(value_json,'$.session_id')=? "
+                          "ORDER BY seq DESC LIMIT 2", (room_id, provider, session)).fetchall()
+        if not rows:
+            return None
+        latest = json.loads(rows[0]["value_json"])
+        cumulative = workload.SCALES.get(adapter, workload.DEFAULT_SCALE).cumulative_per_session
+        previous = json.loads(rows[1]["value_json"])["usage"] if len(rows) > 1 else None
+        if cumulative and previous is None:
+            claim = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed' "
+                               "AND json_extract(value_json,'$.job_id')=? ORDER BY seq DESC LIMIT 1",
+                               (room_id, latest.get("job_id"))).fetchone()
+            if claim is not None and json.loads(claim["value_json"]).get("session_id") is None:
+                previous = {"values": {"input_tokens": 0, "output_tokens": 0}}  # that call opened the session
+        return round_handoff.session_context_estimate(latest.get("usage"), previous, cumulative=cumulative)
+
+    def _host_handoff(self, db, room_id, provider, runs):
+        """The record for a partner that writes none: the round's goal and the tasks its calls touched."""
+        from . import round_handoff
+        goal = db.execute("SELECT goal FROM team_runs WHERE id=?", (runs[-1],)).fetchone()["goal"]
+        done, files = [], []
+        for run in runs:
+            touched = {}
+            for row in db.execute("SELECT t.task_id,t.phase FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? "
+                                  "AND t.run_id=? AND j.provider=? AND t.task_id IS NOT NULL AND j.status IN ('completed','failed') "
+                                  "ORDER BY j.rowid", (room_id, run, provider)):
+                touched.setdefault(row["task_id"], set()).add(row["phase"])
+            for task_id, phases in touched.items():
+                task = db.execute("SELECT title,status,result,write_paths_json FROM shared_tasks WHERE room_id=? AND id=?",
+                                  (room_id, task_id)).fetchone()
+                if task is None:
+                    continue
+                role = "" if "work" in phases else ", reviewed" if "review" in phases else ", helped"
+                result = " ".join((task["result"] or "").split())
+                result = result[:400] + "…" if len(result) > 400 else result
+                done.append(f'{task_id} "{task["title"]}" ({task["status"]}{role})' + (f": {result}" if result else ""))
+                if "work" in phases:
+                    files += [path for path in json.loads(task["write_paths_json"] or "[]") if path not in files]
+        return {"goal": goal, "done": done, "decisions": [], "unverified": [round_handoff.HOST_HANDOFF_NOTE], "key_files": files}
 
     def _rotate_after_handoff(self, db, room_id, room, objective, previous_run_id, new_run_id):
         """Start the checkpoint's author on a fresh session for this user round.

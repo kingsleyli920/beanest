@@ -136,8 +136,13 @@ def token_counts(adapter, usage, *, previous=None, resumed=False):
     """This call's fresh input, output, cache-read and cache-write tokens, or None.
 
     One place knows how each tool reports tokens, so workload points and an
-    API partner's spend count the same call the same way.
+    API partner's spend count the same call the same way. A usage record the
+    room already turned into this call's own tokens (call_tokens, see
+    RoomStore.finish_job) is taken as it is: a running total was differenced
+    there against the last report of the same session.
     """
+    if isinstance(usage, dict) and "call_tokens" in usage:
+        return call_tokens(usage["call_tokens"])
     counts = _counts(usage)
     if counts is None:
         return None
@@ -151,6 +156,16 @@ def token_counts(adapter, usage, *, previous=None, resumed=False):
     fresh = max(counts["input_tokens"] - cached, 0) if scale.cached_input_is_part_of_input else counts["input_tokens"]
     return {"input": fresh, "output": counts["output_tokens"],
             "cache_read": cached + counts["cache_read_input_tokens"], "cache_write": counts["cache_creation_input_tokens"]}
+
+
+TOKEN_KINDS = ("input", "output", "cache_read", "cache_write")
+
+
+def call_tokens(value):
+    """A stored call's tokens as they are, or None when they are missing or malformed."""
+    if not isinstance(value, dict) or any(type(value.get(kind)) is not int or value[kind] < 0 for kind in TOKEN_KINDS):
+        return None
+    return {kind: value[kind] for kind in TOKEN_KINDS}
 
 
 def usage_points(adapter, usage, *, previous=None, resumed=False):

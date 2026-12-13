@@ -5010,6 +5010,9 @@ function renderCollaboration(snapshot) {
       }
       if (typeof task.waiting_for === 'string' && task.waiting_for) item.append(element('p', t("正在等待：{p0}", { p0: task.waiting_for }), 'task-waiting'));
       if (typeof task.result === 'string' && task.result) item.append(element('p', `${task.result}${task.result_truncated ? t("…（节选，完整原文可在成果中阅读）") : ''}`, 'task-result'));
+      // What a delivered task cost; a call that reported no usage is named, not counted as zero.
+      const spend = ['accepted', 'self_checked'].includes(task.status) ? tokenSpend(task.tokens) : null;
+      if (spend) item.append(element('p', t("花费 Token：{p0}", { p0: spend }) + (Number.isSafeInteger(task.tokens.unreported) && task.tokens.unreported > 0 ? t("（另有 {p0} 次调用没有回报用量）", { p0: task.tokens.unreported }) : ''), 'task-tokens'));
       list.append(item);
     }
     board.append(list);
@@ -5324,6 +5327,13 @@ function usageSourceLabel(source) {
   const tool = source.match(/^(claude|codex|kimi)[._]/)?.[1];
   return tool ? t("{p0} 回传的用量", { p0: tools[tool] }) : t("工具回传的用量");
 }
+// One call's or one task's tokens as the service counted them; cache writes are new input, so they count as input.
+function tokenSpend(tokens) {
+  const kinds = ['input', 'output', 'cache_read', 'cache_write'];
+  if (!tokens || typeof tokens !== 'object' || !kinds.every((kind) => Number.isSafeInteger(tokens[kind]) && tokens[kind] >= 0)) return null;
+  const count = (value) => value.toLocaleString(window.BeanestI18n.getLocale());
+  return t("输入 {p0} · 缓存 {p1} · 输出 {p2}", { p0: count(tokens.input + tokens.cache_write), p1: count(tokens.cache_read), p2: count(tokens.output) });
+}
 function renderUsage(fields, usage) {
   fields.replaceChildren();
   if (!usage || typeof usage !== 'object') {
@@ -5332,12 +5342,14 @@ function renderUsage(fields, usage) {
   }
   const row = (label, value) => fields.append(element('dt', label), element('dd', value));
   row(t("数据来自"), typeof usage.source === 'string' ? usageSourceLabel(usage.source) : t("不可用"));
-  row(t("统计方式"), usage.scope === 'provider_reported_latest_result' ? t("供应商最新一次结果快照") : t("历史快照，统计方式未确认"));
+  // Codex reports the whole session's running totals; the call's own share gets the row after this one.
+  row(t("统计方式"), usage.values_scope === 'session_total' ? t("整段会话的累计数") : usage.scope === 'provider_reported_latest_result' ? t("供应商最新一次结果快照") : t("历史快照，统计方式未确认"));
+  if (Object.hasOwn(usage, 'call_tokens')) row(t("这次调用实耗"), tokenSpend(usage.call_tokens) || t("不可用"));
   // Current snapshots wrap provider fields in values; older local records may
   // contain the fields directly. Neither form is summed into a session total.
   const values = usage.values && typeof usage.values === 'object' ? usage.values : usage;
   for (const [key, value] of Object.entries(values)) {
-    if (['source', 'scope', 'job_id', 'observed_at', 'values', 'cost', 'cost_usd'].includes(key)) continue;
+    if (['source', 'scope', 'job_id', 'observed_at', 'values', 'cost', 'cost_usd', 'values_scope', 'call_tokens', 'context_tokens', 'last_iteration'].includes(key)) continue;
     row(Object.hasOwn(usageNames, key) ? usageNames[key] : key,
       Number.isSafeInteger(value) && value >= 0 ? String(value)
         : ['model', 'provider'].includes(key) && typeof value === 'string' && value.trim() ? value.slice(0, 200) : t("不可用"));
