@@ -1,10 +1,11 @@
-"""Run by Claude Code after each tool call: hand over what reached the call's inbox since it last looked.
+"""Run by Claude Code and Codex after each tool call: hand over what reached the call's inbox since it last looked.
 
 A partner told to read its inbox between steps forgets over a long call. This
 script is the tool's own PostToolUse hook, so the host's words arrive beside
-the next tool result without anyone remembering to look. It only reads the
-inbox next to $BEANEST_PROGRESS_FILE and a small offset file beside it; any
-problem ends it silently, so a tool call is never failed or delayed by it.
+the next tool result without anyone remembering to look. Both tools read the
+same answer: hookSpecificOutput.additionalContext. It only reads the inbox
+next to $BEANEST_PROGRESS_FILE and a small offset file beside it; any problem
+ends it silently, so a tool call is never failed or delayed by it.
 
 Standalone on purpose: it is started by file path with nothing but the
 standard library.
@@ -48,7 +49,26 @@ def new_entries(progress_file):
     return data.decode("utf-8", "replace").strip()
 
 
+def take_input(stream):
+    """Read what the tool wrote on stdin to its end, before anything is marked read.
+
+    Codex writes the whole hook input (the tool result included) before it
+    listens, and drops the hook's answer when that write fails (run_command in
+    codex-rs/hooks/src/engine/command_runner.rs, rust-v0.144.4). A hook that
+    exits without reading a long result would mark the inbox read and hand
+    nothing over. If reading never ends, the tool's time limit stops this
+    script before the inbox is touched, so nothing is lost either way.
+    """
+    try:
+        if stream is not None and not stream.isatty():
+            while stream.read(65536):
+                pass
+    except (OSError, ValueError):
+        pass
+
+
 def main():
+    take_input(getattr(sys.stdin, "buffer", None))
     progress_file = os.environ.get("BEANEST_PROGRESS_FILE")
     text = new_entries(progress_file) if progress_file else ""
     if text:
