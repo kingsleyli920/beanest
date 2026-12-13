@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 import signal
 import shlex
+import shutil
+import stat
 import sys
 import re
 import subprocess
@@ -1726,12 +1728,620 @@ class _Stream:
         return result
 
 
+# A Claude Code or Codex call runs under native_runner.py, apart from the host:
+# its output goes to a file and its exit status is written down, so a host that
+# stops (an upgrade, a quit, a crash) leaves it running and the next host can
+# follow it from its records (resume_native). The records carry this version; a
+# host that does not know a record's version does not follow it.
+NATIVE_CALL_VERSION = 1
+# How long a call may go on with no host following it before its runner ends it
+# (time asleep does not count). A call that ends by itself before then is
+# followed to its end by the next host whenever that starts.
+UNCLAIMED_CALL_SECONDS = 2 * 3600
+_RUNNER = Path(__file__).with_name('native_runner.py')
+_LEASE_SECONDS = 1.0
+_RUNNER_START_SECONDS = 30
+_OUTPUT_POLL_SECONDS = (0.02, 0.25)
+_RECORD_BYTES = 4 * 1024 * 1024
+
+
+class NativeCallLost(Exception):
+    """A recorded call that cannot be followed again; ``reason`` says why."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class NativeCall:
+    """Where one native call keeps what outlives its host: a private, empty directory.
+
+    Given to invoke_native by a host that wants the call to survive a restart,
+    and to resume_native by the next host. detach() asks a running follow to let
+    go instead of ending the call when it is next cancelled; ``following`` is
+    true once the call's records are complete and a follow is reading it.
+    """
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.detach_requested = False
+        self.following = False
+
+    def detach(self):
+        self.detach_requested = True
+
+
+def _read_record(path):
+    """A record this version wrote, or None (missing, unreadable, not ours, another version)."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _RECORD_BYTES:
+            return None
+        data = b''
+        while chunk := os.read(descriptor, 1 << 20):
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    try:
+        value = json.loads(data)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    return value if isinstance(value, dict) and value.get('version') == NATIVE_CALL_VERSION else None
+
+
+def _write_record(path, value):
+    path = Path(path)
+    temporary = path.with_name('.' + path.name + '.' + uuid.uuid4().hex)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, 'w') as file:
+            json.dump({'version': NATIVE_CALL_VERSION, **value}, file)
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _identity(value):
+    """{'pid', 'started'} with a real PID and the start time ps printed, or None."""
+    if (isinstance(value, dict) and type(value.get('pid')) is int and value['pid'] > 1
+            and isinstance(value.get('started'), str) and value['started']):
+        return {'pid': value['pid'], 'started': value['started']}
+    return None
+
+
+def _alive(table, identity):
+    row = table.get(identity['pid']) if identity is not None else None
+    return row is not None and row[2] == identity['started'] and 'Z' not in row[3]
+
+
+def _pid_exists(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class _Launched:
+    """A call's CLI as cleanup sees a process: its PID (it leads its own group) and its end.
+
+    The CLI is its runner's child, not this host's, so its end is read from the
+    runner's exit record. The runner is this host's child only when this host
+    launched it (popen, reaped here); after a restart it is nobody's here.
+    """
+
+    def __init__(self, call, cli, runner, popen=None):
+        self.call, self.cli, self.runner, self.popen = call, cli, runner, popen
+        self.pid = cli['pid']
+        self.returncode = self.ended = None
+        self.known = False
+        self.runner_gone = False
+
+    def finished(self):
+        """Whether the runner has written how the CLI ended."""
+        if not self.known:
+            record = _read_record(self.call.directory / 'exit.json')
+            if record is not None and (record.get('returncode') is None or type(record.get('returncode')) is int):
+                self.known, self.returncode, self.ended = True, record.get('returncode'), record.get('ended')
+        if self.popen is not None and self.popen.poll() is not None:
+            self.runner_gone = True
+        return self.known
+
+    def lost(self):
+        """The runner is gone without writing how the CLI ended: that can no longer be known."""
+        return not self.finished() and self.runner_gone and not self.finished()
+
+    async def wait(self):
+        while not self.finished():
+            gone = (self.popen.poll() is not None) if self.popen is not None else not _pid_exists(self.runner['pid'])
+            if gone and not _pid_exists(self.pid):
+                break
+            await asyncio.sleep(0.05)
+        return self.returncode
+
+
+# Runners this host started and let run on when it stopped following their
+# calls: kept so they are reaped when they end, not left as zombies.
+_DETACHED_RUNNERS = []
+
+
+def _reap_detached():
+    _DETACHED_RUNNERS[:] = [popen for popen in _DETACHED_RUNNERS if popen.poll() is None]
+
+
+def _private_directory(directory):
+    directory = Path(directory)
+    info = os.lstat(directory)
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+        raise ValueError('native call directory must be private')
+    return directory
+
+
+async def _launch(call, command, cwd, environment, prompt, deadline):
+    """Start the runner and wait until it has started the CLI; a _Launched for it."""
+    _reap_detached()
+    directory = call.directory
+    descriptor = os.open(directory / 'stdin', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'wb') as file:
+        file.write(prompt.encode())
+    os.close(os.open(directory / 'lease', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+    popen = subprocess.Popen(
+        [sys.executable, '-I', '-B', str(_RUNNER), str(directory),
+         '-' if deadline is None else repr(float(deadline)), repr(float(UNCLAIMED_CALL_SECONDS)), '--', *command],
+        cwd=cwd, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    limit = time.monotonic() + _RUNNER_START_SECONDS
+    while (started := _read_record(directory / 'started.json')) is None:
+        if popen.poll() is not None or time.monotonic() >= limit:
+            if (started := _read_record(directory / 'started.json')) is not None:
+                break
+            # Stopped before starting the CLI (it writes started.json right after).
+            popen.kill()
+            await asyncio.to_thread(popen.wait)
+            raise OSError('native_runner_failed')
+        await asyncio.sleep(0.01)
+    runner = started.get('runner') if isinstance(started.get('runner'), dict) else {}
+    if started.get('error') is not None:
+        await asyncio.to_thread(popen.wait)
+        raise FileNotFoundError('native_cli_not_started')
+    cli = started.get('cli') if isinstance(started.get('cli'), dict) else {}
+    if type(cli.get('pid')) is not int or cli['pid'] <= 1 or runner.get('pid') != popen.pid:
+        raise OSError('native_runner_failed')
+    # A start time the runner could not read leaves the call followable here, not after a restart.
+    return _Launched(call, {'pid': cli['pid'], 'started': cli.get('started')},
+                     {'pid': popen.pid, 'started': runner.get('started')}, popen)
+
+
+def _owned_by_runner(directory):
+    record = _read_record(Path(directory) / 'owned.json')
+    processes = record.get('processes') if record is not None else None
+    owned = {}
+    if isinstance(processes, dict):
+        for pid, started in processes.items():
+            if isinstance(pid, str) and pid.isdigit() and int(pid) > 1 and isinstance(started, str):
+                owned[int(pid)] = started
+    return owned
+
+
+def _inspect(directory):
+    """(launch record, state) of a call another host launched; state 'running' or 'finished',
+    or (None, reason) when it cannot be followed. Reads only."""
+    directory = Path(directory)
+    try:
+        _private_directory(directory)
+    except (OSError, ValueError):
+        return None, 'record_missing'
+    launch = _read_record(directory / 'launch.json')
+    if launch is None:
+        return None, 'record_unreadable'
+    runner, cli = _identity(launch.get('runner')), _identity(launch.get('cli'))
+    deadline = launch.get('deadline')
+    if (launch.get('agent') not in {'claude', 'codex'} or runner is None or cli is None
+            or launch.get('permission') not in _PERMISSIONS or type(launch.get('structured')) is not bool
+            or not (deadline is None or type(deadline) in (int, float) and math.isfinite(deadline))
+            or type(launch.get('launched_at')) not in (int, float)
+            or not (launch.get('session_id') is None or isinstance(launch['session_id'], str))
+            or not (launch.get('receipt_path') is None or isinstance(launch['receipt_path'], str))
+            or not (launch.get('codex') is None or isinstance(launch['codex'], dict))):
+        return None, 'record_invalid'
+    exit_path = directory / 'exit.json'
+    state = None
+    if os.path.lexists(exit_path):
+        ended = _read_record(exit_path)
+        if ended is None:
+            return None, 'exit_unreadable'
+        if ended.get('ended') not in {None, 'deadline'}:
+            return None, 'ended_' + str(ended.get('ended'))
+        state = 'finished'
+    else:
+        try:
+            table = _processes()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return None, 'inspection_failed'
+        if _alive(table, runner):
+            state = 'running'
+        elif (ended := _read_record(exit_path)) is not None and ended.get('ended') in {None, 'deadline'}:
+            state = 'finished'
+        else:
+            # A PID now someone else's, a reboot, or a runner that was killed.
+            return None, 'process_gone'
+    try:
+        output = os.lstat(directory / 'output')
+    except OSError:
+        return None, 'output_missing'
+    if not stat.S_ISREG(output.st_mode):
+        return None, 'output_missing'
+    read = _read_record(directory / 'read.json')
+    delivered = read.get('delivered') if read is not None else 0
+    if type(delivered) is not int or not 0 <= delivered <= output.st_size:
+        return None, 'output_truncated'
+    if launch.get('receipt_path') is not None:
+        try:
+            if not stat.S_ISREG(os.lstat(launch['receipt_path']).st_mode):
+                return None, 'receipt_missing'
+        except OSError:
+            return None, 'receipt_missing'
+    return {**launch, 'runner': runner, 'cli': cli, 'delivered': delivered}, state
+
+
+def inspect_native_call(directory):
+    """'running' or 'finished' for a recorded call a new host can follow; None otherwise. Reads only."""
+    launch, state = _inspect(directory)
+    return state if launch is not None else None
+
+
+def native_call_problem(directory):
+    """Why a recorded call cannot be followed, or None when it can."""
+    launch, state = _inspect(directory)
+    return state if launch is None else None
+
+
+def end_native_call(directory):
+    """End what a recorded call that will not be followed left running; True while any of it is alive.
+
+    Only processes still the ones recorded (the same start time) are ended: a
+    PID the system has since given to another program is left alone.
+    """
+    directory = Path(directory)
+    identities = []
+    for name in ('launch.json', 'started.json'):
+        record = _read_record(directory / name)
+        if record is not None:
+            identities += [identity for key in ('cli', 'runner') if (identity := _identity(record.get(key)))]
+    owned = _owned_by_runner(directory)
+    if not identities and not owned:
+        return False
+    table = _processes()
+    alive = False
+    for identity in identities:
+        if _alive(table, identity):
+            alive = True
+            try:
+                if table[identity['pid']][1] == identity['pid']:
+                    os.killpg(identity['pid'], signal.SIGKILL)
+                else:
+                    os.kill(identity['pid'], signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    for pid, started in owned.items():
+        if _alive(table, {'pid': pid, 'started': started}):
+            alive = True
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    return alive
+
+
+def remove_native_call(directory):
+    """Delete a call's records once nothing of it runs."""
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+async def _follow(agent, call, launched, stream, *, permission, session_id, response_schema, receipt,
+                  receipt_path, remaining, owned, replay_until, auth_method, duration, codex, ephemeral,
+                  cancelled=None):
+    """Read a launched call's output to its end and return what invoke_native returns.
+
+    Lines a previous host already delivered (up to replay_until) are read again
+    to rebuild the parser and the receipt, without telling on_activity again.
+    Cancellation ends the call unless call.detach() was asked for; then the
+    call keeps running and CancelledError carries native_detached.
+    """
+    receipt_diagnostics = _ClaudeReceiptDiagnostics(response_schema) if agent == 'claude' else None
+    callback = stream.callback
+    lease = call.directory / 'lease'
+    delivered = {'offset': replay_until, 'saved': replay_until}
+    tasks = []
+    exit_code = None
+    cancelled_error = None
+    cleanup_confirmed = False
+    owned.setdefault(launched.pid, launched.cli['started'])
+    if launched.runner.get('started') is not None:
+        owned.setdefault(launched.runner['pid'], launched.runner['started'])
+
+    async def record(channel, raw, *, rejected=False):
+        # The whole call is recorded, however long: recovery later reads
+        # this receipt to its end, and a cut receipt could not prove it.
+        if receipt:
+            evidence = (_protocol_diagnostic(raw, stream.ignored) if rejected else
+                        _receipt_event(agent, raw, format_tool_ids=stream.format_tools))
+            diagnostics = (receipt_diagnostics.observe(raw, stream)
+                           if receipt_diagnostics is not None and not rejected else [])
+            rows = []
+            if evidence is not None:
+                row = {'channel': channel, 'data': evidence}
+                if diagnostics:
+                    row['diagnostics'] = diagnostics
+                rows.append(row)
+            elif diagnostics:
+                rows.append({'channel': 'diagnostic', 'data': diagnostics})
+            for row in rows:
+                receipt.write(json.dumps(row, ensure_ascii=False).encode() + b'\n')
+            receipt.flush()
+
+    async def consume(raw, end):
+        # A line a previous host already showed is shown once.
+        stream.callback = callback if end > replay_until else None
+        try:
+            await record('stdout', raw)
+            await stream.consume(raw)
+            if stream.ignored or stream.failure:
+                await record('stdout', raw, rejected=True)
+        finally:
+            stream.callback = callback
+        delivered['offset'] = max(delivered['offset'], end)
+        if stream.failure:
+            raise RuntimeError(stream.failure)
+
+    def save_delivered():
+        if not ephemeral and delivered['offset'] > delivered['saved']:
+            try:
+                _write_record(call.directory / 'read.json', {'delivered': delivered['offset']})
+                delivered['saved'] = delivered['offset']
+            except OSError:
+                pass
+
+    async def stdout():
+        # A protocol line of any length is read whole, as adapters.read_lines reads a pipe.
+        descriptor = os.open(call.directory / 'output', os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            offset, pending, delay = 0, bytearray(), _OUTPUT_POLL_SECONDS[0]
+            while True:
+                ended = launched.finished()  # Before reading: what the CLI wrote before it ended is there.
+                chunk = os.pread(descriptor, adapters._READ_CHUNK, offset)
+                if chunk:
+                    base, offset, start = offset, offset + len(chunk), 0
+                    while (end := chunk.find(b'\n', start)) != -1:
+                        pending += chunk[start:end + 1]
+                        line = bytes(pending)
+                        pending.clear()
+                        await consume(line, base + end + 1)
+                        start = end + 1
+                    pending += chunk[start:]
+                    save_delivered()
+                    delay = _OUTPUT_POLL_SECONDS[0]
+                    await asyncio.sleep(0)
+                    continue
+                if ended:
+                    break
+                if launched.lost():
+                    raise RuntimeError('native_runner_lost')
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _OUTPUT_POLL_SECONDS[1])
+            if pending:
+                await consume(bytes(pending), offset)
+                save_delivered()
+        finally:
+            save_delivered()
+            os.close(descriptor)
+
+    async def track():
+        watch = _ProcessWatch()
+        touched = None
+        while not launched.finished():
+            table = await asyncio.to_thread(watch.table)
+            _remember(launched.pid, owned, table)
+            if launched.popen is None and not _alive(table, launched.runner):
+                launched.runner_gone = True
+            now = time.monotonic()
+            if touched is None or now - touched >= _LEASE_SECONDS:
+                touched = now
+                try:
+                    os.utime(lease)
+                except OSError:
+                    pass
+            await asyncio.sleep(0.1)
+
+    async def watch_tools():
+        watch = _StuckTools(launched.pid)
+        while not launched.finished():
+            await asyncio.sleep(STUCK_TOOL_POLL_SECONDS)
+            try:
+                ended = await asyncio.to_thread(watch.check)
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                continue  # inspection failed this time; look again later
+            for idle in ended:
+                event = {'type': 'native_tool_interrupted', 'reason': 'idle', 'idle_seconds': idle}
+                if stream.callback is not None:
+                    returned = stream.callback(dict(event))
+                    if inspect.isawaitable(returned):
+                        await returned
+
+    try:
+        if cancelled is not None:
+            raise cancelled  # Cancelled as it launched: ended, or let run on, as for any cancellation.
+        reader = asyncio.create_task(stdout())
+        tasks = [reader]
+        tracker = asyncio.create_task(track())
+        watcher = asyncio.create_task(watch_tools())
+
+        async def collect():
+            await reader
+            if launched.ended == 'deadline':
+                raise asyncio.TimeoutError
+            if launched.ended is not None:
+                raise RuntimeError('native_call_ended')  # Ended by something other than the CLI itself.
+            return launched.returncode
+
+        try:
+            exit_code = await asyncio.wait_for(collect(), timeout=remaining)
+            result = stream.result(exit_code, session_id)
+        except asyncio.TimeoutError:
+            # An interrupted process may have acted before its next event was
+            # flushed. Absence of a tool event cannot prove an effect-free turn.
+            stream.possible_effects = True
+            result = {'session_id': stream.session_id or session_id, 'text': '', 'usage': None,
+                      'events': stream.events, 'status': 'timeout', 'failure_code': 'deadline_exceeded'}
+        except (OSError, RuntimeError, ValueError):
+            stream.possible_effects = True
+            result = {'session_id': stream.session_id or session_id, 'text': '', 'usage': None,
+                      'events': stream.events, 'status': 'failed',
+                      'failure_code': stream.failure or 'native_process_or_protocol_failure'}
+        finally:
+            tracker.cancel()
+            watcher.cancel()
+            await asyncio.gather(tracker, watcher, return_exceptions=True)
+    except asyncio.CancelledError as error:
+        cancelled_error = error
+        raise
+    finally:
+        if cancelled_error is not None and call.detach_requested and not ephemeral:
+            # The host is stopping, not the user: the call carries on for the next host.
+            for task in tasks:
+                task.cancel()
+            settled = asyncio.gather(*tasks, return_exceptions=True)
+            while not settled.done():
+                try:
+                    await asyncio.shield(settled)
+                except asyncio.CancelledError:
+                    pass
+            if receipt:
+                receipt.close()
+            if launched.popen is not None and launched.popen.poll() is None:
+                _DETACHED_RUNNERS.append(launched.popen)
+            call.following = False
+            cancelled_error.native_detached = True
+            raise cancelled_error
+        call.following = False
+        cleanup = asyncio.create_task(_cleanup(launched, owned))
+        cancelled = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                cancelled = True
+        cleanup_confirmed = cleanup.result()
+        for task in tasks:
+            task.cancel()
+        settled = asyncio.gather(*tasks, return_exceptions=True)
+        while not settled.done():
+            try:
+                await asyncio.shield(settled)
+            except asyncio.CancelledError:
+                cancelled = True
+        if launched.popen is not None:
+            launched.popen.poll()
+        if receipt:
+            receipt.close()
+        if ephemeral:
+            remove_native_call(call.directory)
+        if cancelled or cancelled_error is not None:
+            error = cancelled_error or asyncio.CancelledError()
+            error.native_execution = {'agent': agent, 'permission': permission,
+                'tool_calls': stream.calls, 'tool_results': stream.results,
+                'side_effects_possible': True, 'cleanup_confirmed': cleanup_confirmed,
+                'exit_code': launched.returncode, 'receipt_path': receipt_path}
+            raise error
+    if agent == 'codex' and response_schema is not None and exit_code == 0 and cleanup_confirmed:
+        result = stream.result(exit_code, session_id, allow_codex_nonterminal_diagnostics=True)
+    result['native_execution'] = {'agent': agent, 'permission': permission,
+        'auth_method': auth_method,
+        'tool_calls': stream.calls, 'tool_results': stream.results,
+        'side_effects_possible': stream.possible_effects, 'cleanup_confirmed': cleanup_confirmed,
+        'exit_code': exit_code, 'receipt_path': receipt_path,
+        'duration_seconds': round(duration(), 3)}
+    if result.get('failure_code') == 'subscription_limit_reached':
+        result['native_execution']['failure_diagnostic'] = {
+            'phase': 'prompt', 'reason': 'provider_quota_exhausted', 'prompt_sent': True}
+    elif result.get('failure_code') == 'native_provider_error' and stream.server_fault is not None:
+        result['native_execution']['failure_diagnostic'] = {
+            'phase': 'prompt', 'reason': 'provider_error', 'prompt_sent': True, **stream.server_fault}
+    result['cleanup_confirmed'] = cleanup_confirmed
+    if not cleanup_confirmed:
+        result.update(status='failed', failure_code='native_cleanup_unconfirmed')
+    if agent == 'codex' and result.get('status') == 'completed' and codex is not None:
+        result.update(await asyncio.to_thread(_codex_context, codex['home'], session_id, result.get('session_id'),
+                                              codex['rollout'], codex['before']))
+    return result
+
+
+async def resume_native(call: NativeCall, *, on_activity=None) -> dict:
+    """Follow a call an earlier host launched to the result invoke_native would have returned.
+
+    Raises NativeCallLost, with nothing changed, when the call cannot be
+    followed: its records are missing, unreadable or of another version, its
+    runner is gone without writing how the CLI ended (a reboot, a kill), a
+    recorded PID now belongs to another program, or its output is gone or
+    shorter than what was already read. The caller then treats the call as
+    cut off. Otherwise the same as invoke_native from launch on: cancellation
+    ends the call unless detach() was asked for.
+    """
+    launch, state = _inspect(call.directory)
+    if launch is None:
+        raise NativeCallLost(state)
+    agent = launch['agent']
+    response_schema = launch.get('response_schema') if isinstance(launch.get('response_schema'), dict) else None
+    if launch['structured'] and response_schema is None:
+        raise NativeCallLost('record_invalid')
+    codex = launch.get('codex')
+    if codex is not None:
+        before = codex.get('before')
+        codex = {'home': Path(codex['home']) if isinstance(codex.get('home'), str) else None,
+                 'rollout': Path(codex['rollout']) if isinstance(codex.get('rollout'), str) else None,
+                 'before': tuple(before) if isinstance(before, list) else None}
+        if codex['home'] is None:
+            codex = None
+    receipt = None
+    if launch['receipt_path'] is not None:
+        try:
+            # Written again from the start as the output is read again.
+            descriptor = os.open(launch['receipt_path'], os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+        except OSError:
+            raise NativeCallLost('receipt_missing') from None
+        receipt = os.fdopen(descriptor, 'wb')
+    stream = _Stream(agent, launch['structured'], on_activity, expected_session=launch['session_id'])
+    launched = _Launched(call, launch['cli'], launch['runner'])
+    owned = {**_owned_by_runner(call.directory), launch['cli']['pid']: launch['cli']['started'],
+             launch['runner']['pid']: launch['runner']['started']}
+    deadline = launch['deadline']
+    launched_at = launch['launched_at']
+    call.following = True
+    return await _follow(agent, call, launched, stream, permission=launch['permission'],
+                         session_id=launch['session_id'], response_schema=response_schema, receipt=receipt,
+                         receipt_path=launch['receipt_path'],
+                         remaining=None if deadline is None else max(0.0, deadline - time.time()),
+                         owned=owned, replay_until=launch['delivered'], auth_method=launch.get('auth_method'),
+                         duration=lambda: time.time() - launched_at, codex=codex, ephemeral=False)
+
+
 async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | None = None,
                         timeout: float | None = None, *, permission='read_only',
                         response_schema: dict | None = None, runtime_settings: dict | None = None,
                         on_activity=None, receipt_dir: Path | None = None,
                         progress_file: Path | None = None, on_process=None,
-                        user_language: str | None = None) -> dict:
+                        user_language: str | None = None, durable: NativeCall | None = None) -> dict:
     """Run one cancellable native turn; no implicit time or turn-count budget.
 
     Cancellation raises CancelledError *after* owned cleanup. Other failures
@@ -1785,6 +2395,10 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
         # Validation has not launched either authentication or inference.
         native_command(agent, session_id, permission=permission, runtime_settings=runtime_settings,
                        user_language=user_language)
+        if durable is not None:
+            _private_directory(durable.directory)
+            if any(os.path.lexists(durable.directory / name) for name in ('stdin', 'output', 'launch.json')):
+                raise ValueError('a native call directory is used once')
     except BaseException as error:
         not_started(error, True)
         raise
@@ -1814,21 +2428,18 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
         except OSError:
             rollout = rollout_before = None
     stream = _Stream(agent, response_schema is not None, on_activity, expected_session=session_id)
-    process = None
-    owned = {}
-    cleanup_confirmed = False
+    ephemeral = durable is None
+    call = durable
+    launched = None
     receipt_path = None
     receipt = None
-    schema_directory = None
-    tasks = []
-    exit_code = None
-    cancelled_error = None
     try:
+        if ephemeral:
+            call = NativeCall(tempfile.mkdtemp(prefix='beanest-native-call-'))
         schema_path = None
         if schema_json is not None and agent == 'codex':
-            schema_directory = tempfile.TemporaryDirectory(prefix='beanest-native-schema-')
-            path = Path(schema_directory.name) / 'schema.json'
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            path = call.directory / 'schema.json'
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(descriptor, 'w') as file:
                 file.write(schema_json)
             schema_path = str(path)
@@ -1849,164 +2460,46 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
             environment.update(_CLAUDE_BASH_ENV)
         if progress_file is not None:
             environment[job_progress.ENVIRONMENT_VARIABLE] = str(progress_file)
-        process = await asyncio.create_subprocess_exec(*command, cwd=cwd, env=environment,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        deadline = None if timeout is None else time.time() + max(0.0, timeout - (time.monotonic() - started))
+        # Launching cannot be cut off halfway: once the runner may have started
+        # the CLI, the CLI is known here and ended below like any other.
+        launched, interrupted = await _settle_cleanup(_launch(call, command, cwd, environment, prompt, deadline))
+        if not ephemeral and launched.cli['started'] is not None and launched.runner['started'] is not None:
+            _write_record(call.directory / 'launch.json', {
+                'agent': agent, 'permission': permission, 'session_id': session_id,
+                'structured': response_schema is not None, 'response_schema': response_schema,
+                'receipt_path': receipt_path, 'auth_method': status.get('authMethod'),
+                'launched_at': time.time() - (time.monotonic() - started), 'deadline': deadline,
+                'codex': ({'home': str(codex_home), 'rollout': str(rollout) if rollout is not None else None,
+                           'before': list(rollout_before) if rollout_before is not None else None}
+                          if codex_home is not None else None),
+                'runner': launched.runner, 'cli': launched.cli})
+            call.following = True
         if on_process is not None:
-            on_process(process.pid)
-
-        receipt_diagnostics = _ClaudeReceiptDiagnostics(response_schema) if agent == 'claude' else None
-
-        async def record(channel, raw, *, rejected=False):
-            # The whole call is recorded, however long: recovery later reads
-            # this receipt to its end, and a cut receipt could not prove it.
-            if receipt:
-                evidence = (_protocol_diagnostic(raw, stream.ignored) if rejected else
-                            _receipt_event(agent, raw, format_tool_ids=stream.format_tools))
-                diagnostics = (receipt_diagnostics.observe(raw, stream)
-                               if receipt_diagnostics is not None and not rejected else [])
-                rows = []
-                if evidence is not None:
-                    row = {'channel': channel, 'data': evidence}
-                    if diagnostics:
-                        row['diagnostics'] = diagnostics
-                    rows.append(row)
-                elif diagnostics:
-                    rows.append({'channel': 'diagnostic', 'data': diagnostics})
-                for row in rows:
-                    receipt.write(json.dumps(row, ensure_ascii=False).encode() + b'\n')
-                receipt.flush()
-
-        async def stdout():
-            # A protocol line of any length is read whole (readline() would
-            # fail past the stream's buffer limit).
-            async for raw in adapters.read_lines(process.stdout):
-                await record('stdout', raw)
-                await stream.consume(raw)
-                if stream.ignored or stream.failure:
-                    await record('stdout', raw, rejected=True)
-                if stream.failure:
-                    raise RuntimeError(stream.failure)
-
-        async def stderr():
-            # Exit status and sanitized protocol errors are sufficient for
-            # diagnosis; raw stderr may contain credentials or prompt text.
-            while await process.stderr.read(65536):
-                pass
-
-        async def write():
-            try:
-                process.stdin.write(prompt.encode())
-                await process.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                process.stdin.close()
-
-        async def track():
-            watch = _ProcessWatch()
-            while process.returncode is None:
-                _remember(process.pid, owned, await asyncio.to_thread(watch.table))
-                await asyncio.sleep(0.1)
-
-        async def watch_tools():
-            watch = _StuckTools(process.pid)
-            while process.returncode is None:
-                await asyncio.sleep(STUCK_TOOL_POLL_SECONDS)
-                try:
-                    ended = await asyncio.to_thread(watch.check)
-                except (OSError, subprocess.SubprocessError, RuntimeError):
-                    continue  # inspection failed this time; look again later
-                for idle in ended:
-                    event = {'type': 'native_tool_interrupted', 'reason': 'idle', 'idle_seconds': idle}
-                    if stream.callback is not None:
-                        returned = stream.callback(dict(event))
-                        if inspect.isawaitable(returned):
-                            await returned
-
-        tasks = [asyncio.create_task(stdout()), asyncio.create_task(stderr()), asyncio.create_task(write())]
-        tracker = asyncio.create_task(track())
-        watcher = asyncio.create_task(watch_tools())
-        async def collect():
-            await asyncio.gather(*tasks)
-            return await process.wait()
-        try:
-            remaining = None if timeout is None else max(0, timeout - (time.monotonic() - started))
-            exit_code = await asyncio.wait_for(collect(), timeout=remaining)
-            result = stream.result(exit_code, session_id)
-        except asyncio.TimeoutError:
-            # An interrupted process may have acted before its next event was
-            # flushed. Absence of a tool event cannot prove an effect-free turn.
-            stream.possible_effects = True
-            result = {'session_id': stream.session_id or session_id, 'text': '', 'usage': None,
-                      'events': stream.events, 'status': 'timeout', 'failure_code': 'deadline_exceeded'}
-        except (OSError, RuntimeError, ValueError):
-            stream.possible_effects = True
-            result = {'session_id': stream.session_id or session_id, 'text': '', 'usage': None,
-                      'events': stream.events, 'status': 'failed',
-                      'failure_code': stream.failure or 'native_process_or_protocol_failure'}
-        finally:
-            tracker.cancel()
-            watcher.cancel()
-            await asyncio.gather(tracker, watcher, return_exceptions=True)
-    except asyncio.CancelledError as error:
-        cancelled_error = error
-        raise
-    finally:
-        if process is not None:
-            cleanup = asyncio.create_task(_cleanup(process, owned))
-            cancelled = False
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    cancelled = True
-            cleanup_confirmed = cleanup.result()
-            for task in tasks:
-                task.cancel()
-            settled = asyncio.gather(*tasks, return_exceptions=True)
-            while not settled.done():
-                try:
-                    await asyncio.shield(settled)
-                except asyncio.CancelledError:
-                    cancelled = True
+            on_process(launched.pid)
+        if interrupted:
+            raise asyncio.CancelledError()
+    except BaseException as error:
+        if launched is None:
             if receipt:
                 receipt.close()
-            if schema_directory:
-                schema_directory.cleanup()
-            if cancelled or cancelled_error is not None:
-                error = cancelled_error or asyncio.CancelledError()
-                error.native_execution = {'agent': agent, 'permission': permission,
-                    'tool_calls': stream.calls, 'tool_results': stream.results,
-                    'side_effects_possible': True, 'cleanup_confirmed': cleanup_confirmed,
-                    'exit_code': process.returncode, 'receipt_path': receipt_path}
-                raise error
-        else:
-            if receipt:
-                receipt.close()
-            if schema_directory:
-                schema_directory.cleanup()
-    if agent == 'codex' and response_schema is not None and exit_code == 0 and cleanup_confirmed:
-        result = stream.result(exit_code, session_id, allow_codex_nonterminal_diagnostics=True)
-    result['native_execution'] = {'agent': agent, 'permission': permission,
-        'auth_method': status.get('authMethod'),
-        'tool_calls': stream.calls, 'tool_results': stream.results,
-        'side_effects_possible': stream.possible_effects, 'cleanup_confirmed': cleanup_confirmed,
-        'exit_code': exit_code, 'receipt_path': receipt_path,
-        'duration_seconds': round(time.monotonic() - started, 3)}
-    if result.get('failure_code') == 'subscription_limit_reached':
-        result['native_execution']['failure_diagnostic'] = {
-            'phase': 'prompt', 'reason': 'provider_quota_exhausted', 'prompt_sent': True}
-    elif result.get('failure_code') == 'native_provider_error' and stream.server_fault is not None:
-        result['native_execution']['failure_diagnostic'] = {
-            'phase': 'prompt', 'reason': 'provider_error', 'prompt_sent': True, **stream.server_fault}
-    result['cleanup_confirmed'] = cleanup_confirmed
-    if not cleanup_confirmed:
-        result.update(status='failed', failure_code='native_cleanup_unconfirmed')
-    if agent == 'codex' and result.get('status') == 'completed' and codex_home is not None:
-        result.update(await asyncio.to_thread(_codex_context, codex_home, session_id, result.get('session_id'),
-                                              rollout, rollout_before))
-    return result
+            if ephemeral and call is not None:
+                remove_native_call(call.directory)
+            raise
+        if not isinstance(error, asyncio.CancelledError):
+            raise
+        # Cancelled as the CLI started: ended below, unless the host is letting it run on.
+        cancelled = error
+    else:
+        cancelled = None
+    remaining = None if timeout is None else max(0, timeout - (time.monotonic() - started))
+
+    return await _follow(agent, call, launched, stream, permission=permission, session_id=session_id,
+                         response_schema=response_schema, receipt=receipt, receipt_path=receipt_path,
+                         remaining=remaining, owned={}, replay_until=0,
+                         auth_method=status.get('authMethod'), duration=lambda: time.monotonic() - started,
+                         codex={'home': codex_home, 'rollout': rollout, 'before': rollout_before}
+                         if codex_home is not None else None, ephemeral=ephemeral, cancelled=cancelled)
 
 
 def _codex_context(home, resumed, session_id, rollout, before):

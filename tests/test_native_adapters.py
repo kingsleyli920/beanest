@@ -1225,7 +1225,9 @@ time.sleep(60)
             looks.append(watch)
             return table(watch)
 
-        with self.make_stub(codex_events(), before='time.sleep(1)'), \
+        # Two seconds: the CLI starts under its runner, which on a busy machine takes
+        # part of a second before the tracker's first look.
+        with self.make_stub(codex_events(), before='time.sleep(2)'), \
                 patch.object(native._ProcessWatch, 'table', autospec=True, side_effect=counted):
             result = await native.invoke_native('codex', 'hello', self.root)
         self.assertEqual((result['status'], result['cleanup_confirmed']), ('completed', True))
