@@ -105,6 +105,7 @@ class InboxHook(unittest.TestCase):
             pass
         finally:
             process.stdin.close()
+            process.stdin = None  # communicate() on Python 3.12 flushes stdin and fails on a closed one
         stdout, stderr = process.communicate(timeout=20)
         self.assertEqual((written, process.returncode, stderr), (len(payload), 0, b""),
                          "Codex discards the answer of a hook that did not take its whole input")
