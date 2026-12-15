@@ -6138,13 +6138,46 @@ class RoomStore:
         with self._connection() as db:
             return self._team.private_tidy_due(db, room_id, provider, paths)
 
-    def schedule_private_tidy(self, room_id, provider, paths):
+    def schedule_private_tidy(self, room_id, provider, paths, *, source=None, files=None):
         """See TeamStore.schedule_private_tidy; checked again inside this transaction."""
         with self._connection(write=True) as db:
-            task_id = self._team.schedule_private_tidy(db, room_id, provider, paths)
+            task_id = self._team.schedule_private_tidy(db, room_id, provider, paths, source=source, files=files)
             if task_id is not None:
                 self._settle(db, room_id)
             return task_id
+
+    def departed_tidy_sources(self, room_id, receiver):
+        with self._connection() as db:
+            return self._team.departed_tidy_sources(db, room_id, receiver)
+
+    def private_tidy_held(self, room_id, provider, excluding_task=None):
+        with self._connection() as db:
+            return self._team.private_tidy_held(db, room_id, provider, excluding_task)
+
+    def private_tidy_carry(self, room_id, task_id):
+        with self._connection() as db:
+            return self._team.private_tidy_carry(db, room_id, task_id)
+
+    def private_tidy_carried(self, room_id, task_id, project=None):
+        with self._connection() as db:
+            return self._team.private_tidy_carried(db, room_id, task_id, project)
+
+    def record_private_tidy_carried(self, room_id, provider, task_id, source, files, project):
+        """The files the host just brought into this tidy task's copy (project) from source's
+        (RoomService._carry_departed_files)."""
+        with self._connection(write=True) as db:
+            self._event(db, room_id, "private_tidy_carried", sender="system", provider=provider, task_id=task_id,
+                        source=source, files=files, project=project)
+
+    def pending_tidy_releases(self, room_id, provider):
+        with self._connection() as db:
+            return self._team.pending_tidy_releases(db, room_id, provider)
+
+    def record_private_tidy_released(self, room_id, provider, through, paths):
+        """The carried files put back in provider's copy, every carry up to the event seq through included."""
+        with self._connection(write=True) as db:
+            self._event(db, room_id, "private_tidy_released", sender="system", provider=provider, through=through,
+                        paths=paths)
 
     def is_private_tidy(self, room_id, task_id):
         with self._connection() as db:
@@ -6163,8 +6196,9 @@ class RoomStore:
 
     def private_tree_key(self, room_id, provider):
         """What a scan of this identity's private tree depends on, read cheaply: its stored
-        state, its latest call and the state of the tasks it holds. A call that wrote files
-        and then failed before reporting changes the second, if not the first."""
+        state, its latest call and the state of the tasks it holds, or that took files
+        from its copy. A call that wrote files and then failed before reporting changes
+        the second, if not the first."""
         with self._connection() as db:
             team = self._team.team(db, room_id)
             state = db.execute("SELECT state_json FROM native_workspaces WHERE room_id=? AND provider=?",
@@ -6173,9 +6207,11 @@ class RoomStore:
                 return None
             job = db.execute("SELECT id,status FROM jobs WHERE room_id=? AND provider=? ORDER BY rowid DESC LIMIT 1",
                              (room_id, provider)).fetchone()
-            tasks = [tuple(row) for row in db.execute("SELECT id,status,write_paths_json FROM shared_tasks "
-                                                      "WHERE room_id=? AND run_id=? AND owner=? ORDER BY rowid",
-                                                      (room_id, team["current_run_id"], provider))]
+            tasks = [tuple(row) for row in db.execute(
+                "SELECT id,status,write_paths_json FROM shared_tasks WHERE room_id=? AND run_id=? AND (owner=? OR id IN ("
+                "SELECT json_extract(value_json,'$.task_id') FROM events WHERE room_id=? AND "
+                "json_extract(value_json,'$.kind')='private_tidy_scheduled' AND json_extract(value_json,'$.source')=?)) "
+                "ORDER BY rowid", (room_id, team["current_run_id"], provider, room_id, provider))]
             return hashlib.sha256(json.dumps([team["current_run_id"], tuple(job) if job else None, tasks,
                                               hashlib.sha256(state[0].encode("utf-8", "surrogateescape")).hexdigest()])
                                   .encode()).hexdigest()
