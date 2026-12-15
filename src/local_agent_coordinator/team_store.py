@@ -47,6 +47,18 @@ from .stop_policy import block_waits_for_user
 # its partner; past it the partner works from its last reply and the shared copy.
 _MERGE_TEXT_LIMIT = 20000
 
+# The task the host gives a partner whose private copy holds changed files no
+# task lists (TeamStore.schedule_private_tidy). Its partner decides each file.
+PRIVATE_TIDY_TITLE = "Sort out files your private copy holds outside every task"
+_PRIVATE_TIDY_DESCRIPTION = (
+    "Your private copy holds changed files that no task lists. Calls that ended before they reported (the room "
+    "stopped, or their outcome was not confirmed) left them there, and nothing publishes them. Decide each file: "
+    "keep it and it is published with this task's result, or delete it (put a changed file back) when it is not "
+    "needed. Only your own private copy is concerned; this call's context lists the files.")
+_PRIVATE_TIDY_ACCEPTANCE = (
+    "No file of the list is left undecided: each is published with this result or deleted (put back) in the private "
+    "copy. The result says what was kept and for which work, and what was removed.")
+
 
 
 # A rejected response is corrected by the same partner; say what the rule is
@@ -1727,6 +1739,12 @@ class TeamStore:
                     "Inspect current state and matching evidence as needed, then submit a complete NEW valid response. "
                     "Do not blindly replay completed work or external actions, invent evidence or claim old commands were accepted. "
                     "If truthful correction is impossible, report the concrete blocker.")
+            outside = sorted((native_rejection or {}).get("found_outside_task") or {})
+            if outside:
+                text += (" Leave the files already changed outside this task's paths exactly as they are now ("
+                         + ", ".join(outside[:20]) + (", and " + str(len(outside) - 20) + " more" if len(outside) > 20 else "")
+                         + "): the host checks them byte for byte, and those this task's work wrote are published "
+                         "with your corrected result.")
         else:
             text = ("Your previous completed response was rejected before any commands or files were applied. "
                     "Correct its format once against the current context. Error code: " + error + ". "
@@ -2399,6 +2417,120 @@ class TeamStore:
                           task_id=parent_id, revision=metadata["revision"], digest=metadata["digest"],
                           files=metadata["files"], repairs=repairs)
         return repairs
+
+    @staticmethod
+    def private_tidy_batches(db, room_id, provider=None):
+        """Every batch of stranded private files the host handed to a partner, oldest first:
+        [{task_id, provider, run_id, paths, ...}] (see schedule_private_tidy)."""
+        rows = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')="
+                          "'private_tidy_scheduled'" + (" AND json_extract(value_json,'$.provider')=?" if provider else "")
+                          + " ORDER BY seq", (room_id, provider) if provider else (room_id,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    @staticmethod
+    def is_private_tidy(db, room_id, task_id):
+        return task_id is not None and db.execute(
+            "SELECT 1 FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='private_tidy_scheduled' "
+            "AND json_extract(value_json,'$.task_id')=? LIMIT 1", (room_id, task_id)).fetchone() is not None
+
+    def open_private_tidy(self, db, room_id):
+        """{owner: task row} of the current board's unfinished tidy tasks."""
+        team = self.team(db, room_id)
+        if team is None:
+            return {}
+        ids = {batch["task_id"] for batch in self.private_tidy_batches(db, room_id)}
+        return {row["owner"]: row for row in db.execute(
+            "SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? ORDER BY rowid", (room_id, team["current_run_id"]))
+            if row["id"] in ids and row["owner"] and not task_settled(row)}
+
+    def private_tidy_due(self, db, room_id, provider, paths=None):
+        """Whether this partner (or one of its parallel sessions) may be handed a tidy task now.
+
+        Only while the board is being worked on and the host may hand out work
+        at all; only to a session that may be called (not out of quota, not
+        refused by its account, its identity known), that has no call queued or
+        running and no tidy task already. The rules that hold a partner back
+        from pool work (its account down to its reserve, no share of the round,
+        past the user's ceiling) hold it back here too, and a parallel session
+        only works while its partner may run that many sessions now. Reading its
+        private tree is the caller's: without paths this only says whether
+        looking is worth it; with them, also whether they were handed over already.
+        """
+        room, team = self.store._room(db, room_id), self.team(db, room_id)
+        objective = self.objectives.current(db, room_id)
+        if (room["mode"] != "native_project" or room["lifecycle_state"] != "active" or room["stop_requested"]
+                or read_only(room["work_mode"], json.loads(room["runtime_settings_json"] or "null"))
+                or team is None or team["phase"] != "working" and not (
+                    # Every task delivered, the wrap-up not begun: what is still stuck in a
+                    # private copy is part of this round (RoomService._tidy_before_checkpoint).
+                    team["phase"] == "ready_for_user" and objective is not None and objective["status"] == "running")
+                or objective is not None and (objective["status"] != "running" or objective["pause_requested"])
+                or not self.objectives.session_available(db, room_id, provider)
+                or self._busy(db, room_id, provider) or provider in self.open_private_tidy(db, room_id)
+                or not calls_available(self._remaining(db, room_id))):
+            return False
+        # A board without tasks of its own is no round being worked on: what the private copies hold
+        # is first for its plan, or for the recovery a restart runs (an older host's empty board).
+        tidy = {batch["task_id"] for batch in self.private_tidy_batches(db, room_id)}
+        if not any(row[0] not in tidy for row in db.execute(
+                "SELECT id FROM shared_tasks WHERE room_id=? AND run_id=?", (room_id, team["current_run_id"]))):
+            return False
+        partner = partner_of(provider)
+        if is_lane(provider):
+            sessions = self._parallel_room(db, room_id, [partner])
+            if partner not in sessions or parallel_sessions.lane_number(provider) > sessions[partner][0]:
+                return False
+        elif partner in self._held_back(db, room_id, strict=True):
+            return False
+        return paths is None or bool(paths) and not self._private_tidy_covered(db, room_id, provider, paths)
+
+    def _private_tidy_covered(self, db, room_id, provider, paths):
+        """Whether these files were handed to this identity already: each is in a batch whose
+        task is still on this board and was not delivered. Past TASK_AUTO_ATTEMPTS batches
+        in one round every file counts as handed over, so the host never keeps adding tasks."""
+        team = self.team(db, room_id)
+        batches = [batch for batch in self.private_tidy_batches(db, room_id, provider)
+                   if batch.get("run_id") == team["current_run_id"]]
+        if len(batches) >= TASK_AUTO_ATTEMPTS:
+            return True
+        rows = {row["id"]: row for row in db.execute("SELECT id,status FROM shared_tasks WHERE room_id=? AND run_id=?",
+                                                       (room_id, team["current_run_id"]))}
+        covered = set()
+        for batch in batches:
+            task = rows.get(batch["task_id"])
+            if task is not None and task["status"] not in {"accepted", "self_checked"}:
+                covered.update(batch["paths"])
+        return set(paths) <= covered
+
+    def schedule_private_tidy(self, db, room_id, provider, paths):
+        """Give one partner a task to sort out the files its private copy holds outside every task.
+
+        paths are what the host just found there (RoomService._stranded_private_changes).
+        Calls cut off by a stop, or whose outcome nobody could confirm, leave
+        such files; later calls of the same partner leave them alone, so
+        nothing ever published or removed them. The partner who wrote them
+        decides: what it keeps is published with this task's result, through
+        the ordinary import and review; what it does not need it removes. The
+        same files are handed over once: not again while a task for them is
+        unfinished on this board (waiting for the user included, its fewer
+        remaining files too), nor after the user withdrew it. A batch whose task
+        was delivered covers nothing: whatever is found after it, a later stop
+        left. Returns the task id, or None.
+        """
+        if not self.private_tidy_due(db, room_id, provider, paths):
+            return None
+        team = self.team(db, room_id)
+        task_id = "R" + uuid4().hex[:15]
+        if team["phase"] == "ready_for_user":
+            db.execute("UPDATE teams SET phase='working' WHERE room_id=?", (room_id,))
+        db.execute("INSERT INTO shared_tasks(room_id,run_id,id,title,description,acceptance,dependencies_json,"
+                   "write_paths_json,capability,status,owner) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   (room_id, team["current_run_id"], task_id, PRIVATE_TIDY_TITLE, _PRIVATE_TIDY_DESCRIPTION,
+                    _PRIVATE_TIDY_ACCEPTANCE, "[]", "[]", "text", "assigned", provider))
+        self.store._event(db, room_id, "private_tidy_scheduled", sender="system", provider=provider, task_id=task_id,
+                          run_id=team["current_run_id"], count=len(paths), paths=sorted(paths))
+        self.reconcile(db, room_id)
+        return task_id
 
     def _confined_failures(self, db, room_id, context):
         """This step's failed calls that were confined so far, for the same assignment and result."""

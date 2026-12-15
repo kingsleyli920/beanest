@@ -6134,6 +6134,52 @@ class RoomStore:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             return False if job is None else self._team.validate(db, job, commands)
 
+    def private_tidy_due(self, room_id, provider, paths=None):
+        with self._connection() as db:
+            return self._team.private_tidy_due(db, room_id, provider, paths)
+
+    def schedule_private_tidy(self, room_id, provider, paths):
+        """See TeamStore.schedule_private_tidy; checked again inside this transaction."""
+        with self._connection(write=True) as db:
+            task_id = self._team.schedule_private_tidy(db, room_id, provider, paths)
+            if task_id is not None:
+                self._settle(db, room_id)
+            return task_id
+
+    def is_private_tidy(self, room_id, task_id):
+        with self._connection() as db:
+            return self._team.is_private_tidy(db, room_id, task_id)
+
+    def unfinished_task_paths(self, room_id, provider, excluding=None):
+        """The write paths of this identity's unfinished tasks on the current board:
+        what it changed there it publishes through those tasks."""
+        with self._connection() as db:
+            team = self._team.team(db, room_id)
+            if team is None:
+                return set()
+            return {path for task in db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? AND owner=?",
+                                                (room_id, team["current_run_id"], provider))
+                    if task["id"] != excluding and not task_settled(task) for path in json.loads(task["write_paths_json"])}
+
+    def private_tree_key(self, room_id, provider):
+        """What a scan of this identity's private tree depends on, read cheaply: its stored
+        state, its latest call and the state of the tasks it holds. A call that wrote files
+        and then failed before reporting changes the second, if not the first."""
+        with self._connection() as db:
+            team = self._team.team(db, room_id)
+            state = db.execute("SELECT state_json FROM native_workspaces WHERE room_id=? AND provider=?",
+                               (room_id, provider)).fetchone()
+            if team is None or state is None:
+                return None
+            job = db.execute("SELECT id,status FROM jobs WHERE room_id=? AND provider=? ORDER BY rowid DESC LIMIT 1",
+                             (room_id, provider)).fetchone()
+            tasks = [tuple(row) for row in db.execute("SELECT id,status,write_paths_json FROM shared_tasks "
+                                                      "WHERE room_id=? AND run_id=? AND owner=? ORDER BY rowid",
+                                                      (room_id, team["current_run_id"], provider))]
+            return hashlib.sha256(json.dumps([team["current_run_id"], tuple(job) if job else None, tasks,
+                                              hashlib.sha256(state[0].encode("utf-8", "surrogateescape")).hexdigest()])
+                                  .encode()).hexdigest()
+
     def reconcile_team(self, room_id):
         with self._connection(write=True) as db:
             room = self._room(db, room_id)
@@ -7179,6 +7225,7 @@ class RoomStore:
             objective = self._team.objectives.snapshot(db, row["id"])
             handoff = db.execute("SELECT * FROM native_handoffs WHERE room_id=?", (row["id"],)).fetchone()
             native_workspaces = []
+            tidying = self._team.open_private_tidy(db, row["id"]) if row["mode"] == "native_project" else {}
             # Baseline manifests can be megabytes; this view only needs the
             # diagnostic lists. Distinguish an absent list from explicit null.
             for item in db.execute(
@@ -7192,6 +7239,10 @@ class RoomStore:
                 native_workspaces.append({"provider": item["provider"], "state": "blocked" if state.get("blocked") else "ready",
                     "conflicts": [{"path": conflict["path"], "reason": "native_merge_conflict"} for conflict in state.get("conflicts", [])],
                     "blocked": state.get("blocked", [])})
+                # The partner of this tree already has a task to sort out its files outside every task.
+                tidy = tidying.get(item["provider"])
+                if tidy is not None:
+                    native_workspaces[-1]["tidy"] = {"task_id": tidy["id"], "status": tidy["status"]}
             result = {"room": room, "workload": self._team.workload_summary(db, room_id), "runtime_configuration": self._runtime_configuration(db, row), "members": members, "parallel_sessions": parallel_sessions,
                     "events": timeline, "jobs": jobs,
                     "current_run": current, "runs": runs,

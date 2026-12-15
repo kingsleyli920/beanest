@@ -1,4 +1,5 @@
 """Exact post-prompt context failure recovery over real HTTP/SQLite/fake ACP."""
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -10,7 +11,7 @@ from uuid import uuid4
 from local_agent_coordinator import kimi_acp, room_service
 from test_internal_replan_http import InternalReplanFixture
 from test_kimi_acp import FAKE_ACP
-from test_native_room_service import native_reply
+from test_native_room_service import native_reply, tidied
 from test_team_store import proposal
 
 
@@ -281,10 +282,13 @@ class KimiContextRecoveryHTTPTests(unittest.TestCase):
         self.assertEqual(final['objective']['retired_partners'], {})
         self.assertNotIn('native_context_handoff', final['objective']['continuation'])
         self.assertEqual(final['objective']['continuation']['preserved_task_ids'], [])
-        # Neither private file reached the shared copy.
-        files = {file['path']: file['sha256'] for file in fixture.service._project(fixture.room_id).snapshot()['files']}
-        self.assertNotIn('unowned-notes.md', files)
-        self.assertEqual(files['final.md'], published)
+        # The restart carried neither private file into the shared copy. Claude is then given a task of its
+        # own for them: the fixture's partner keeps both, and they are published through its review.
+        self.assertEqual(tidied(final, stopped['events'][-1]['seq']),
+                         [('claude', ['final.md', 'unowned-notes.md'], 'accepted', ['final.md', 'unowned-notes.md'])])
+        files = {file['path']: file['content'] for file in fixture.service._project(fixture.room_id).files_for_paths(['final.md', 'unowned-notes.md'])}
+        self.assertEqual(files, {'final.md': 'Fictional retained report.\n', 'unowned-notes.md': 'Fictional file outside every resumed task.\n'})
+        self.assertNotEqual(hashlib.sha256(b'Fictional retained report.\n').hexdigest(), published)
         self.assertEqual((Path(state['project']) / 'unowned-notes.md').read_text(), 'Fictional file outside every resumed task.\n')
 
     def test_room_list_poll_skips_private_tree_audit_and_keeps_the_outcome(self):

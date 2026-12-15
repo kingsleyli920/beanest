@@ -1328,6 +1328,10 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "暂时无法定位这份副本，不能查看差异。": "This copy cannot currently be identified, so differences cannot be shown.",
   "暂时忽略": "Ignore for now",
   "仅隐藏这条提示，不代表改动已解决。": "This only hides the notice. It does not resolve the change.",
+  "{p0} 工作副本里有 {p1} 个文件还没归位，已交给它自己整理。": "{p0}'s working copy has {p1} {p1:file|files} left outside every task. That partner has been given a task to sort them out.",
+  "{p0} 工作副本里有 {p1} 个文件还没归位。它整理这些文件的任务在等你处理。": "{p0}'s working copy has {p1} {p1:file|files} left outside every task. The task to sort them out is waiting for you.",
+  "查看这些文件": "Show these files",
+  "整理工作副本里没归位的文件": "Sort out files left outside every task",
 
   "关闭": "Close",
   "工作副本尚未计入豆窝成果；主分支和 GitHub 状态见「交付」。": "This working copy is not in Beanest’s saved results. See Delivery for main-branch and GitHub status.",

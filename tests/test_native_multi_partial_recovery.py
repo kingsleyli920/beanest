@@ -5,7 +5,7 @@ import unittest
 from uuid import uuid4
 
 import test_native_room_service as native_tests
-from test_native_room_service import native_reply
+from test_native_room_service import native_reply, tidied
 from test_team_store import proposal
 
 
@@ -188,9 +188,12 @@ class NativeMultiPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
         told = later[0]["context"]["objective"]["continuation"]["previous_stop"]
         self.assertEqual(sorted((call["provider"], call["process_may_still_be_running"]) for call in told["ended_calls"]),
                          [("claude", False), ("codex", True)])
-        # The stray file stays private; a possibly running call's session is not continued.
+        # The restart does not publish the stray file, and a possibly running call's session is not
+        # continued. Codex is given a task of its own for the file, keeps it, and its review publishes it.
         self.assertEqual(unexpected.read_text(), "Unauthorized.\n")
-        self.assertNotIn("outside.py", [file["path"] for file in final["project"]["files"]])
+        self.assertEqual(tidied(final), [("codex", ["outside.py"], "accepted", ["outside.py"])])
+        self.assertEqual([(file["owner"], file["content"]) for file in self.service._project(self.room_id).files_for_paths(["outside.py"])],
+                         [("codex", "Unauthorized.\n")])
         self.assertIsNone(next(call for call in later if call["agent"] == "codex")["session_id"])
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
 

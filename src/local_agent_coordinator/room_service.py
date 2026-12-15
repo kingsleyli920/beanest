@@ -807,6 +807,8 @@ class RoomService(RoomPromptMixin):
         self._signature_paths = {}
         self._late_cleanup_checks = {}
         self._task_leftovers = {}
+        self._tree_readers = {}     # (room, provider) -> private-tree reads under way for a tidy task
+        self._stranded_scans = {}   # (room, provider) -> (what the scan read, files found outside every task)
         self._lifecycle_tasks: dict[str, asyncio.Task] = {}
         self._lifecycle_waiting: set[str] = set()
         self._lifecycle_retry_after: dict[str, float] = {}
@@ -2696,6 +2698,8 @@ class RoomService(RoomPromptMixin):
             if (snapshot["room"]["mode"] == "python_sandbox"
                     and not read_only(snapshot["room"]["work_mode"], snapshot["room"].get("runtime_settings"))
                     and snapshot["collaboration"]["outcome"]["validation"]["scope"] != "sandbox_execution"):
+                return
+            if snapshot["room"]["mode"] == "native_project" and self._tidy_before_checkpoint(room_id):
                 return
             self.store.begin_objective_checkpoint(room_id, binding)
         elif objective["status"] == "awaiting_continue":
@@ -7566,6 +7570,185 @@ class RoomService(RoomPromptMixin):
         return {name for name, digest in (job.get("native_leftover") or {}).items()
                 if self._private_digest(state, name) == digest}
 
+    async def _tidy_private_changes(self, room_id, provider):
+        """Give a partner that has just become free a task to sort out what its private copy holds outside every task.
+
+        Files a call wrote outside its task stay in its partner's private copy
+        when the call never reports: a stop cut it off, or its outcome could
+        not be confirmed. Every later call of that partner finds them already
+        there and leaves them alone (_unchanged_leftover), so nothing ever
+        published or removed them; one real room piled up hundreds over many
+        restarts, and its page asked the user to settle them one by one. The
+        partner who wrote them decides instead, in a task of its own
+        (TeamStore.schedule_private_tidy). Its private tree is read off the
+        loop, once per change of what the read depends on (private_tree_key).
+        Returns whether a task was handed out to it.
+        """
+        try:
+            if not self.store.private_tidy_due(room_id, provider):
+                return False
+            key = self.store.private_tree_key(room_id, provider)
+            if key is None:
+                return False
+            scanned = self._stranded_scans.get((room_id, provider))
+            if scanned is None or scanned[0] != key:
+                # Only reading: a service that stops now still leaves the room's calls running.
+                self._tree_readers[(room_id, provider)] = self._tree_readers.get((room_id, provider), 0) + 1
+                try:
+                    scanned = (key, await asyncio.to_thread(self._stranded_private_changes, room_id, provider))
+                finally:
+                    self._tree_readers[(room_id, provider)] -= 1
+                    if not self._tree_readers[(room_id, provider)]:
+                        del self._tree_readers[(room_id, provider)]
+                if len(self._stranded_scans) > 2000:
+                    self._stranded_scans.clear()
+                self._stranded_scans[(room_id, provider)] = scanned
+            if not self.store.private_tidy_due(room_id, provider, scanned[1]):
+                return False
+            return self.store.schedule_private_tidy(room_id, provider, scanned[1]) is not None
+        except RoomError:
+            return False  # The room moved meanwhile; its next free moment looks again.
+
+    # The key of the one task per room that looks at its private trees before a round is assessed.
+    _TIDY_SWEEP = "#private-tidy"
+
+    def _tidy_before_checkpoint(self, room_id):
+        """Whether the end of this round waits for the partners' private trees to be looked at.
+
+        Every task is delivered and nothing runs. A partner whose last free
+        moment came after that was never looked at during the round, and the
+        wrap-up would assess a goal whose files are still stuck in its copy.
+        Each identity's tree is read (off the loop, in a task the room's
+        settling waits for) unless it was read for the board as it stands; a
+        partner with files to sort out gets its task now and the round goes on.
+        """
+        sweep = self._workers.get((room_id, self._TIDY_SWEEP))
+        if sweep is not None and not sweep.done() and sweep is not asyncio.current_task():
+            return True  # Its wake, once it has looked, decides.
+        stale, scheduled = [], False
+        for provider in self.store.member_ids(room_id):
+            if not self.store.private_tidy_due(room_id, provider):
+                continue
+            key = self.store.private_tree_key(room_id, provider)
+            if key is None:
+                continue  # No private tree of its own to look at (_tidy_private_changes never scans it).
+            scanned = self._stranded_scans.get((room_id, provider))
+            if scanned is None or scanned[0] != key:
+                stale.append(provider)
+            elif scanned[1] and self.store.schedule_private_tidy(room_id, provider, scanned[1]) is not None:
+                scheduled = True
+        if stale:
+            task = asyncio.create_task(self._tidy_sweep(room_id, stale))
+            self._workers[(room_id, self._TIDY_SWEEP)] = task
+            task.add_done_callback(self._worker_done)
+        return scheduled or bool(stale)
+
+    async def _tidy_sweep(self, room_id, providers):
+        for provider in providers:
+            if await self._tidy_private_changes(room_id, provider):
+                continue
+            # Not read (no longer due, or the read failed): not tried again for the
+            # board as it stands, or every wake would start another sweep.
+            try:
+                key = self.store.private_tree_key(room_id, provider)
+            except RoomError:
+                continue
+            if key is not None and (self._stranded_scans.get((room_id, provider)) or (None,))[0] != key:
+                self._stranded_scans[(room_id, provider)] = (key, [])
+        if not self._closed:
+            self._wake(room_id)
+
+    def _stranded_private_changes(self, room_id, provider, excluding=None):
+        """The files this identity's private tree holds changed outside every task:
+        not in its unfinished tasks' paths (other than excluding's), and not kept
+        frozen for a task's audit. A tree that cannot be read, or holds an audited
+        scene, has none to hand out."""
+        state = self.store.native_workspace(room_id, provider)
+        if state is None or state.get("partial_archive"):
+            return []
+        kept = self._kept_for_tasks(room_id, provider, excluding)
+        try:
+            changes = native_workspace.collect_changes(state["project"], state, [], resolved_conflicts=[])
+        except (native_workspace.NativeWorkspaceError, OSError, ValueError):
+            return []
+        return sorted(item["path"] for item in changes["blocked"] if item["reason"] == "native_path_not_owned"
+                      and item["path"].casefold() not in kept)
+
+    def _kept_for_tasks(self, room_id, provider, excluding=None):
+        """Casefolded paths in this identity's private tree that one of its unfinished tasks
+        publishes or a held task's record keeps; none of them is a stray file."""
+        kept = set(self.store.unfinished_task_paths(room_id, provider, excluding=excluding))
+        kept.update(self.store.partner_retained_files(room_id, provider, excluding_task=excluding))
+        directed = self.store.directed_retained_work(room_id, provider)
+        if directed:
+            kept.update(file["path"] for file in directed["observation"]["files"])
+        return {path.casefold() for path in kept}
+
+    # How much of a tidy task's file list goes into its call's prompt; the whole list is in a file.
+    _TIDY_FOLDERS, _TIDY_NAMED = 12, 20
+
+    def _private_tidy_brief(self, job, state):
+        """What a tidy task's call is told about the files it is to sort out.
+
+        Counts and folders, and a few names from each folder, never hundreds
+        of paths: the complete list, one file per line with whether it is new,
+        changed or deleted and where its published version is, goes to a file
+        next to the private copy (like the versions of a merge conflict)."""
+        # Its own paths are what an earlier call of this task kept: still its to decide.
+        stranded = self._stranded_private_changes(job["room_id"], job["provider"], excluding=job["team"]["task_id"])
+        root = Path(state["project"])
+        baseline = {entry["path"]: entry for entry in state["files"]}
+        conflicts = {item["path"]: item for item in state.get("conflicts", [])}
+        kinds, lines = {"new": 0, "changed": 0, "deleted": 0}, []
+        for path in stranded:
+            entry = baseline.get(path)
+            kind = "new" if entry is None else "changed" if os.path.lexists(root / path) else "deleted"
+            kinds[kind] += 1
+            line = kind + "\t" + path
+            if entry is not None:
+                line += "\tpublished version: " + str(root.parent / "baseline-objects" / entry["sha256"])
+            if conflicts.get(path, {}).get("incoming_path"):
+                line += "\tnewer shared version: " + conflicts[path]["incoming_path"]
+            lines.append(line)
+        handoff = root.parent / "handoff"
+        handoff.mkdir(mode=0o700, exist_ok=True)
+        listing = handoff / ("private-tidy-" + job["team"]["task_id"] + ".txt")
+        temporary = listing.with_name("." + listing.name + "-" + str(uuid4()))
+        try:
+            with temporary.open("x", encoding="utf-8") as output:
+                output.write("".join(line + "\n" for line in lines))
+            temporary.chmod(0o600)
+            os.replace(temporary, listing)
+        finally:
+            temporary.unlink(missing_ok=True)
+        # The deepest folder level that still fits the limit, so the folders say where the files are.
+        depth, folders = 1, {}
+        while True:
+            grouped = {}
+            for path in stranded:
+                parts = path.split("/")[:-1]
+                grouped.setdefault("/".join(parts[:depth]) or ".", []).append(path)
+            if len(grouped) > self._TIDY_FOLDERS and folders:
+                break
+            folders = grouped
+            if depth >= max((path.count("/") for path in stranded), default=0) or len(grouped) > self._TIDY_FOLDERS:
+                break
+            depth += 1
+        ordered = sorted(folders.items(), key=lambda item: (-len(item[1]), item[0]))
+        named, row = [], 0
+        while len(named) < min(self._TIDY_NAMED, len(stranded)):
+            for _, paths in ordered:
+                if row < len(paths) and len(named) < self._TIDY_NAMED:
+                    named.append(paths[row])
+            row += 1
+        shown = ordered[:self._TIDY_FOLDERS]
+        return {"count": len(stranded), **kinds, "list_file": str(listing),
+                "folders": [{"folder": folder, "files": len(paths)} for folder, paths in shown],
+                **({"other_folders": len(ordered) - len(shown),
+                    "files_in_other_folders": sum(len(paths) for _, paths in ordered[len(shown):])}
+                   if len(ordered) > len(shown) else {}),
+                "some_files": sorted(named)}
+
     @staticmethod
     def _tolerated_free_paths(job, free, leftover):
         """Changed files that stay in the private tree without failing the
@@ -7612,7 +7795,14 @@ class RoomService(RoomPromptMixin):
         leftover = self._unchanged_leftover(job, state)
         collected = self._audited_native_changes(job, state, allowed, parsed["resolved_conflicts"])
         free = self._free_changed_paths(job, task, collected) if collected["blocked"] else []
-        granted = self._grant_free_paths(job, parsed, task, allowed, [path for path in free if path not in leftover])
+        grantable = [path for path in free if path not in leftover]
+        if leftover and task is not None and self.store.is_private_tidy(job["room_id"], task["id"]):
+            # A tidy task is about exactly the files its call found already changed: every one
+            # still changed when it reports is kept, and published with it. Those its partner's
+            # unfinished tasks list stay for those tasks.
+            kept = self._kept_for_tasks(job["room_id"], job["provider"], excluding=task["id"])
+            grantable = [path for path in free if path not in leftover or path.casefold() not in kept]
+        granted = self._grant_free_paths(job, parsed, task, allowed, grantable)
         if granted:
             allowed = _with_extension(allowed, granted)
             collected = self._audited_native_changes(job, state, allowed, parsed["resolved_conflicts"])
@@ -8152,14 +8342,21 @@ class RoomService(RoomPromptMixin):
         if ((execution is not None and not execution.done()) or (capture is not None and not capture[0].done())
                 or (handoff is not None and not handoff.done())):
             return False
-        workers = [key for key, task in self._workers.items() if key[0] == room_id and not task.done()]
+        workers = self._room_callers(room_id)
         return bool(workers) and all(self._worker_calls.get(key) is not None and self._worker_calls[key].following
                                      for key in workers)
 
     def _room_launching(self, room_id):
         """Every running worker of the room has a call that can run on, and one is still starting."""
-        workers = [key for key, task in self._workers.items() if key[0] == room_id and not task.done()]
+        workers = self._room_callers(room_id)
         return bool(workers) and all(self._worker_calls.get(key) is not None for key in workers)
+
+    def _room_callers(self, room_id):
+        """The room's running workers, without those only reading a private tree for a tidy task
+        (a free partner's worker, the look before a round is assessed): stopping them loses nothing."""
+        return [key for key, task in self._workers.items()
+                if key[0] == room_id and not task.done() and key[1] != self._TIDY_SWEEP
+                and (self._worker_calls.get(key) is not None or key not in self._tree_readers)]
 
     async def _detach_native_calls(self):
         """Leave the calls of rooms that can go on without this service running; the rooms they are in."""
@@ -8275,6 +8472,12 @@ class RoomService(RoomPromptMixin):
             record, resume = resume, None
             if record is None:
                 if not self.store.queued_for(room_id, provider):
+                    if await self._tidy_private_changes(room_id, provider):
+                        continue  # Its task was handed out to it just now.
+                    if self.store.queued_for(room_id, provider):
+                        # Work was handed to it while its tree was read: a wake meanwhile saw this
+                        # worker alive and started none, so this one takes the call.
+                        continue
                     self._maybe_execute(room_id)
                     return
                 try:
@@ -8348,6 +8551,8 @@ class RoomService(RoomPromptMixin):
                                     self._task_leftovers.clear()
                                 self._task_leftovers[key] = leftover
                         job["native_leftover"] = self._task_leftovers[key] if job["team"]["job_phase"] == "work" else leftover
+                        if job["team"]["job_phase"] == "work" and self.store.is_private_tidy(room_id, job["team"]["task_id"]):
+                            job["private_tidy"] = await asyncio.to_thread(self._private_tidy_brief, job, workspace)
                         cwd = Path(workspace["project"])
                         prompt = self._prompt(job)
                         task = next((item for item in self.store.snapshot(room_id, events=False)["team"]["tasks"] if item["id"] == job["team"]["task_id"]), None)
@@ -8984,7 +9189,18 @@ class RoomService(RoomPromptMixin):
                 # stop cut it off turned every later malformed reply of that partner
                 # into a stop of the whole room, which cut off more calls in turn.
                 leftover = self._unchanged_leftover(job, state)
-                if any(item["path"] not in leftover for item in changes["blocked"]):
+                # A work call's own new files outside its paths are what its well-formed reply
+                # would have published with it (_grant_free_paths). Real calls wrote notes and
+                # helper scripts beside their task (11 files in one, 4 in another) and then named
+                # a task wrongly: the whole room stopped though nothing about these files was
+                # unknown. They are held to the correction like an earlier call's files: it finds
+                # them byte for byte, and its corrected result publishes them. A call that may not
+                # publish a file outside its paths at all still stops the room.
+                own = set()
+                if (task and job["team"]["job_phase"] == "work" and not task.get("repair_execution_id")
+                        and not read_only(job.get("work_mode"), job.get("runtime_settings"))):
+                    own = {item["path"] for item in changes["blocked"] if item["reason"] == "native_path_not_owned"}
+                if any(item["path"] not in leftover and item["path"] not in own for item in changes["blocked"]):
                     self.store.finish_job(job["id"], session_id=identity, usage=usage,
                                           error="native_side_effects_unconfirmed", uncertain=True)
                     return

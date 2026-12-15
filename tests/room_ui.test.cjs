@@ -13137,6 +13137,65 @@ test('a temporary status failure retains negotiated paging and keeps reading cur
   statusFails = false; await ui.poll(); assert.equal(ui.get('notice').hidden, true); assert.equal(ui.posts().length, 0);
 });
 
+function strandedFilesSnapshot(count, tidy) {
+  // codex~x2's copy holds `count` files no task lists; claude's holds one real conflict.
+  const saved = activeActivitySnapshot();
+  saved.native_workspaces = [
+    { provider: 'claude', workspace_id: 'claude', conflicts: [{ path: 'score.py', kind: 'concurrent_changes', candidate_sha256: 'claude-sha' }], blocked: [] },
+    { provider: 'codex', workspace_id: 'codex~x2', conflicts: [], ...(tidy ? { tidy } : {}),
+      blocked: Array.from({ length: count }, (_, index) => ({ path: `art/sprites/s${index}.png`, reason: 'native_path_not_owned' })) },
+  ];
+  return saved;
+}
+
+test('files a partner was given a task to sort out read as one sentence for its copy, with every file still listed on request', async () => {
+  // Catches the card spreading a partner's hundreds of stray files as items for the user to settle one by one
+  // after the host already handed them to that partner, and catches the handed files losing their compare and
+  // prepare buttons (the manual way stays as a fallback). Only the real conflict is counted as waiting for a look.
+  const saved = strandedFilesSnapshot(312, { task_id: 'R0123456789abcde', status: 'assigned' });
+  const ui = await browser({ rooms: [saved.room], saved, nativeProjectSupport: true });
+  const card = () => ui.document.querySelector('.native-change-card');
+  assert.equal(card().children[0].textContent, '有 1 处工作副本改动待核对');
+  assert.equal(ui.document.querySelector('.native-change-files').children.length, 1);
+  const handed = ui.document.querySelector('.native-change-handed');
+  assert.equal(handed.firstChild.textContent, 'Codex 工作副本里有 312 个文件还没归位，已交给它自己整理。');
+  const files = ui.document.querySelector('.native-change-handed-files');
+  assert.notEqual(files.open, true); assert.equal(files.firstChild.textContent, '查看这些文件');
+  const listed = files.children[1].children;
+  assert.equal(listed.length, 312);
+  assert.equal(ui.document.querySelectorAll('.native-change-file').length, 313);
+  const ids = Array.from({ length: 313 }, (_, index) => [`native-change-compare-${index}`, `native-change-prepare-${index}`]).flat();
+  assert.ok(ids.every((id) => ui.get(id)), 'every compare and prepare button keeps its own id');
+  assert.match(listed[0].textContent, /Codex · s0.png/);
+  await ui.click('native-change-prepare-1');
+  assert.match(ui.get('message').value, /codex~x2[\s\S]*art\/sprites\/s0.png/); assert.equal(ui.posts().length, 0);
+  // Its task waiting for the user says so instead.
+  saved.native_workspaces[1].tidy.status = 'blocked'; await ui.poll();
+  assert.equal(ui.document.querySelector('.native-change-handed').firstChild.textContent,
+    'Codex 工作副本里有 312 个文件还没归位。它整理这些文件的任务在等你处理。');
+  // No task for them: the files are listed as before, every one counted.
+  delete saved.native_workspaces[1].tidy; await ui.poll();
+  assert.equal(card().children[0].textContent, '有 313 处工作副本改动待核对');
+  assert.equal(ui.document.querySelector('.native-change-handed'), null);
+});
+
+test('the handed-over sentence and the host task title read in English with the right number', async () => {
+  // Catches Chinese copy or "1 files" in the English page, and the host's tidy task showing its raw English title in Chinese.
+  for (const [count, expected] of [[1, "Codex's working copy has 1 file left outside every task. That partner has been given a task to sort them out."],
+    [2, "Codex's working copy has 2 files left outside every task. That partner has been given a task to sort them out."]]) {
+    const saved = strandedFilesSnapshot(count, { task_id: 'R0123456789abcde', status: 'assigned' });
+    const ui = await browser({ language: 'en', rooms: [saved.room], saved, nativeProjectSupport: true });
+    assert.equal(ui.document.querySelector('.native-change-handed').firstChild.textContent, expected);
+    assert.equal(ui.document.querySelector('.native-change-handed-files').firstChild.textContent, 'Show these files');
+  }
+  for (const [language, expected] of [['zh-CN', /正在开发「整理工作副本里没归位的文件」/], ['en', /Sort out files left outside every task/]]) {
+    const saved = activeActivitySnapshot(); saved.team.tasks[0].title = 'Sort out files your private copy holds outside every task';
+    const ui = await browser({ language, rooms: [saved.room], saved, now: () => 125000 });
+    assert.match(ui.get('partner-activity-claude').textContent, expected);
+    assert.doesNotMatch(ui.get('partner-activity-claude').textContent, /private copy holds/);
+  }
+});
+
 function workingCopyWarningFixture() {
   const saved = activeActivitySnapshot();
   saved.native_workspaces = [{ provider: 'codex', workspace_id: 'codex~x3', conflicts: [{ path: 'artifacts/demo/index.html', kind: 'concurrent_changes', candidate_sha256: 'private-sha' }],

@@ -14,10 +14,11 @@ from uuid import uuid4
 from unittest.mock import patch
 
 from local_agent_coordinator import adapters, native_adapters
+from local_agent_coordinator.team_store import PRIVATE_TIDY_TITLE
 
 from test_kimi_native_setup import configuration
 from test_kimi_setup_http import SetupFixture
-from test_native_room_service import NativeTransport, native_reply, planned_owners
+from test_native_room_service import NativeTransport, native_reply, planned_owners, tidied
 from fixtures.retired_nonwork_host import work_after_every_planner
 from test_team_runs_http import TeamRunHTTPTests as _Helpers
 from test_team_store import proposal
@@ -308,7 +309,8 @@ print(json.dumps({{'type': 'synthetic_future_event', 'subtype': 'synthetic_futur
                 (cwd / path).write_text("Synthetic owned result for " + task["id"] + ".\n", encoding="utf-8")
             commands = [{"type": "complete", "task_id": task["id"], "result": "The requested result for " + task["id"] + " is ready."}]
         elif phase == "review":
-            for path in task["write_paths"]:
+            # A task the host gave a partner for files outside every task holds whatever that partner kept.
+            for path in task["write_paths"] if task["title"] != PRIVATE_TIDY_TITLE else ():
                 self.assertEqual((cwd / path).read_text(), "Synthetic owned result for " + task["id"] + ".\n")
             commands = [{"type": "review", "task_id": task["id"], "verdict": "accept", "reason": "Read the exact new result."}]
         elif phase == "checkpoint":
@@ -493,7 +495,7 @@ print(json.dumps({{'type': 'synthetic_future_event', 'subtype': 'synthetic_futur
     def test_directed_message_over_unauthorized_private_bytes_restarts_the_room_without_a_directed_scope(self):
         # Catches the dead end this used to be (409 native_recovery_unpublished_changes
         # with nothing in the app to resolve it), and the unsafe way out: starting the
-        # addressed scope, or publishing or discarding the stray bytes, anyway.
+        # addressed scope anyway, or the restart publishing or discarding the stray bytes.
         unknown = self.bootstrap_protocol_unknown()
         run_id = unknown["current_run"]["id"]
         state = self.service.store.native_workspace(self.room_id, "claude")
@@ -514,16 +516,18 @@ print(json.dumps({{'type': 'synthetic_future_event', 'subtype': 'synthetic_futur
         self.assertEqual(final["objective"]["original_goal"], "Complete the two original dependent deliverables.")
         self.assertEqual(final["objective"]["continuation"]["preserved_task_ids"], ["OLD1", "OLD2"])
         self.assertNotIn("initial_recipient", final["objective"]["continuation"])
-        self.assertEqual(sorted(task["id"] for task in final["team"]["tasks"]), ["OLD1", "OLD2"])
+        self.assertEqual(sorted(task["id"] for task in final["team"]["tasks"] if task["title"] != PRIVATE_TIDY_TITLE), ["OLD1", "OLD2"])
         # The user's words are kept once, addressed as sent, and reach the new run.
         sent = [(event["sender"], event["recipient"]) for event in later if event["kind"] == "message" and event["text"] == FOLLOWUP]
         self.assertEqual(sent, [("user", "claude")])
         self.assertEqual(self.native.calls[calls]["context"]["current_user_updates"][-1]["text"], FOLLOWUP)
-        # The ended calls stay as they ended; the stray bytes are reported, kept and not published.
+        # The ended calls stay as they ended; the stray bytes are reported, kept, and not published by the
+        # restart. Claude is then given a task of its own for them, keeps them here, and its review publishes them.
         self.assertEqual(self.old_rows(run_id), before)
         self.assertEqual(path.read_text(encoding="utf-8"), "Real unauthorized private bytes.\n")
+        self.assertEqual(tidied(final, abandoned[0]["seq"]), [("claude", ["notes.md"], "accepted", ["notes.md"])])
         self.assertEqual(self.service._project(self.room_id).files_for_paths(["notes.md"])[0]["content"],
-                         "An unchanged canonical note.\n")
+                         "Real unauthorized private bytes.\n")
 
     def test_protocol_unknown_directed_recovery_preserves_the_selected_owners_retained_work(self):
         unknown = self.bootstrap_protocol_unknown(retained_work=True)

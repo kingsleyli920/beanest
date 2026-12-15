@@ -104,6 +104,19 @@ EXTEND_INSTRUCTION = (
     "settle; the task's note says where both versions are. ")
 
 
+# The call of a task the host set up to sort out a private copy (TeamStore.schedule_private_tidy).
+PRIVATE_TIDY_INSTRUCTION = (
+    "This task is the host's, set up for you alone: your private project holds files changed outside every task. "
+    "Calls that ended before they reported (the room stopped, or their outcome was not confirmed) left them, and "
+    "nothing publishes or removes them while they sit there. context.private_tidy counts them, by folder, and names "
+    "a few; list_file has the complete list, one per line: new, changed or deleted, the path, and for a changed or "
+    "deleted file where its published version is. Decide each file yourself. Keep it when it is part of work for this "
+    "goal that belongs in the shared project; every file still changed when you complete this task is published with "
+    "it and reviewed. Otherwise delete it (a new file), or copy its published version back over it (a changed or "
+    "deleted file). Change nothing else. Done means no file of the list is left undecided; complete this task with a "
+    "result that says what you kept and for which work, and what you removed. ")
+
+
 ALLOCATE_INSTRUCTION = (
     "How this round's work is split among the members is the partners' own decision; it needs no confirmation from the user. "
     "Any partner may send allocate{type,shares:{member id: whole number 0-100},reason} in a plan, coordinate, user, work or "
@@ -482,6 +495,23 @@ def _pace_facts(events, roles, jobs, run, task_ids, now):
             **({"calls_outside_tasks": {phase: described(row) for phase, row in other.items()}} if other else {})}
 
 
+# How many of a partner's files outside every task a restarted run's calls are told by name.
+_UNOWNED_NAMED = 20
+
+
+def _bounded_objective(objective):
+    """The objective as calls see it, with each partner's list of files outside every task
+    cut short: one real room's restarts listed hundreds per partner in every call."""
+    stop = ((objective or {}).get("continuation") or {}).get("previous_stop") or {}
+    unowned = stop.get("unowned_private_changes") or []
+    if not any(len(item.get("paths") or []) > _UNOWNED_NAMED for item in unowned):
+        return objective
+    bounded = [item if len(item.get("paths") or []) <= _UNOWNED_NAMED
+               else {**item, "paths": item["paths"][:_UNOWNED_NAMED], "count": len(item["paths"])} for item in unowned]
+    return {**objective, "continuation": {**objective["continuation"],
+                                          "previous_stop": {**stop, "unowned_private_changes": bounded}}}
+
+
 def _withdrawn_by_user(tasks, events):
     """Tasks the user withdrew, on this board or in an earlier round, newest last."""
     seen, result = set(), []
@@ -738,7 +768,7 @@ class RoomPromptMixin:
                                        else ["text"] + (["python"] if job["mode"] in PROJECT_MODES else []) + (["image"] if image_members else [])),
             "unavailable_capabilities": [] if image_members else ["image"],
             **({"image_members": image_members} if image_members else {}),
-            "objective": snapshot.get("objective"),
+            "objective": _bounded_objective(snapshot.get("objective")),
             "current_user_updates": _direct_updates(snapshot["events"]),
         }
         withdrawn = _withdrawn_by_user(team["tasks"], snapshot["events"])
@@ -1013,8 +1043,8 @@ class RoomPromptMixin:
                              "shared_commit_unconfirmed means the last publish to the shared files may or may not have "
                              "landed: read the current files instead of assuming either. "
                              "unowned_private_changes lists files a partner changed in its private project that no "
-                             "task owns; that partner decides: add the file to its task with extend to publish it, "
-                             "or restore it. ")
+                             "task owns (a long list is cut short; count says how many there were). The host gives "
+                             "that partner a task of its own to sort them out; until then they are nobody else's. ")
             if (snapshot["objective"].get("continuation") or {}).get("kind") == "user_followup":
                 protocol += (" This linked follow-up preserves the earlier original goal and deliveries, and the user has "
                              "directly requested additional work in context.objective.continuation.user_request. "
@@ -1285,7 +1315,11 @@ class RoomPromptMixin:
                 "project changes or publish files. Keep commands, files, edits, resolved_conflicts and unchanged_paths empty. "
                 "Reply naturally in message, distinguishing actual evidence from proposed checks. This discussion does not "
                 "complete an implementation task or objective.\n")
-        rules = _Rules(partner_instruction + inspection_instruction + discussion_instruction)
+        tidy_instruction = ""
+        if job.get("private_tidy") is not None and job["team"]["job_phase"] == "work":
+            context["private_tidy"] = job["private_tidy"]
+            tidy_instruction = PRIVATE_TIDY_INSTRUCTION
+        rules = _Rules(partner_instruction + inspection_instruction + discussion_instruction + tidy_instruction)
         rules += (
             _DIRECTED_CONTEXT_INSTRUCTION +
             "You are an equal native coding peer in the shared team conversation. Use the private project tree for collaboration. "

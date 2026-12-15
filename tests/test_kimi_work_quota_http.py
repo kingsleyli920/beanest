@@ -14,7 +14,7 @@ from uuid import uuid4
 from local_agent_coordinator import adapters, kimi_acp
 from test_kimi_acp import FAKE_ACP
 from test_native_outcome_http import OutcomeFixture
-from test_native_room_service import native_reply
+from test_native_room_service import native_reply, tidied
 from test_team_store import proposal
 
 
@@ -595,9 +595,12 @@ class KimiWorkQuotaHTTPTests(unittest.TestCase):
                 self.assertEqual(abandoned['unowned_private_changes'],
                                  [{'provider': 'kimi', 'paths': ['README.md']}] if fault == 'outside_d' else [])
                 self.assertEqual(abandoned['possibly_running_job_ids'], [fixture.failed_work['job_id']] if fault == 'cleanup' else [])
-                # The stray README stays private and unpublished.
+                # The restart leaves the stray README private and unpublished; kimi is then given a task of its
+                # own for it, keeps it here, and it is published through that task's review.
+                self.assertEqual(tidied(final, abandoned['seq']),
+                                 [('kimi', ['README.md'], 'accepted', ['README.md'])] if fault == 'outside_d' else [])
                 self.assertEqual(sorted(file['path'] for file in fixture.service._project(fixture.room_id).snapshot()['files']),
-                                 ['final.md', 'first.md', 'second.md'])
+                                 (['README.md'] if fault == 'outside_d' else []) + ['final.md', 'first.md', 'second.md'])
                 if fault == 'outside_d':
                     self.assertEqual((Path(fixture.failed_work['cwd']) / 'README.md').read_text(), 'Unauthorized drift.\n')
                 if fault == 'cleanup':
