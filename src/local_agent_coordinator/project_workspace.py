@@ -39,8 +39,13 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 
 
 class ProjectWorkspaceError(RuntimeError):
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, paths=(), collision=False):
         self.code = code
+        # The files a refused publish named, when it names any (FolderWorkspace.apply),
+        # and whether a name collides with the shared copy (letter case, file or folder)
+        # rather than starting from bytes that are no longer there.
+        self.paths = list(paths)
+        self.collision = collision
         super().__init__(code)
 
 

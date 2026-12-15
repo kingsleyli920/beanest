@@ -21,7 +21,8 @@ from .block_contract import USER_BLOCK_CAUSES
 BY_HOST = contextvars.ContextVar("beanest_by_host", default=False)
 # The host's own tries on one task since the user last spoke: continuing a stop
 # its call caused, reopening its block, retrying or handing over its failed call
-# in place, asking for a corrected reply, recovering a scene it left. Then the
+# in place, asking for a corrected reply, recovering a scene it left, handing a
+# result that met a conflict back to its partner. Then the
 # task waits for the user, who is told why; each continue the user presses is
 # one more try, and anything the user says starts the count again. Worst case
 # per stuck task: six tries in about two hours (the host's pauses grow 15 s, 1,
