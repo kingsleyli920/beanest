@@ -807,6 +807,7 @@ class RoomService(RoomPromptMixin):
         self._signature_paths = {}
         self._late_cleanup_checks = {}
         self._task_leftovers = {}
+        self._tree_readers = {}     # (room, provider) -> private-tree reads under way for a tidy task
         self._stranded_scans = {}   # (room, provider) -> (what the scan read, files found outside every task)
         self._lifecycle_tasks: dict[str, asyncio.Task] = {}
         self._lifecycle_waiting: set[str] = set()
@@ -7591,7 +7592,14 @@ class RoomService(RoomPromptMixin):
                 return False
             scanned = self._stranded_scans.get((room_id, provider))
             if scanned is None or scanned[0] != key:
-                scanned = (key, await asyncio.to_thread(self._stranded_private_changes, room_id, provider))
+                # Only reading: a service that stops now still leaves the room's calls running.
+                self._tree_readers[(room_id, provider)] = self._tree_readers.get((room_id, provider), 0) + 1
+                try:
+                    scanned = (key, await asyncio.to_thread(self._stranded_private_changes, room_id, provider))
+                finally:
+                    self._tree_readers[(room_id, provider)] -= 1
+                    if not self._tree_readers[(room_id, provider)]:
+                        del self._tree_readers[(room_id, provider)]
                 if len(self._stranded_scans) > 2000:
                     self._stranded_scans.clear()
                 self._stranded_scans[(room_id, provider)] = scanned
@@ -8334,14 +8342,21 @@ class RoomService(RoomPromptMixin):
         if ((execution is not None and not execution.done()) or (capture is not None and not capture[0].done())
                 or (handoff is not None and not handoff.done())):
             return False
-        workers = [key for key, task in self._workers.items() if key[0] == room_id and not task.done()]
+        workers = self._room_callers(room_id)
         return bool(workers) and all(self._worker_calls.get(key) is not None and self._worker_calls[key].following
                                      for key in workers)
 
     def _room_launching(self, room_id):
         """Every running worker of the room has a call that can run on, and one is still starting."""
-        workers = [key for key, task in self._workers.items() if key[0] == room_id and not task.done()]
+        workers = self._room_callers(room_id)
         return bool(workers) and all(self._worker_calls.get(key) is not None for key in workers)
+
+    def _room_callers(self, room_id):
+        """The room's running workers, without those only reading a private tree for a tidy task
+        (a free partner's worker, the look before a round is assessed): stopping them loses nothing."""
+        return [key for key, task in self._workers.items()
+                if key[0] == room_id and not task.done() and key[1] != self._TIDY_SWEEP
+                and (self._worker_calls.get(key) is not None or key not in self._tree_readers)]
 
     async def _detach_native_calls(self):
         """Leave the calls of rooms that can go on without this service running; the rooms they are in."""
