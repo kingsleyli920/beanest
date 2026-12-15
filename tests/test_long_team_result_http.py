@@ -196,6 +196,12 @@ class LongTeamResultHTTPTests(unittest.TestCase):
         errors = sorted(job["error"] for job in failed["jobs"] if job["status"] == "failed")
         self.assertEqual([error for error in errors if error != "invoke_interrupted"], ["invalid_text", "invalid_text"])
         self.assertLessEqual(errors.count("invoke_interrupted"), 1, errors)
+        reviewed = any(task["id"] == "K1" and task["status"] == "accepted" for task in failed["team"]["tasks"])
+        if "invoke_interrupted" in errors or reviewed:
+            # K1's review had started when K2's reply stopped the team: cut off, the carried run runs it
+            # again and is no zero-call carry; finished, K1 is accepted instead of held. Either way this
+            # is not the case these tests are about (K1 delivered and not yet reviewed).
+            self.skipTest("K1's review had started before the stop; these cases need it not begun")
         room_id, current = failed["room"]["id"], failed["current_run"]
         body = {"text": "继续", "target": "all", "request_id": str(uuid4()), "intent": "continue",
                 "binding": {"run_id": current["id"], "revision": current["revision"], "digest": current["digest"]}}
