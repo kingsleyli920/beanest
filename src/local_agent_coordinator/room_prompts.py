@@ -275,6 +275,73 @@ def _prompt_context(context):
     return result
 
 
+# One real room's calls each carried 1.1 million characters, nearly all of it file lists: every
+# task's write_paths and result_files, the last two runs' deliveries, the objective's baseline and
+# each execution's binding. Codex refuses input past 1,048,576 characters, so every Codex call there
+# ended at once and the room stopped on each one.
+FILE_LIST_NAMED = 40
+# Past this size the lists outside the call's own task keep their counts only, and its own stop at
+# OWN_FILE_LIST_NAMED entries.
+CONTEXT_CHARACTERS = 600_000
+OWN_FILE_LIST_NAMED = 1500
+_FILE_LIST_KEYS = frozenset({"write_paths", "result_files", "files", "paths"})
+_FILE_ENTRY_KEYS = frozenset({"path", "sha256", "run_id", "task_id", "review_kind", "owner"})
+FILE_LISTS_NOTE = (
+    "A file list too long to send whole is shown as {shortened, count, first, folders}: how many files it "
+    "holds, its first entries and how many of them each folder holds. context.task keeps its own lists whole, "
+    "and another task's whole lists go to that task's own calls. Do not adjust the write_paths of a task "
+    "whose list is shortened here.")
+
+
+def _file_list(value):
+    return (isinstance(value, list) and all(
+        isinstance(item, str) or isinstance(item, dict) and isinstance(item.get("path"), str)
+        and set(item) <= _FILE_ENTRY_KEYS for item in value))
+
+
+def _shortened_file_list(items, named):
+    paths = [item if isinstance(item, str) else item["path"] for item in items]
+    folders = {}
+    for path in paths:
+        parts = path.split("/")
+        folder = "/".join(parts[:min(2, len(parts) - 1)]) or "."
+        folders[folder] = folders.get(folder, 0) + 1
+    largest = sorted(folders.items(), key=lambda item: (-item[1], item[0]))[:12]
+    return {"shortened": True, "count": len(paths), "first": paths[:named],
+            "folders": [{"folder": folder, "files": count} for folder, count in largest]}
+
+
+def _bound_file_lists(context, named=FILE_LIST_NAMED, own=None):
+    """context with each long file list outside the call's own task cut to a count and where its files sit."""
+    shortened = False
+    def visit(value, limit):
+        nonlocal shortened
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                if key in _FILE_LIST_KEYS and limit is not None and _file_list(item) and len(item) > limit:
+                    shortened = True
+                    result[key] = _shortened_file_list(item, limit)
+                else:
+                    result[key] = visit(item, limit)
+            return result
+        if isinstance(value, list):
+            return [visit(item, limit) for item in value]
+        return value
+    result = {key: visit(value, own if key == "task" else named) for key, value in context.items()}
+    if shortened:
+        result["file_lists_shortened"] = FILE_LISTS_NOTE
+    return result
+
+
+def _context_json(context):
+    """CONTEXT DATA as sent: long file lists shortened, and shortened further when it is still too large."""
+    text = json.dumps(_prompt_context(_bound_file_lists(context)), ensure_ascii=False)
+    if len(text) > CONTEXT_CHARACTERS:
+        text = json.dumps(_prompt_context(_bound_file_lists(context, 0, OWN_FILE_LIST_NAMED)), ensure_ascii=False)
+    return text
+
+
 def _excerpt(text: str, maximum: int) -> dict:
     return {"text": text[:maximum], "truncated": len(text) > maximum,
             "omitted_characters": max(0, len(text) - maximum)}
@@ -716,7 +783,7 @@ class RoomPromptMixin:
             + job_instruction + "\n" + project_instruction
             + "Parent job IDs and event sequences identify the actual visible version. "
             "If an excerpt is truncated or missing, say what you could not inspect; do not claim full "
-            "review of omitted text.\nCONTEXT DATA:\n" + json.dumps(_prompt_context(context), ensure_ascii=False)
+            "review of omitted text.\nCONTEXT DATA:\n" + _context_json(context)
         )
         return prompt
 
@@ -1213,7 +1280,7 @@ class RoomPromptMixin:
             text += " " + EARLIER_ENTRIES_NOTE
         held_rules = list(record["rules"]) if record else []
         held = {**lists, "rules": (held_rules + [mark for mark in marks if mark not in held_rules])[-_SESSION_LIST_LIMIT:]}
-        return text + "\nCONTEXT DATA:\n" + json.dumps(_prompt_context(sent), ensure_ascii=False), held
+        return text + "\nCONTEXT DATA:\n" + _context_json(sent), held
 
     @staticmethod
     def _retry_in_full(job, result):
