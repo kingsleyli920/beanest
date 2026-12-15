@@ -1234,9 +1234,10 @@ class FolderWorkspace(ProjectWorkspace):
             # Deletions first, so a file may become a folder in one proposal.
             for item in sorted(prepared, key=lambda item: (not item.get("deleted"), item["path"])):
                 path, previous = item["path"], original.get(item["path"])
-                if ((path.casefold() in folded and folded[path.casefold()] != path)
-                        or item["previous_sha256"] != (previous["sha256"] if previous else None)):
-                    raise ProjectWorkspaceError("project_file_conflict")
+                if path.casefold() in folded and folded[path.casefold()] != path:
+                    raise ProjectWorkspaceError("project_file_conflict", paths=[path], collision=True)
+                if item["previous_sha256"] != (previous["sha256"] if previous else None):
+                    raise ProjectWorkspaceError("project_file_conflict", paths=[path])
                 grant = (ownership_grants or {}).get(path, {})
                 authorized_transfer = (previous is not None and grant.get("old_owner") == previous["owner"]
                                        and grant.get("new_owner") == provider and grant.get("sha256") == previous["sha256"])
@@ -1249,7 +1250,7 @@ class FolderWorkspace(ProjectWorkspace):
                 for number in range(base_revision + 1, manifest["revision"] + 1):
                     intervening = {entry["path"]: entry for entry in self._index(revisions, manifest, number)["files"]}
                     if intervening.get(path) != previous:
-                        raise ProjectWorkspaceError("project_file_conflict")
+                        raise ProjectWorkspaceError("project_file_conflict", paths=[path])
                 if item.get("deleted"):
                     merged.pop(path)
                     folded.pop(path.casefold())
@@ -1268,7 +1269,7 @@ class FolderWorkspace(ProjectWorkspace):
                 lower = path.casefold()
                 if any(other != lower and (other.startswith(lower + "/") or lower.startswith(other + "/"))
                        for other in folded):
-                    raise ProjectWorkspaceError("project_file_conflict")
+                    raise ProjectWorkspaceError("project_file_conflict", paths=[path], collision=True)
                 raw = payloads[path]
                 merged[path] = {"path": path, "sha256": _hash(raw), "bytes": len(raw), "text": "content" in item,
                                 "owner": provider, "changed": True}

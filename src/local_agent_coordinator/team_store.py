@@ -3562,12 +3562,24 @@ class TeamStore:
         task goes back to its owner as its next step; the room keeps running
         and the user is not asked. The same unresolved files coming back a
         third time hand the task to the team (_hand_back_repeated).
+
+        Each hand-back is one of the host's own tries on the task
+        (stop_policy.TASK_AUTO_ATTEMPTS). Once they are spent the task is held
+        back alone instead (_hold_back_task): the rest of the board runs to its
+        end and that task waits for the user, whose continue gives it new tries.
+        A result the shared copy refused as stale (shared_copy_refused, see
+        RoomService._publish_refusal_handed_back) comes back the same way.
         """
         room_id = job["room_id"]
         task = self.task(db, room_id, context["task_id"])
         if task is None:
             return
         paths = [item["path"] for item in conflicts]
+        refused = any(item.get("kind") == "shared_copy_refused" for item in conflicts)
+        code = "project_file_conflict" if refused else "merge_conflict"
+        if self.task_attempts_spent(db, room_id, task["id"]):
+            self._hold_back_task(db, job, context, "project_file_conflict")
+            return
         scope = json.dumps([context["run_id"], task["id"], "merge_conflict", task["owner"]])
         if self.objectives.repeated_without_progress(db, room_id, scope, sorted((item["path"], item["sha256"]) for item in conflicts),
                 include_tasks=False, stop_on_repeat=False,
@@ -3575,6 +3587,7 @@ class TeamStore:
                          "task_id": task["id"], "run_id": context["run_id"]}):
             self._hand_back_repeated(db, job, context, task["id"], "merge conflict left unresolved in " + ", ".join(paths))
             return
+        self.note_task_attempts(db, room_id, [task["id"]], "conflict_handback", code)
         note = ("Your result has not landed yet. While you worked, another partner's result changed the same lines of "
                 + ", ".join(paths) + " in the shared copy; this is a merge conflict, as in git. Everything else of "
                 "yours is already merged with the shared copy in your private copy. Each conflicting text file there "
@@ -3583,6 +3596,13 @@ class TeamStore:
                 "your versions (incoming_path, baseline_path, yours_path). Combine both partners' intent, remove the "
                 "markers, rerun the checks your task needs, then return complete. To keep your version of a file as "
                 "it is, list it in resolved_conflicts and say why.")
+        if refused:
+            note = ("Your result has not landed yet: nothing of it was applied, and your private copy still holds all of "
+                    "it. The shared copy refused " + ", ".join(paths) + " because it no longer held the version your "
+                    "result started from. Your private copy is now merged with the newest shared copy, as at the start "
+                    "of every call; a file whose changes met on the same lines holds both versions between git's "
+                    "markers, as native_workspace.conflicts says. Check these files, rerun the checks your task needs, "
+                    "then return complete.")
         if self.store._room(db, room_id)["mode"] != "native_project":
             # A reply room has no private copy: nothing of the reply landed, and
             # the merged text comes with the task, as far as it fits.
@@ -3602,7 +3622,8 @@ class TeamStore:
                    "reviewer=NULL,blocked_reason=NULL,block_cause=NULL WHERE room_id=? AND run_id=? AND id=?",
                    (note, room_id, context["run_id"], task["id"]))
         self.store._event(db, room_id, "merge_conflict_handed_back", sender="system", job_id=job["id"],
-                          task_id=task["id"], owner=task["owner"], paths=paths, assignment_epoch=task["assignment_epoch"])
+                          task_id=task["id"], owner=task["owner"], paths=paths, assignment_epoch=task["assignment_epoch"],
+                          **({"refused": True} if refused else {}))
 
     def _resume_unfinished_work(self, db, job, context, message, artifact_files):
         """Hand a progress-only work reply back to its owner instead of blocking.

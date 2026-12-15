@@ -7408,15 +7408,23 @@ class RoomService(RoomPromptMixin):
     def _merge_newer_shared(self, job, state, collected):
         """Merge into this call's changed files what other results published since its tree was synced.
 
-        Returns (state, merged paths, conflict paths); see
-        native_workspace.merge_shared. Only files this call changed are looked
-        at; the rest of its tree takes the newer shared bytes at its next sync.
-        Sets the revision this result is then imported on.
+        Returns (state, merged paths, conflict paths, whether anything was
+        merged at all); see native_workspace.merge_shared. Only files this call
+        changed are looked at; the rest of its tree takes the newer shared bytes
+        at its next sync. Sets the revision this result is then imported on: the
+        newest one whenever the shared copy moved on, even when none of this
+        call's files did, as long as no version in between held other bytes
+        for any of them. Each file still lands only on the exact bytes it
+        started from, so landing on the newest version overwrites nothing; it
+        only stops the publish refusing a file whose bytes nobody changed
+        because another result touched it otherwise (its executable bit, its
+        owner when the same bytes were published again). A file changed and
+        changed back in between is still refused at the publish, as before.
         """
         project = self._project(job["room_id"])
         revision = project.metadata_snapshot()["revision"]
         if revision == state["revision"] or not collected["files"]:
-            return state, [], []
+            return state, [], [], False
         paths = [file["path"] for file in collected["files"]]
         current = {}
         for offset in range(0, len(paths), 16):
@@ -7424,7 +7432,16 @@ class RoomService(RoomPromptMixin):
         moved = [file["path"] for file in collected["files"]
                  if (current[file["path"]]["sha256"] if file["path"] in current else None) != file["previous_sha256"]]
         if not moved:
-            return state, [], []
+            started = {file["path"]: file["previous_sha256"] for file in collected["files"]}
+            for number in range(state["revision"] + 1, revision):
+                between = {}
+                for offset in range(0, len(paths), 16):
+                    between.update({entry["path"]: entry["sha256"] for entry in
+                                    project.metadata_for_paths(paths[offset:offset + 16], revision=number)})
+                if any(between.get(path) != sha for path, sha in started.items()):
+                    return state, [], [], False
+            job["native_apply_revision"] = revision
+            return state, [], [], False
         job["native_apply_revision"] = revision
         present = [path for path in moved if path in current]
         raw = {}
@@ -7434,7 +7451,7 @@ class RoomService(RoomPromptMixin):
         state, merged, conflicted = native_workspace.merge_shared(state["project"], state, shared)
         self.store.save_native_workspace(job["room_id"], job["provider"], state)
         self.store.record_native_merge(job["id"], revision=revision, merged=merged, conflicts=conflicted)
-        return state, merged, conflicted
+        return state, merged, conflicted, True
 
     def _extend_to_reply_files(self, job, parsed):
         """Files a work reply sends outside its task join the task, as its own extend
@@ -7544,6 +7561,11 @@ class RoomService(RoomPromptMixin):
         return {item["path"]: self._private_digest(state, item["path"]) for item in changes["blocked"]
                 if item["reason"] == "native_path_not_owned"}
 
+    def _unchanged_leftover(self, job, state):
+        """The files already changed as this call began that still hold the same bytes."""
+        return {name for name, digest in (job.get("native_leftover") or {}).items()
+                if self._private_digest(state, name) == digest}
+
     @staticmethod
     def _tolerated_free_paths(job, free, leftover):
         """Changed files that stay in the private tree without failing the
@@ -7587,8 +7609,7 @@ class RoomService(RoomPromptMixin):
         state = self.store.native_workspace(job["room_id"], job["provider"])
         # What was already changed in this tree before the call began is not
         # this call's work: it is neither published with it nor held against it.
-        leftover = {name for name, digest in (job.get("native_leftover") or {}).items()
-                    if self._private_digest(state, name) == digest}
+        leftover = self._unchanged_leftover(job, state)
         collected = self._audited_native_changes(job, state, allowed, parsed["resolved_conflicts"])
         free = self._free_changed_paths(job, task, collected) if collected["blocked"] else []
         granted = self._grant_free_paths(job, parsed, task, allowed, [path for path in free if path not in leftover])
@@ -7598,10 +7619,18 @@ class RoomService(RoomPromptMixin):
             free = self._free_changed_paths(job, task, collected) if collected["blocked"] else []
         # Another result may have landed on the same files since this call began:
         # merge it in first, as git merges, so this result lands on top of it.
-        state, merged, conflicted = self._merge_newer_shared(job, state, collected)
-        if merged or conflicted:
-            collected = self._audited_native_changes(job, state, allowed, [
-                path for path in parsed["resolved_conflicts"] if path not in conflicted])
+        state, merged, conflicted, rebased = self._merge_newer_shared(job, state, collected)
+        if rebased:
+            # Read the tree again even when nothing needed merging: a file whose
+            # bytes the shared copy already holds is no change any more, and every
+            # other moved file now starts from the shared version. Published with
+            # the previous versions read before the merge, the whole result was
+            # refused (project_file_conflict) and the room stopped. A resolution
+            # stands only for a conflict that was open before this merge and still is.
+            open_conflicts = {item["path"] for item in state.get("conflicts", [])}
+            parsed["resolved_conflicts"] = [path for path in parsed["resolved_conflicts"]
+                                            if path not in conflicted and path in open_conflicts]
+            collected = self._audited_native_changes(job, state, allowed, parsed["resolved_conflicts"])
             free = self._free_changed_paths(job, task, collected) if collected["blocked"] else []
         state["blocked"] = collected["blocked"]
         state["generated"] = collected.get("generated", [])
@@ -7651,6 +7680,42 @@ class RoomService(RoomPromptMixin):
         parsed["unchanged_paths"] = [entry for entry in parsed["unchanged_paths"] if entry["path"] not in changed]
         parsed["files"] = [native_workspace.import_file(file) for file in collected["files"]]
         job["native_published_candidates"] = collected["files"]
+
+    def _publish_refusal_handed_back(self, job, parsed, error):
+        """A native work result the shared copy refused as stale goes back to its partner, as a merge conflict does.
+
+        The merge before the publish takes in what others published
+        (_merge_newer_shared), so this is a file whose shared bytes still are
+        not the ones the result started from, for a reason the merge did not
+        see. Nothing landed: the publish takes all of a result or none of it,
+        and the private copy still holds every byte. The task goes back to its
+        owner with the refused files named (TeamStore.finish, merge_conflicts);
+        its next call starts with the private copy merged onto the newest shared
+        version, as every native call does, and publishes from there. Its other
+        commands stand, so files the call changed outside its task's list join
+        the task and are not left behind in the private copy. Every other call
+        goes on: stopping the room for it cut them all off, and the host then
+        reran the whole board.
+
+        A name that collides with the shared copy (another letter case, a file
+        where it has a folder or the reverse) still stops the room: the owner's
+        private copy cannot take the newer shared version over it, so a call
+        handed the task back would fail before it starts.
+        """
+        if (error.code != "project_file_conflict" or error.collision or job.get("mode") != "native_project"
+                or (job.get("team") or {}).get("job_phase") != "work"
+                or read_only(job.get("work_mode"), job.get("runtime_settings"))):
+            return False
+        state = self.store.native_workspace(job["room_id"], job["provider"])
+        paths = error.paths or [file["path"] for file in parsed["files"]]
+        job["native_merge_conflicts"] = [{"path": path, "sha256": self._private_digest(state, path),
+                                          "kind": "shared_copy_refused"} for path in paths]
+        parsed["commands"] = [command for command in parsed["commands"] if command["type"] != "complete"]
+        parsed["files"] = []
+        parsed["resolved_conflicts"] = []
+        parsed["unchanged_paths"] = []
+        job["native_published_candidates"] = []
+        return True
 
     def _validate_native_workspace_binding(self, job):
         binding = job.get("native_binding") or {}
@@ -7702,8 +7767,7 @@ class RoomService(RoomPromptMixin):
             collected = self._audited_native_changes(job, state, task["write_paths"] if writes else [], [])
         except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError, OSError, ValueError):
             return False
-        accounted = {name for name, digest in (job.get("native_leftover") or {}).items()
-                     if self._private_digest(state, name) == digest}
+        accounted = self._unchanged_leftover(job, state)
         if writes:
             accounted.update(self._free_changed_paths(job, task, collected))
         return all(item["path"] in accounted for item in collected["blocked"])
@@ -7713,7 +7777,8 @@ class RoomService(RoomPromptMixin):
 
         Then refusing it touches nothing another task holds, and the board may
         hold back that task alone (TeamStore.finish). A review or help call
-        must have changed nothing; a tree that cannot be read is not contained."""
+        must have changed nothing; a tree that cannot be read is not contained.
+        What was already changed when the call began is not its doing."""
         if not job.get("team") or job.get("native_partial_inspection") or job.get("partner_handoff_inspection"):
             return False
         try:
@@ -7725,7 +7790,8 @@ class RoomService(RoomPromptMixin):
             paths = (task["write_paths"] if job["team"]["job_phase"] == "work"
                      and not read_only(job.get("work_mode"), job.get("runtime_settings")) else [])
             paths = _with_extension(paths, self._extension_paths(job, parsed))
-            return not self._audited_native_changes(job, state, paths, [])["blocked"]
+            leftover = self._unchanged_leftover(job, state)
+            return all(item["path"] in leftover for item in self._audited_native_changes(job, state, paths, [])["blocked"])
         except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError, OSError, ValueError, KeyError, TypeError):
             return False
 
@@ -8912,12 +8978,22 @@ class RoomService(RoomPromptMixin):
                 if task:
                     paths = _with_extension(paths, self._extension_paths(job, parsed))
                 changes = self._audited_native_changes(job, state, paths, [])
-                if changes["blocked"]:
+                # What was already changed when the call began, with the same bytes
+                # now, is not its doing (_collect_native_changes leaves it alone too).
+                # Counted against it, the files an earlier call left behind when a
+                # stop cut it off turned every later malformed reply of that partner
+                # into a stop of the whole room, which cut off more calls in turn.
+                leftover = self._unchanged_leftover(job, state)
+                if any(item["path"] not in leftover for item in changes["blocked"]):
                     self.store.finish_job(job["id"], session_id=identity, usage=usage,
                                           error="native_side_effects_unconfirmed", uncertain=True)
                     return
                 if job.get("native_submission_rejection") is None:
                     job["native_submission_rejection"] = self._native_metadata_observation(state, changes, paths, [])
+                    if changes["blocked"]:
+                        # The corrected call finds them as they are, byte for byte (_unexpected_outside).
+                        job["native_submission_rejection"]["found_outside_task"] = {
+                            item["path"]: self._private_digest(state, item["path"]) for item in changes["blocked"]}
                 rejection_evidence = {"binding": job.get("native_binding"),
                     "response_validation": (getattr(error, "diagnostic", None) or
                         (_command_shape_diagnostic(parsed["commands"]) if parsed and code == "invalid_team_commands" else None)),
@@ -8950,13 +9026,19 @@ class RoomService(RoomPromptMixin):
                     if not native and any(_SECRET.search(str(item.get("content", ""))) for item in parsed["files"] if isinstance(item, dict)):
                         raise RoomError("artifact_sensitive_content")
                     # A reply merged onto a newer revision lands on that one (_merge_newer_reply).
-                    committed = self._project(job["room_id"]).apply(job["provider"], job["id"],
-                        job.get("reply_apply_revision", parsed["base_revision"]), parsed["files"],
-                        **({"allow_disjoint": True, "ownership_grants": {**self.store.ownership_grant(job["id"]),
-                                                                          **job.get("reply_merge_grants", {})}}
-                           if job.get("team") else {}),
-                        **({"native": True} if native else {}))
-                    artifact_revision = committed["revision"]
+                    try:
+                        committed = self._project(job["room_id"]).apply(job["provider"], job["id"],
+                            job.get("reply_apply_revision", parsed["base_revision"]), parsed["files"],
+                            **({"allow_disjoint": True, "ownership_grants": {**self.store.ownership_grant(job["id"]),
+                                                                              **job.get("reply_merge_grants", {})}}
+                               if job.get("team") else {}),
+                            **({"native": True} if native else {}))
+                    except ProjectWorkspaceError as error:
+                        if not self._publish_refusal_handed_back(job, parsed, error):
+                            raise
+                        committed = None
+                    if committed is not None:
+                        artifact_revision = committed["revision"]
                 if native:
                     state = self.store.native_workspace(job["room_id"], job["provider"])
                     state = native_workspace.acknowledge_published(state["project"], state,

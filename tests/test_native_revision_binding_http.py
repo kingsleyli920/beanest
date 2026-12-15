@@ -214,10 +214,14 @@ class NativeRevisionBindingHTTPTests(unittest.TestCase):
     def test_actual_same_path_ABA_still_rejects_and_is_not_a_revision_hint_candidate(self):
         (self.source / "results").mkdir()
         (self.source / "results/report.md").write_text("Baseline report.\n")
-        collect = self.service._collect_native_changes
+        collect, changed_during, shared_after_refusal = self.service._collect_native_changes, [], []
         def changed_path(job, parsed):
             if job["team"]["task_id"] == "M1" and job["team"]["job_phase"] == "work":
                 project = self.service._project(job["room_id"])
+                if changed_during:
+                    shared_after_refusal.append(project.files_for_paths(["results/report.md"])[0]["content"])
+                    return collect(job, parsed)
+                changed_during.append(job["id"])
                 first = project.files_for_paths(["results/report.md"])[0]
                 committed = project.apply("claude", "intermediate-version", 1,
                     [{"path": first["path"], "previous_sha256": first["sha256"], "content": "Intermediate report.\n"}])
@@ -226,15 +230,20 @@ class NativeRevisionBindingHTTPTests(unittest.TestCase):
                     [{"path": first["path"], "previous_sha256": changed["sha256"], "content": first["content"]}])
             return collect(job, parsed)
         with patch.object(self.service, "_collect_native_changes", side_effect=changed_path):
-            failed = self.settled(self.create()["room"]["id"])
-        self.assertEqual(failed["team"]["stop_reason"], "project_file_conflict")
-        room = failed["room"]["id"]
-        self.assertFalse(failed["current_run"]["can_recover_native"])
+            final = self.settled(self.create()["room"]["id"])
+        # The publish still refuses a result whose file was changed and changed back while it
+        # was made. This used to assert failed["team"]["stop_reason"] == "project_file_conflict":
+        # the refusal stopped the whole room. It now goes back to M1's owner alone (the same
+        # check, a smaller consequence), whose next call starts on the newest version.
+        room = final["room"]["id"]
+        self.assertEqual(self.service.store.snapshot(room)["objective"]["status"], "complete", final["team"])
+        self.assertEqual([event for event in final["events"] if event["kind"] == "objective_stopped"], [])
+        self.assertEqual([(event["task_id"], event["paths"], event.get("refused")) for event in final["events"]
+                          if event["kind"] == "merge_conflict_handed_back"], [("M1", ["results/report.md"], True)])
+        self.assertEqual(shared_after_refusal, ["Baseline report.\n"], "nothing of the refused result landed")
         self.assertIsNone(self.service.store.native_partial_recovery_candidate(room))
-        self.assertEqual(self.service._project(room).files_for_paths(["results/report.md"])[0]["content"], "Baseline report.\n")
-        state = self.service.store.native_workspace(room, "claude")
-        self.assertEqual((Path(state["project"]) / "results/report.md").read_text(),
-                         "Observed current behavior; evidence boundaries retained.\n")
+        report = self.service._project(room).files_for_paths(["results/report.md"])[0]
+        self.assertEqual((report["content"], report["owner"]), ("Observed current behavior; evidence boundaries retained.\n", "claude"))
 
     def test_non_native_wrong_base_remains_a_real_rejection(self):
         provider = FolderProvider()
