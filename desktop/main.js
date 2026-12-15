@@ -2,9 +2,9 @@
 
 const { app, BrowserWindow, dialog, Menu, ipcMain, nativeTheme, powerSaveBlocker, shell } = require('electron');
 const { spawn } = require('node:child_process');
-const { mkdirSync, chmodSync, readFileSync, existsSync } = require('node:fs');
+const { mkdirSync, chmodSync, readFileSync, existsSync, statSync, truncateSync, appendFileSync } = require('node:fs');
 const path = require('node:path');
-const { parseServerUrl, stopOwnedChild } = require('./lifecycle');
+const { parseServerUrl, stopOwnedChild, startWithRetry, startupFailureRecord } = require('./lifecycle');
 const { APP_NAME, DISPLAY_NAME, menuTemplate } = require('./menu');
 const { installProjectPicker } = require('./project-picker');
 const { createPowerGuard, readOwnedActivity } = require('./power-guard');
@@ -87,17 +87,19 @@ function startRoomServer() {
 
   return new Promise((resolve, reject) => {
     let output = '';
+    let said = '';
     let settled = false;
-    const timeout = setTimeout(() => fail(new Error('Room server did not announce its URL in time')), 15000);
-    const fail = (error) => {
+    // A large room history, or a Mac checking a just-installed app, can take longer than 15 seconds.
+    const timeout = setTimeout(() => fail(new Error('Room server did not announce its URL in time')), 45000);
+    const fail = (error, exitCode) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      reject(error);
+      reject(Object.assign(error, { serverOutput: said, exitCode }));
     };
     serverProcess.once('error', fail);
     serverProcess.once('exit', (code) => {
-      if (!settled) fail(new Error(`Room server exited before startup (${code ?? 'signal'})`));
+      if (!settled) fail(new Error(`Room server exited before startup (${code ?? 'signal'})`), code);
     });
     serverProcess.stdout.setEncoding('utf8');
     serverProcess.stdout.on('data', (chunk) => {
@@ -117,9 +119,20 @@ function startRoomServer() {
         fail(error);
       }
     });
-    // Deliberately do not relay stderr; the server owns private runtime details.
-    serverProcess.stderr.on('data', () => {});
+    // stderr is not relayed anywhere; only its end is kept, for the record of a failed start.
+    serverProcess.stderr.setEncoding('utf8');
+    serverProcess.stderr.on('data', (chunk) => { if (!settled) said = (said + chunk).slice(-2000); });
   });
+}
+
+function recordStartupFailure(error, attempt) {
+  try {
+    const file = path.join(dataPath, 'startup-failures.log');
+    if (existsSync(file) && statSync(file).size > 256 * 1024) truncateSync(file, 0);
+    appendFileSync(file, startupFailureRecord(error, attempt, Date.now()), { mode: 0o600 });
+  } catch {
+    // The record is a help for later; a start is never failed for it.
+  }
 }
 
 function isOwnOrigin(candidate) {
@@ -196,7 +209,10 @@ app.whenReady().then(async () => {
     });
     installProjectPicker(ipcMain, dialog, () => mainWindow, () => serverUrl, () => currentLocale);
     installExternalPages(ipcMain, shell, () => mainWindow, () => serverUrl);
-    await openWindow(await startRoomServer());
+    await openWindow(await startWithRetry(startRoomServer, async (error, attempt) => {
+      recordStartupFailure(error, attempt);
+      await stopOwnedChild(serverProcess);
+    }));
     powerGuard = createPowerGuard({ powerSaveBlocker, readStatus: readAutonomousStatus });
     powerGuard.start();
   } catch {
