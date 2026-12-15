@@ -52,7 +52,9 @@ class SlowReadLogTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_slow_display_read_writes_one_line_of_times_and_counts(self):
         # Catches: a slow read leaving no trace of where its time went, a line
         # missing a field the report is read by, time charged to the wrong phase,
-        # or any of the room's own words written to the log.
+        # time a computation spent on its own thread charged to the thread that
+        # answers every request (or the other way round), or any of the room's
+        # own words written to the log.
         room_id = await self.room(participants=["claude", "codex"], collaboration=True)
         self.assertFalse(self.log.exists())
         with self.slow_collaboration(0.6):
@@ -60,11 +62,17 @@ class SlowReadLogTests(unittest.IsolatedAsyncioTestCase):
             await self.service.read_room(room_id)
         self.assertEqual(state["room"]["id"], room_id)
         first, second = self.lines()
-        self.assertEqual(set(first), {"at", "read", "room_id", "reused", "total_ms", "phases_ms", "counts", "display"})
-        self.assertEqual(set(second), {"at", "read", "room_id", "reused", "total_ms", "phases_ms", "counts"})
+        self.assertEqual(set(first), {"at", "read", "room_id", "reused", "total_ms", "loop_ms", "phases_ms", "counts", "display"})
+        self.assertEqual(set(second), {"at", "read", "room_id", "reused", "total_ms", "loop_ms", "phases_ms", "counts"})
         self.assertEqual((first["read"], first["room_id"], first["reused"]), ("state", room_id, False))
-        self.assertEqual(first["display"], {"read": "computed", "why": "uncached"})
+        self.assertEqual(set(first["display"]), {"read", "why", "thread_ms"})
+        self.assertEqual((first["display"]["read"], first["display"]["why"]), ("computed", "uncached"))
+        self.assertGreaterEqual(first["display"]["thread_ms"], 600)
+        # The state was computed on a thread: the reader waited for it, the loop did not.
+        self.assertLess(first["loop_ms"], 300)
         self.assertEqual((second["read"], second["room_id"], second["reused"]), ("room", room_id, False))
+        # The full room read is still computed on the loop, all of it.
+        self.assertEqual(second["loop_ms"], second["total_ms"])
         self.assertLessEqual(abs(first["at"] - time.time()), 60)
         self.assertGreaterEqual(first["total_ms"], 600)
         self.assertGreaterEqual(first["phases_ms"]["collaboration"], 600)

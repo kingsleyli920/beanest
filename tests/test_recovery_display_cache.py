@@ -492,7 +492,7 @@ class SlowDisplayReadTests(unittest.IsolatedAsyncioTestCase):
             self.service._display_reads[key] = (version, time.monotonic() - 1, value)
             self.assertEqual(await self.service.read_room_state(room_id), first)
             for _ in range(200):
-                if not self.service._display_refreshing:
+                if not self.service._display_flights:
                     break
                 await asyncio.sleep(0.05)
             self.assertEqual(self.projections, 2)

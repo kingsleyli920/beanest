@@ -1,5 +1,6 @@
-"""Display reads past their expiry answer at once and are computed again off the
-thread that answers; the room list reads only what its rows show.
+"""Display reads are computed on threads, never on the loop that answers every
+request; past their expiry they answer at once and are computed again; the room
+list reads only what its rows show.
 
 Synthetic rooms on a real SQLite store; no provider calls."""
 import asyncio
@@ -26,7 +27,9 @@ import test_native_room_service as native
 GOAL = "A fictional goal whose words must never reach the log"
 
 
-class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
+class DisplayFixture:
+    """Rooms on a real service whose display computations can be held on their thread."""
+
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
@@ -34,7 +37,8 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.log = self.root / "slow-reads.jsonl"
         self.answering = threading.current_thread()
         self.computed = []      # (room, whether the thread that answers computed it)
-        self.release = None     # a threading.Event a refresh on a thread waits for, when set
+        self.gates = {}         # room -> threading.Event its computations on a thread wait for
+        self.entered = {}       # room -> threading.Event set when one reaches its gate
         self.outcome = [None]   # an outcome state no record tells of, when set
         snapshot = self.service._snapshot
         def counted(room_id, **kwargs):
@@ -42,11 +46,13 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
             return snapshot(room_id, **kwargs)
         self.service._snapshot = counted
         view = room_service.collaboration_view
-        def shown(*args, **kwargs):
-            state = self.outcome[0]   # read before waiting, as a refresh reads the room
-            if self.release is not None and threading.current_thread() is not self.answering:
-                self.release.wait(10)
-            result = view(*args, **kwargs)
+        def shown(snapshot, *args, **kwargs):
+            state = self.outcome[0]   # read before waiting, as a computation reads the room
+            room = snapshot["room"]["id"]
+            if room in self.gates and threading.current_thread() is not self.answering:
+                self.entered[room].set()
+                self.gates[room].wait(10)
+            result = view(snapshot, *args, **kwargs)
             if state is not None:
                 result["outcome"]["state"] = state
             return result
@@ -57,11 +63,21 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
 
     async def asyncTearDown(self):
-        if self.release is not None:
-            self.release.set()
+        for gate in self.gates.values():
+            gate.set()
         await self.refreshed()
         await self.service.shutdown()
         self.directory.cleanup()
+
+    def hold(self, room_id):
+        """Computations of this room on a thread wait, from now until released."""
+        self.gates[room_id], self.entered[room_id] = threading.Event(), threading.Event()
+        return self.gates[room_id]
+
+    async def reached(self, room_id):
+        """Until a computation of this room waits at its gate."""
+        self.assertTrue(await within(asyncio.to_thread(self.entered[room_id].wait, 5), 6),
+                        "no computation of the room reached its gate")
 
     async def room(self):
         created = await self.service.create_room(GOAL, "claude", str(uuid4()),
@@ -76,8 +92,8 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
         return {room["id"]: room for room in (await self.service.list_rooms())["rooms"]}
 
     async def refreshed(self):
-        await poll_async(lambda: not self.service._display_refreshing, timeout=10,
-                         describe=lambda _: "a display refresh on a thread never finished")
+        await poll_async(lambda: not self.service._display_flights, timeout=10,
+                         describe=lambda _: "a display computation on a thread never finished")
 
     def record(self, room_id, kind, **fields):
         with self.service.store._connection(write=True) as db:
@@ -100,11 +116,15 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
         row = self.rows()[room_id[:8]]
         return row["read"], row.get("why")
 
+    def lines(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
     def rows(self):
         """What each row of the last list read did, from its log line."""
-        lines = [json.loads(line) for line in self.log.read_text().splitlines()]
-        return [line for line in lines if line["read"] == "list"][-1]["rows"]
+        return [line for line in self.lines() if line["read"] == "list"][-1]["rows"]
 
+
+class DisplayReadRefreshTests(DisplayFixture, unittest.IsolatedAsyncioTestCase):
     async def test_a_partner_writing_in_one_room_computes_only_that_rooms_row(self):
         # Catches: one room's write recomputing every room's row. The real stalls were first put
         # down to partners' writes (2026-12-14); their calls record into the service directly,
@@ -118,7 +138,7 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.record(second, "native_tool_activity", sender="codex", job_id=str(uuid4()), tool="fictional")
             await self.listed()
             rows = self.rows()
-        self.assertEqual(self.computed, [(first, True)])
+        self.assertEqual(self.computed, [(first, False)])
         self.assertEqual(rows[first[:8]]["read"], "computed")
         self.assertEqual(rows[first[:8]]["why"], "version")
         self.assertEqual(rows[second[:8]], {"read": "reused"})
@@ -160,9 +180,9 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.listed())[room]["outcome_state"], "after")
             self.assertEqual(self.rows()[room[:8]], {"read": "reused"})
         self.assertEqual(self.computed, [(room, False)])
-        refresh = [json.loads(line) for line in self.log.read_text().splitlines() if '"listed_refresh"' in line]
+        refresh = [line for line in self.lines() if line["read"] == "listed_refresh"]
         self.assertEqual(len(refresh), 1)
-        self.assertEqual((refresh[0]["room_id"], refresh[0]["reused"]), (room, False))
+        self.assertEqual((refresh[0]["room_id"], refresh[0]["reused"], refresh[0]["loop_ms"]), (room, False, 0))
 
     async def test_a_refresh_that_ends_after_a_request_acted_is_not_kept(self):
         # Catches: a refresh that read the room before a request acted putting its older value
@@ -171,71 +191,82 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
         room = await self.room()
         self.outcome[0] = "before"
         await self.listed()
-        self.release = threading.Event()
+        gate = self.hold(room)
         self.expire(room)
         self.assertEqual((await self.listed())[room]["outcome_state"], "before")   # the refresh now waits
+        await self.reached(room)
         self.outcome[0] = "after"
         self.service.display_changed()      # what every request that acts does, before and after
-        self.release.set()
+        gate.set()
         await self.refreshed()
         self.computed.clear()
         with patch.object(room_service, "_SLOW_READ_SECONDS", 0):
             self.assertEqual((await self.listed())[room]["outcome_state"], "after")
             self.assertEqual(self.why(room), ("computed", "cleared"))
-        self.assertEqual(self.computed, [(room, True)])
+        self.assertEqual(self.computed, [(room, False)])
 
-    async def test_something_recorded_while_a_refresh_ran_is_read_in_place(self):
+    async def test_something_recorded_while_a_refresh_ran_is_computed_afresh(self):
         # Catches: a refresh dated by the room's version after it ended, which would keep a
         # value computed before a record it never saw (a message, a finished task).
         room = await self.room()
         await self.listed()
-        self.release = threading.Event()
+        gate = self.hold(room)
         self.expire(room)
         await self.listed()
+        await self.reached(room)
         self.record(room, "warning", sender="system", code="fictional_test_warning")
-        self.release.set()
+        gate.set()
         await self.refreshed()
         self.computed.clear()
         with patch.object(room_service, "_SLOW_READ_SECONDS", 0):
             await self.listed()
             self.assertEqual(self.why(room), ("computed", "version"))
-        self.assertEqual(self.computed, [(room, True)])
+        self.assertEqual(self.computed, [(room, False)])
 
-    async def test_a_failed_refresh_leaves_the_next_read_to_compute_in_place(self):
+    async def test_a_failed_refresh_leaves_the_next_read_to_compute_afresh(self):
         # Catches: a refresh that failed on its thread leaving the old row shown until the
         # stale bound, or failing the read that started it.
         room = await self.room()
         before = (await self.listed())[room]
-        snapshot = self.service._snapshot
+        snapshot, failures = self.service._snapshot, [1]
         def failing(room_id, **kwargs):
-            if threading.current_thread() is not self.answering:
+            if failures:
+                failures.pop()
                 raise room_service.RoomError("storage_unavailable")
             return snapshot(room_id, **kwargs)
         self.service._snapshot = failing
         self.expire(room)
         self.assertEqual((await self.listed())[room], before)
         await self.refreshed()
-        self.service._snapshot = snapshot
+        self.assertEqual(failures, [])
         self.computed.clear()
         with patch.object(room_service, "_SLOW_READ_SECONDS", 0):
             await self.listed()
             self.assertEqual(self.why(room), ("computed", "failed"))
-        self.assertEqual(self.computed, [(room, True)])
+        self.assertEqual(self.computed, [(room, False)])
 
-    async def test_a_row_past_the_stale_bound_is_computed_in_place(self):
-        # Catches: an old row shown without end while its refresh cannot finish.
+    async def test_a_row_past_the_stale_bound_waits_for_its_refresh_instead_of_answering_stale(self):
+        # Catches: an old row shown without end while its refresh cannot finish; and a second
+        # computation of the same row started beside the refresh already running.
         self.assertEqual(room_service._DISPLAY_STALE_SECONDS, 30)
         room = await self.room()
+        self.outcome[0] = "before"
         await self.listed()
-        self.release = threading.Event()   # the refresh this starts does not finish
+        gate = self.hold(room)
+        self.outcome[0] = "after"
         self.expire(room)
-        await self.listed()
+        self.assertEqual((await self.listed())[room]["outcome_state"], "before")
+        await self.reached(room)
         self.computed.clear()
         self.expire(room, past=31)
         with patch.object(room_service, "_SLOW_READ_SECONDS", 0):
-            await self.listed()
-            self.assertEqual(self.why(room), ("computed", "expired"))
-        self.assertEqual(self.computed, [(room, True)])
+            reading = asyncio.create_task(self.listed())
+            await poll_async(lambda: self.service._display_flights[("listed", room)].urgent, timeout=5)
+            self.assertFalse(reading.done())
+            gate.set()
+            self.assertEqual((await within(reading, 5))[room]["outcome_state"], "after")
+            self.assertEqual(self.why(room), ("joined", "expired"))
+        self.assertEqual(self.computed, [])
 
     async def test_an_expired_room_state_answers_at_once_and_still_points_at_the_newest_event(self):
         # Catches: the open room's state (a second on a long room) computed again on the shared
@@ -260,13 +291,16 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_list_line_says_what_each_row_did_in_words_and_times_only(self):
         # Catches: a list line that cannot tell a reused row from a recomputed one or why it
-        # was recomputed, or that carries any of the room's own words.
+        # was recomputed, how long the computation took on its thread, how long the read held
+        # the thread that answers, or that carries any of the room's own words.
         first, second = await self.room(), await self.room()
         with patch.object(room_service, "_SLOW_READ_SECONDS", 0):
             await self.listed()
             rows = self.rows()
             self.assertEqual({rows[first[:8]]["why"], rows[second[:8]]["why"]}, {"uncached"})
             self.assertTrue({"store", "collaboration"} <= set(rows[first[:8]]["phases_ms"]))
+            self.assertEqual(set(rows[first[:8]]), {"read", "why", "thread_ms", "phases_ms"})
+            self.assertGreaterEqual(rows[first[:8]]["thread_ms"], sum(rows[first[:8]]["phases_ms"].values()) - 1)
             await self.listed()
             self.assertEqual(self.rows(), {first[:8]: {"read": "reused"}, second[:8]: {"read": "reused"}})
             self.service.display_changed(first)
@@ -279,8 +313,9 @@ class DisplayReadRefreshTests(unittest.IsolatedAsyncioTestCase):
             await self.listed()   # computed, and too quick to keep
             await self.listed()
             self.assertEqual(self.why(first), ("computed", "cheap"))
-        line = [json.loads(text) for text in self.log.read_text().splitlines()][-1]
-        self.assertEqual(set(line), {"at", "read", "room_id", "reused", "total_ms", "phases_ms", "counts", "rows"})
+        line = self.lines()[-1]
+        self.assertEqual(set(line), {"at", "read", "room_id", "reused", "total_ms", "loop_ms", "phases_ms", "counts", "rows"})
+        self.assertLessEqual(line["loop_ms"], line["total_ms"])
         self.assertEqual(line["counts"], {"rooms": 2})
         self.assertTrue({"store", first[:8], second[:8]} <= set(line["phases_ms"]))
         self.assertNotIn("fictional goal", self.log.read_text())
