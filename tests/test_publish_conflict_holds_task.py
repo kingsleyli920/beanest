@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import stat
 
+from local_agent_coordinator.project_workspace import ProjectWorkspaceError
 from local_agent_coordinator.room_service import RoomError
 import test_confined_call_failure as confined
 import test_task_pool as pool
@@ -32,7 +33,12 @@ class PublishConflictHoldsTask(confined.ConfinedCallFailure):
         return self.service._project(self.room_id).metadata_for_paths([path])
 
     def shared_text(self, path):
-        files = self.service._project(self.room_id).files_for_paths([path])
+        # Read from inside a call's handler while another result is landing, the shared
+        # copy may say the file is unavailable for that moment: not there yet, to a condition.
+        try:
+            files = self.service._project(self.room_id).files_for_paths([path])
+        except ProjectWorkspaceError:
+            return None
         return files[0]["content"] if files else None
 
     async def until(self, condition, what):
