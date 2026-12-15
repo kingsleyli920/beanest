@@ -341,6 +341,7 @@ async function browser({ language = 'zh-CN', languageStorage = new Map(), agents
   return {
     document, requests, storage, location,
     refresh: () => vm.runInContext("refresh()", context),
+    remembers: (id) => vm.runInContext(`rememberedSnapshots.has(${JSON.stringify(id)})`, context),
     dispatchPending(request) { context.testPending = structuredClone(request); return vm.runInContext("state.pending = testPending; submitPending()", context); },
     async windowEvent(type) { for (const listener of windowEvents.get(type) || []) listener({ type }); await settle(); },
     expireDetachedReceipts() { vm.runInContext("for (const entry of state.sidelinedRequests.values()) if (entry.receipt === 'sending') entry.receipt = 'unknown';", context); },
@@ -13350,4 +13351,180 @@ test('in a plain conversation without a team run a choice goes to the asking par
   assert.deepEqual(Object.keys(sent).sort(), ['request_id', 'target', 'text']);
   assert.equal(sent.text, '先写结尾'); assert.equal(sent.target, 'claude');
   assert.match(choiceCard(ui).textContent, /已回答：先写结尾/);
+});
+
+// Switching between rooms. Room A asks a question with options and has a task waiting for the user;
+// room B is a finished chat. Any room's next /state answer can be held to see the window meanwhile.
+const roomB = '88888888-8888-4888-8888-888888888888';
+async function switchingBrowser() {
+  const a = choiceRoom();
+  a.source.team.tasks = [{ id: 'T1', title: '定方案', owner: 'codex', status: 'blocked', block_cause: 'user_decision', call_running: false,
+    blocked_reason: '用 A 方案还是 B 方案？', dependencies: [] }];
+  a.source.collaboration.tasks = a.source.team.tasks.map(({ id, title, owner, status }) => ({ id, title, owner, status, waiting_for: '', result: '' }));
+  const b = snapshot({ status: 'completed' }); b.room = { ...b.room, id: roomB, goal: '另一个虚构任务' };
+  const rooms = { [roomId]: { source: a.source, events: a.events }, [roomB]: { source: b, events: [message(1, 'claude', 'B 房间已有的回复')] } };
+  const held = new Map(); const missing = new Set(); const failing = new Set();
+  const listed = [a.source.room, b.room];
+  const ui = await browser({ rooms: listed, saved: pagedFixture(a.source, a.events), pagingSupport: true, executionPolicySupport: true,
+    naturalContinuationSupport: true, taskAnswerSupport: true, taskWithdrawalSupport: true,
+    route: async (request) => {
+      const match = request.path.match(/^\/api\/rooms\/([0-9a-f-]{36})\/(state$|events\?)/);
+      if (!match) return undefined;
+      const id = match[1];
+      if (match[2] === 'state') { const hold = held.get(id); held.delete(id); if (hold) await hold.promise; }
+      if (match[2] === 'state' && failing.delete(id)) throw new Error('controlled room read failure');
+      if (missing.has(id)) return { error: 'room_not_found' };
+      if (match[2] === 'events?') { const page = eventPageRoute(request, rooms[id].events); return page && { ...page, room_id: id }; }
+      return pagedFixture(rooms[id].source, rooms[id].events);
+    } });
+  return {
+    ui, rooms,
+    // The next /state read of this room waits until release().
+    hold(id) { const gate = deferred(); held.set(id, gate); return { release: async () => { gate.resolve(); await settle(); } }; },
+    async open(id) {
+      const titles = id === roomId ? ['完全虚构的文字目标', '完成这份虚构的小工具'] : ['另一个虚构任务'];
+      const card = ui.get('rooms').children.find((node) => titles.includes(node.title));
+      assert.ok(card, `missing card for ${id}`); card.fire('click'); await settle();
+    },
+    remove(id) { missing.add(id); listed.splice(listed.findIndex((room) => room.id === id), 1); },
+    // The next /state read of this room fails the way a dropped connection does.
+    failNext(id) { failing.add(id); },
+  };
+}
+
+test('switching back to a room seen before draws its last state at once, then its own fresh read replaces it', async () => {
+  // Catches: a room already shown being blanked to "正在读取已保存的对话…" for the whole of a slow read,
+  // the remembered picture surviving the fresh state, or the updating note never going away.
+  const { ui, rooms, hold, open } = await switchingBrowser();
+  assert.match(ui.get('events').textContent, /是否改用第 22 日阶段验收/);
+  await open(roomB);
+  assert.match(ui.get('events').textContent, /B 房间已有的回复/);
+  assert.equal(ui.get('room-refreshing').hidden, true);
+  const read = hold(roomId);
+  rooms[roomId].events.push({ seq: 4, kind: 'message', sender: 'claude', recipient: 'all', text: '切回来以后才写下的回复', created_at: 1004,
+    run_id: rooms[roomId].source.current_run.id });
+  await open(roomId);
+  const shown = ui.get('events').textContent;
+  assert.match(shown, /是否改用第 22 日阶段验收/);
+  assert.doesNotMatch(shown, /正在读取已保存的对话|B 房间已有的回复|切回来以后才写下的回复/);
+  assert.equal(ui.get('room-title').textContent, '完成这份虚构的小工具');
+  assert.equal(ui.get('room-refreshing').hidden, false);
+  assert.equal(ui.get('room-refreshing').textContent, '正在更新…');
+  assert.notEqual(ui.get('room-subtitle').textContent, '正在读取已保存的记录，不会重新启动模型。');
+  await read.release();
+  assert.match(ui.get('events').textContent, /是否改用第 22 日阶段验收.*切回来以后才写下的回复/s);
+  assert.equal(ui.get('room-refreshing').hidden, true);
+  assert.equal(ui.posts().length, 0);
+});
+
+test('while a remembered state is shown nothing that changes the room can be used, and all of it comes back with the fresh state', async () => {
+  // Catches: sending, answering a task, picking an option, pausing or stopping on a state that may already be out of date.
+  const { ui, hold, open } = await switchingBrowser();
+  await open(roomB);
+  const read = hold(roomId);
+  await open(roomId);
+  assert.equal(ui.get('room-refreshing').hidden, false);
+  ui.type('切回来就想说的话');
+  assert.equal(ui.get('message').disabled, true);
+  assert.equal(ui.get('send').disabled, true);
+  assert.equal(ui.get('pause-objective').hidden, false);
+  assert.equal(ui.get('pause-objective').disabled, true);
+  assert.equal(ui.get('cancel-room').disabled, true);
+  assert.deepEqual(choiceButtons(ui).map((button) => button.disabled), [true, true]);
+  assert.deepEqual(answerControls(ui).map((button) => [button.dataset.answerTask, button.disabled]), [['T1', true]]);
+  assert.deepEqual(withdrawButtons(ui).map((button) => button.disabled), [true]);
+  choiceButtons(ui)[0].fire('click'); answerControls(ui)[0].fire('click');
+  await ui.click('pause-objective'); await ui.click('cancel-room'); await ui.submit();
+  assert.equal(ui.posts().length, 0);
+  await read.release();
+  assert.equal(ui.get('room-refreshing').hidden, true);
+  assert.equal(ui.get('message').disabled, false);
+  assert.equal(ui.get('send').disabled, false);
+  assert.equal(ui.get('pause-objective').disabled, false);
+  assert.equal(ui.get('cancel-room').disabled, false);
+  assert.deepEqual(choiceButtons(ui).map((button) => button.disabled), [false, false]);
+  assert.deepEqual(answerControls(ui).map((button) => [button.dataset.answerTask, button.disabled]), [['T1', false]]);
+  assert.deepEqual(withdrawButtons(ui).map((button) => button.disabled), [false]);
+  assert.equal(ui.get('message').value, '切回来就想说的话');
+  assert.equal(ui.posts().length, 0);
+});
+
+test('a room opened for the first time still waits on its read with the loading state', async () => {
+  // Catches: a first visit drawing some other room's remembered state, or losing the loading lines it always had.
+  const { ui, hold, open } = await switchingBrowser();
+  const read = hold(roomB);
+  await open(roomB);
+  assert.equal(ui.get('events').textContent, '正在读取已保存的对话…');
+  assert.equal(ui.get('room-subtitle').textContent, '正在读取已保存的记录，不会重新启动模型。');
+  assert.equal(ui.get('room-refreshing').hidden, true);
+  assert.equal(ui.get('message').disabled, true);
+  await read.release();
+  assert.match(ui.get('events').textContent, /B 房间已有的回复/);
+  assert.doesNotMatch(ui.get('events').textContent, /是否改用第 22 日阶段验收/);
+});
+
+test('going A, B, A quickly never draws B in A, even when B answers last', async () => {
+  // Catches: a late answer for the room just left being drawn into the room now open, or remembered under the wrong room.
+  const { ui, rooms, hold, open } = await switchingBrowser();
+  await open(roomB); await open(roomId);
+  const readB = hold(roomB); const readA = hold(roomId);
+  rooms[roomB].events.push(message(2, 'claude', 'B 迟到的新回复'));
+  await open(roomB);
+  assert.match(ui.get('events').textContent, /B 房间已有的回复/);
+  await open(roomId);
+  await readB.release();
+  assert.equal(ui.get('room-title').textContent, '完成这份虚构的小工具');
+  assert.match(ui.get('events').textContent, /是否改用第 22 日阶段验收/);
+  assert.doesNotMatch(ui.get('events').textContent, /B 房间已有的回复|B 迟到的新回复/);
+  assert.equal(ui.get('room-refreshing').hidden, false, 'A is still waiting for its own read');
+  await readA.release();
+  assert.equal(ui.get('room-refreshing').hidden, true);
+  assert.doesNotMatch(ui.get('events').textContent, /B 房间已有的回复|B 迟到的新回复/);
+  const readB2 = hold(roomB);
+  await open(roomB);
+  assert.equal(ui.get('room-title').textContent, '另一个虚构任务');
+  assert.doesNotMatch(ui.get('events').textContent, /是否改用第 22 日阶段验收/);
+  await readB2.release();
+  assert.match(ui.get('events').textContent, /B 房间已有的回复.*B 迟到的新回复/s);
+  assert.equal(ui.posts().length, 0);
+});
+
+test('a failed read keeps the remembered state on screen with the read failure, still locked, until a later read succeeds', async () => {
+  // Catches: a failed read blanking a room the window could still show, or unlocking actions on a state it never confirmed.
+  const { ui, open, failNext } = await switchingBrowser();
+  await open(roomB);
+  failNext(roomId);
+  await open(roomId);
+  assert.match(ui.get('events').textContent, /是否改用第 22 日阶段验收/);
+  assert.equal(ui.get('notice').hidden, false);
+  assert.equal(ui.get('notice').textContent, '无法连接本地服务，请先刷新。如果刚重启过豆窝，旧浏览器地址可能失效，请从桌面版重新打开。');
+  assert.equal(ui.get('room-refreshing').hidden, false);
+  assert.equal(ui.get('send').disabled, true);
+  assert.deepEqual(choiceButtons(ui).map((button) => button.disabled), [true, true]);
+  await ui.poll();
+  assert.equal(ui.get('notice').hidden, true);
+  assert.equal(ui.get('room-refreshing').hidden, true);
+  assert.deepEqual(choiceButtons(ui).map((button) => button.disabled), [false, false]);
+  assert.equal(ui.posts().length, 0);
+});
+
+test('a room deleted elsewhere is not drawn from its remembered state once the window knows', async () => {
+  // Catches: a deleted room's last picture staying on screen after its read says it is gone, or being kept to draw again.
+  const { ui, hold, open, remove } = await switchingBrowser();
+  await open(roomB); await open(roomId);
+  assert.equal(ui.remembers(roomB), true);
+  remove(roomB);
+  const read = hold(roomB);
+  await open(roomB);
+  assert.match(ui.get('events').textContent, /B 房间已有的回复/, 'not known to be deleted until its read says so');
+  await read.release();
+  assert.equal(ui.get('room-title').textContent, '新任务');
+  assert.doesNotMatch(ui.get('events').textContent, /B 房间已有的回复/);
+  assert.match(ui.get('notice').textContent, /这项任务已被删除。/);
+  assert.equal(ui.remembers(roomB), false);
+  assert.equal(ui.remembers(roomId), true);
+  // A room that drops out of the service's own list is forgotten too.
+  remove(roomId); await ui.poll();
+  assert.equal(ui.remembers(roomId), false);
+  assert.equal(ui.posts().length, 0);
 });

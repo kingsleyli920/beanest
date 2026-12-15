@@ -225,6 +225,11 @@ _DISPLAY_REUSE_MIN_COST = 0.15
 _LISTED_REUSE_MIN_COST = 0.02
 _DISPLAY_REUSE_MIN_SECONDS = 10
 _DISPLAY_REUSE_MAX_SECONDS = 30
+# A display read that takes at least this long appends one line saying where its
+# time went to this file beside the room database, which is kept under this size.
+_SLOW_READ_SECONDS = 0.5
+_SLOW_READ_LOG = "slow-reads.jsonl"
+_SLOW_READ_LOG_BYTES = 1 << 20
 
 
 _OUTBOX_ROUTES = {"create": None, "message": "messages", "run": "runs", "suggested": "runs", "accept": "accept",
@@ -553,6 +558,53 @@ def _metadata_in_batches(project, paths):
     if len(position) != len(paths) or any(file["path"] not in position for file in files):
         return [file for offset in range(0, len(paths), 16) for file in project.metadata_for_paths(paths[offset:offset + 16])]
     return sorted(files, key=lambda file: position[file["path"]] // 16)
+
+
+class _ReadTrace:
+    """Where one display read spent its time: perf_counter laps summed per phase,
+    and a few sizes. Times and counts only, never a file, message or token."""
+    __slots__ = ("phases", "counts", "_last")
+
+    def __init__(self):
+        self.phases, self.counts = {}, {}
+        self._last = time.perf_counter()
+
+    def lap(self, phase):
+        """Charge the time since the previous lap to this phase."""
+        now = time.perf_counter()
+        self.phases[phase] = self.phases.get(phase, 0.0) + (now - self._last)
+        self._last = now
+
+    def sizes(self, snapshot):
+        self.counts.update(events=len(snapshot.get("events") or ()), jobs=len(snapshot.get("jobs") or ()),
+                           tasks=len((snapshot.get("team") or {}).get("tasks") or ()),
+                           files=len((snapshot.get("project") or {}).get("files") or ()))
+
+
+def _no_lap(_phase):
+    pass
+
+
+def _append_bounded(path, data, limit):
+    """Append one line, first dropping the older half of the file if the line
+    would take it past limit. A private file: created 0600, never through a link."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        size = os.lstat(path).st_size
+    except FileNotFoundError:
+        size = 0
+    if size + len(data) > limit:
+        with open(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as source:
+            source.seek(size // 2)
+            kept = source.read()
+        cut = kept.find(b"\n")
+        kept = kept[cut + 1:] if cut >= 0 else b""
+        temporary = path.with_name(path.name + ".tmp")
+        with open(os.open(temporary, flags | os.O_TRUNC, 0o600), "wb") as output:
+            output.write(kept)
+        os.replace(temporary, path)
+    with open(os.open(path, flags | os.O_APPEND, 0o600), "ab") as output:
+        output.write(data)
 
 
 class RoomService(RoomPromptMixin):
@@ -1729,14 +1781,17 @@ class RoomService(RoomPromptMixin):
                                                       allow_new_text_files=mode == "text_artifacts")
         return self._projects[room_id]
 
-    def _snapshot(self, room_id, *, list_view=False, poll=False, metadata_only=False):
+    def _snapshot(self, room_id, *, list_view=False, poll=False, metadata_only=False, trace=None):
         """poll=True only for display reads: can_recover_native may then come
-        from _recovery_display's cached audit. Every action keeps poll=False."""
+        from _recovery_display's cached audit. Every action keeps poll=False.
+        trace, a _ReadTrace, is told how long each part of the read took."""
+        lap = trace.lap if trace is not None else _no_lap
         # A display read only looks at the events, so it shares the decoded ones.
         snapshot = self.store.snapshot(room_id, events=not list_view, shared_events=poll and metadata_only)
         for workspace in snapshot["native_workspaces"]:
             workspace["workspace_id"] = workspace["provider"]
         snapshot["member_invitation"] = self._member_invitation(snapshot)
+        lap("store")
         if snapshot["room"]["mode"] in PROJECT_MODES:
             try:
                 workspace = self._project(snapshot["room"]["id"])
@@ -1759,6 +1814,7 @@ class RoomService(RoomPromptMixin):
                                                      else "disabled"),
                                        "execution_reason": (("plan_read_only" if snapshot["room"]["work_mode"] == "plan" else "permission_read_only") if read_only(snapshot["room"]["work_mode"], snapshot["room"].get("runtime_settings")) else
                                                             None if snapshot["room"]["mode"] == "python_sandbox" else "not_requested")}
+                lap("project")
                 if snapshot["room"]["mode"] == "native_project":
                     paths = sorted({path for task in (snapshot.get("team") or {}).get("tasks", []) for path in task["write_paths"]})
                     metadata = _metadata_in_batches(self._project(room_id), paths)
@@ -1766,6 +1822,9 @@ class RoomService(RoomPromptMixin):
                     changed.update({file["path"]: changed.get(file["path"], file) for file in metadata})
                     snapshot["project"]["files"] = list(changed.values())
                     snapshot["project"].update(execution="native_tools", execution_reason=None)
+                    lap("write_paths")
+                    if trace is not None:
+                        trace.counts["write_paths"] = len(paths)
                     # Saved publication warnings are history. Display only private
                     # bytes that still differ from the canonical project.
                     for workspace in snapshot["native_workspaces"]:
@@ -1785,8 +1844,10 @@ class RoomService(RoomPromptMixin):
                             continue  # Display auditing must preserve unknown warnings, not break the room.
                         workspace.update(projection)
                         workspace["state"] = "blocked" if workspace["blocked"] or workspace["conflicts"] else "ready"
+                    lap("native_workspaces")
             except (RoomError, ProjectWorkspaceError) as error:
                 snapshot["project"] = {"available": False, "error": error.code, "execution": "disabled"}
+            lap("project")
         active = snapshot["room"]["id"] in self._captures or any(room == snapshot["room"]["id"] and not worker.done()
                      for (room, _), worker in self._workers.items())
         execution = self._executions.get(snapshot["room"]["id"])
@@ -1819,6 +1880,9 @@ class RoomService(RoomPromptMixin):
                 "missing_or_changed": [{"path": file["path"], "expected_sha256": file["sha256"],
                                         "reason": "changed" if file["path"] in actual else "missing"}
                                        for file in files if not file["verified"] and not file.get("reworking")]}
+            lap("objective")
+            if trace is not None:
+                trace.counts["deliveries"] = len(files)
         # Whose account the room waits on, when nobody else can carry on (see _account_refused).
         snapshot["account_refused_by"] = self._account_refused(snapshot)
         snapshot["collaboration"] = collaboration_view(snapshot, active=active)
@@ -1838,6 +1902,7 @@ class RoomService(RoomPromptMixin):
             for field, text in explanation:
                 outcome[field] = text
                 outcome[field + "_i18n"] = {"parts": [{"key": text, "params": {}}]}
+        lap("collaboration")
         if list_view:
             # The room list reads only the outcome, objective and activity. Run
             # controls and their private-tree recovery audit are per-room reads.
@@ -1889,6 +1954,7 @@ class RoomService(RoomPromptMixin):
             run["native_handoff_reason"] = None if run["can_native_handoff"] else (
                 "team_cleanup_unconfirmed" if not clean_idle else "session_identity_unknown" if identity_unknown
                 else "native_adapter_unsupported" if not native_supported else "native_handoff_unavailable")
+            lap("run")
             recovery_reason = (self.store.native_recovery_reason(room_id) if snapshot["room"]["mode"] == "native_project"
                                else "native_recovery_unavailable")
             recovery_requirements = (self.store.native_recovery_requirements(room_id)
@@ -1947,6 +2013,7 @@ class RoomService(RoomPromptMixin):
                 run["native_scope_retry"] = {"reason": None,
                     "existing_partial_has_changes": (any(item["observation"]["changed_paths"] for item in recovery_partial_works)
                                                      if recovery_partial_works is not None else None)}
+            lap("recovery")
             reassessment_reason = self.store.objective_reassessment_reason(room_id)
             if active and reassessment_reason is None:
                 reassessment_reason = "team_cleanup_unconfirmed"
@@ -1972,6 +2039,7 @@ class RoomService(RoomPromptMixin):
             if snapshot["room"]["lifecycle_state"] != "active":
                 run.update(can_accept=False, can_continue=False, can_retry=False, can_fork=False)
             snapshot["runs"] = [{**item, **run} if item["id"] == run["id"] else item for item in snapshot["runs"]]
+            lap("run")
         continuation = self._natural_continuation(snapshot)
         snapshot["continuation"] = ({key: continuation[key] for key in ("can_send", "reason", "binding")}
                                     if continuation is not None else None)
@@ -1981,6 +2049,7 @@ class RoomService(RoomPromptMixin):
                 recipient = self._natural_continuation(snapshot, target=member["id"])
                 snapshot["continuation"]["recipients"][member["id"]] = {
                     key: recipient[key] for key in ("can_send", "reason")}
+        lap("continuation")
         snapshot["stop_kind"] = self._stop_kind(snapshot, continuation)
         # A kept scene the host has recovered, or a task it has tried, as often as it will:
         # the page says why it waits.
@@ -1997,6 +2066,7 @@ class RoomService(RoomPromptMixin):
                 "next_at": scheduled["at"] + scheduled["delay"] if current and scheduled["delay"] is not None else None}
         self._stop_kinds[snapshot["room"]["id"]] = (self._stop_kind_key(snapshot), snapshot["stop_kind"])
         snapshot["room"]["work_activity"] = self._room_work_activity(snapshot, self.store.job_roles(snapshot["room"]["id"]))
+        lap("activity")
         return snapshot
 
     @staticmethod
@@ -4644,7 +4714,11 @@ class RoomService(RoomPromptMixin):
 
     async def read_room(self, room_id):
         self._available()
-        return self._snapshot(room_id, poll=True)
+        started, trace = time.perf_counter(), _ReadTrace()
+        snapshot = self._snapshot(room_id, poll=True, trace=trace)
+        trace.sizes(snapshot)
+        self._note_slow_read("room", room_id, started, False, trace)
+        return snapshot
 
     async def read_native_changes(self, room_id, *, workspace_id, path):
         if self._closed:
@@ -4729,11 +4803,15 @@ class RoomService(RoomPromptMixin):
 
     async def read_room_state(self, room_id):
         self._available()
+        started, trace = time.perf_counter(), _ReadTrace()
         def compute():
-            snapshot = self._snapshot(room_id, poll=True, metadata_only=True)
+            snapshot = self._snapshot(room_id, poll=True, metadata_only=True, trace=trace)
+            trace.sizes(snapshot)
             # However long the room has run, its state is returned whole: a size
             # limit here would leave a long room impossible to open.
-            return room_projection.room_state(snapshot, self.store.job_roles(room_id), self._native_permission)
+            projected = room_projection.room_state(snapshot, self.store.job_roles(room_id), self._native_permission)
+            trace.lap("projection")
+            return projected
         state, reused = self._display_read("state", room_id, compute)
         if reused:
             # The timeline is read separately and stays live: point the window
@@ -4741,7 +4819,25 @@ class RoomService(RoomPromptMixin):
             latest = self.store.latest_seq(room_id)
             if latest > state["through_seq"]:
                 state = {**state, "through_seq": latest}
+        self._note_slow_read("state", room_id, started, reused, trace)
         return state
+
+    def _note_slow_read(self, read, room_id, started, reused, trace):
+        """A display read that took _SLOW_READ_SECONDS or more appends one line
+        to slow-reads.jsonl beside the room database: when, which room, whether
+        a cached answer was reused, the total and each phase in milliseconds,
+        and a few sizes. Nothing it fails to write can fail the read."""
+        total = time.perf_counter() - started
+        if total < _SLOW_READ_SECONDS:
+            return
+        try:
+            line = json.dumps({"at": round(time.time(), 3), "read": read, "room_id": room_id, "reused": reused,
+                               "total_ms": round(total * 1000, 1),
+                               "phases_ms": {phase: round(spent * 1000, 1) for phase, spent in trace.phases.items()},
+                               "counts": trace.counts}, sort_keys=True, ensure_ascii=True)
+            _append_bounded(self.store.path.parent / _SLOW_READ_LOG, (line + "\n").encode(), _SLOW_READ_LOG_BYTES)
+        except Exception:
+            pass  # A diagnostic line is never worth a failed read.
 
     async def read_room_events(self, room_id, **cursor):
         if self._closed:

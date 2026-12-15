@@ -333,6 +333,7 @@ const state = {
   manager: null, managerReturnFocus: null, managementBusy: false, projectRename: null, projectListFingerprint: '', partnerListFingerprint: '',
   hostOutboxSupported: false, hostOutboxScope: null, hostOutboxPolling: false, hostOutboxRows: new Map(), hostOutboxRequests: new Map(), hostOutboxRetirements: new Map(), hostOutboxRetiring: new Set(), hostAutomaticAttempts: new Set(),
   actionError: null, noticeReadFailure: false, busy: false, busyRequest: null, refreshing: false, pending: null, epoch: 0, authScope: null, scopeChanged: false,
+  staleRoom: null,
   exportBusy: false, exportMessage: '', exportRoom: null,
   forkSource: null,
   codeStatusSupported: false, codeStatusEntries: new Map(), messageChoiceSends: new Map(), codeStatusRendered: null, mediaSupported: false, media: null, mediaHistoryChoices: new Map(), reader: null, materialsRoom: null, runtimeOptions: null, runtimeSettings: null, runtimeScope: null, runtimeDraftDirty: false, runtimePermissionExplicit: false, workModeDraftDirty: false, runtimeDraftToken: null, workModeDraftToken: null, runtimeLoading: false, runtimeRefreshId: null, runtimeMessage: '', runtimePopoverOpen: false, runtimePopoverTrigger: null, runtimePartner: null,
@@ -729,7 +730,7 @@ function renderNowCard() {
   }
   if (summary.tone === 'ask' && summary.canAnswer) actions.push({ id: 'message', label: t("写回复"), className: actions.length ? 'btn' : 'btn pri', focus: true });
   if (pause) actions.push(nowAction('pause-objective', '', actions.length ? 'btn' : 'btn pri'));
-  const blockedPrimary = !summary.autoContinue && actions.find((action) => action.className.includes('pri') && action.disabled);
+  const blockedPrimary = !summary.autoContinue && !staleRoomShown() && actions.find((action) => action.className.includes('pri') && action.disabled);
   if (blockedPrimary) actions.push({ id: 'refresh', label: t("重新读取状态"), className: 'btn', disabled: $('refresh').disabled });
   if (stop && summary.tone === 'go' && !summary.autoContinue) actions.push(nowAction('cancel-room', t("停止任务"), 'btn ghost danger'));
   else if (stop) delete stop.dataset.mirrored;
@@ -1203,7 +1204,7 @@ function renderCodeStatus() {
     : t("这次任务没有可核对的代码仓库。交付的文档和文件在“讨论”最后的交付卡片和“资料”里。");
   if (card.hidden) { state.codeStatusRendered = null; state.deliveryPending = 0; return; }
   const entry = codeStatusEntry(roomId); const data = entry.data;
-  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), codeStatusOldMinutes(data?.observed_at, codeRunActive()), [roomId, entry.workspaceId, data, entry.loading, entry.error, entry.repository, entry.repositoryEditing, entry.repositoryDraft, entry.repositorySaving, entry.repositoryError, state.connected, codeRunActive(), state.busy, !!state.pending, $('code-merge-target').value, naturalContinuation(state.snapshot, $('code-merge-target').value)?.canSend, state.snapshot?.members?.map((member) => member.id), roomReadOnlyNow(state.snapshot)]]);
+  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), codeStatusOldMinutes(data?.observed_at, codeRunActive()), [roomId, entry.workspaceId, data, entry.loading, entry.error, entry.repository, entry.repositoryEditing, entry.repositoryDraft, entry.repositorySaving, entry.repositoryError, state.connected, codeRunActive(), state.busy, !!state.pending, staleRoomShown(), $('code-merge-target').value, naturalContinuation(state.snapshot, $('code-merge-target').value)?.canSend, state.snapshot?.members?.map((member) => member.id), roomReadOnlyNow(state.snapshot)]]);
   if (fingerprint === state.codeStatusRendered) return;
   state.codeStatusRendered = fingerprint;
   renderCodeRepository(entry);
@@ -1379,7 +1380,7 @@ function renderCodeMerge(data, available, stale) {
     options.value = previous === 'all' || members.some((member) => member.id === previous) ? previous : 'all';
   }
   const bindingSaving = state.codeStatusEntries.get(state.selected)?.repositorySaving;
-  const ready = state.connected && !state.busy && !state.managementBusy && !state.pending && !bindingSaving
+  const ready = state.connected && !state.busy && !state.managementBusy && !state.pending && !bindingSaving && !staleRoomShown()
     && naturalContinuation(state.snapshot, options.value)?.canSend === true;
   $('code-merge-send').disabled = !ready;
   $('code-merge-status').hidden = ready;
@@ -1392,7 +1393,7 @@ async function sendCodeMergeRequest() {
   const target = $('code-merge-target').value; const natural = naturalContinuation(snapshot, target);
   const repository = entry && codeRepository(entry);
   if (!room || snapshot?.room.id !== room || !request?.available || (repository && repository.state !== 'bound') || !natural?.canSend || !state.connected
-      || state.busy || state.managementBusy || state.pending || entry.repositorySaving
+      || state.busy || state.managementBusy || state.pending || entry.repositorySaving || staleRoomShown()
       || entry.data.workspace_id !== entry.workspaceId
       || (target !== 'all' && !snapshot.members.some((member) => member.id === target))) return;
   const targets = Array.isArray(request.targets) ? request.targets.filter((item) => typeof item.repository_root === 'string' && typeof item.target_branch === 'string' && item.target_branch).map((item) => `${item.repository_root} → ${item.target_branch}`).join(interfaceSemicolon()) : '';
@@ -1420,7 +1421,7 @@ function messageChoiceSending(roomId, seq) {
 }
 async function submitMessageChoice(event, choice) {
   const snapshot = state.snapshot; const room = state.selected;
-  if (!room || snapshot?.room.id !== room || !state.connected || state.busy || state.managementBusy || state.pending
+  if (!room || snapshot?.room.id !== room || !state.connected || state.busy || state.managementBusy || state.pending || staleRoomShown()
       || !activeEntry(snapshot.room) || messageChoiceSending(room, event.seq) || typeof choice?.label !== 'string') return;
   const text = choice.label.trim(); if (!text || !checkUserText(text)) return;
   const asker = (snapshot.members || []).some((member) => (member.id || member.provider) === event.sender) ? event.sender : 'all';
@@ -4060,7 +4061,7 @@ function parkIntervenedRequest(id) {
 }
 function forgetDeletedRoom(id) {
   if (!uuidPattern.test(id)) return;
-  state.deletedRooms.add(id); roomHistories.delete(id);
+  state.deletedRooms.add(id); roomHistories.delete(id); rememberedSnapshots.delete(id);
   if (roomFromLocation() === id) rememberRoomLocation();
   if (state.actionError?.roomId === id) clearActionError();
   if (state.pending?.roomId === id) { state.pending.intervened = true; settleIntervenedRequest(state.pending, 'unknown'); }
@@ -4734,7 +4735,7 @@ function capturePendingIntent(request, snapshot = state.snapshot) {
   return { ...request, sourceSeq: Number.isSafeInteger(source) && source >= 0 ? source : null };
 }
 async function submitNaturalContinuation(text, snapshot = state.snapshot) {
-  if (state.busy || state.managementBusy || state.pending || !state.connected || !state.selected
+  if (state.busy || state.managementBusy || state.pending || !state.connected || !state.selected || staleRoomShown()
       || snapshot?.room.id !== state.selected || !activeEntry(state.snapshot?.room) || typeof text !== 'string'
       || !text.trim() || !checkUserText(text)) return;
   const current = naturalContinuation(state.snapshot); const captured = naturalContinuation(snapshot);
@@ -4781,7 +4782,7 @@ function objectiveBudgetText(objective) {
 }
 async function submitNativeRecovery(snapshot, text = '') {
   if (naturalContinuation(state.snapshot)) { await submitNaturalContinuation(text || t("继续"), snapshot); return; }
-  if (!state.nativeProjectSupported || state.busy || state.managementBusy || state.pending || !state.connected
+  if (!state.nativeProjectSupported || state.busy || state.managementBusy || state.pending || !state.connected || staleRoomShown()
       || snapshot?.room.id !== state.selected || snapshot.room.mode !== 'native_project' || !activeEntry(state.snapshot?.room)
       || state.snapshot?.current_run?.can_recover_native !== true) return;
   const binding = runBinding(snapshot.current_run);
@@ -4793,7 +4794,7 @@ async function submitNativeRecovery(snapshot, text = '') {
   await submitPending();
 }
 function canReassessObjective(snapshot = state.snapshot) {
-  return state.executionPolicySupported && !state.busy && !state.managementBusy && !state.pending && state.connected
+  return state.executionPolicySupported && !state.busy && !state.managementBusy && !state.pending && state.connected && !staleRoomShown()
     && snapshot?.room.id === state.selected && activeEntry(snapshot.room) && !lifecycleBusy('rooms', snapshot.room)
     && snapshot.current_run?.can_reassess_objective === true && !!currentObjective(snapshot) && !!runBinding(snapshot.current_run);
 }
@@ -4809,7 +4810,7 @@ async function submitObjectiveAction(kind, snapshot = state.snapshot, text = '')
   if (naturalContinuation(state.snapshot) && ['restart', 'continue', 'answer', 'resume'].includes(kind)) {
     await submitNaturalContinuation(text || t("继续"), snapshot); return;
   }
-  if (!state.executionPolicySupported || state.busy || state.managementBusy || state.pending || !state.connected
+  if (!state.executionPolicySupported || state.busy || state.managementBusy || state.pending || !state.connected || staleRoomShown()
       || !state.selected || !activeEntry(state.snapshot?.room) || snapshot?.room.id !== state.selected) return;
   if (['objective', 'suggested', 'restart', 'native_handoff'].includes(kind) && (policySubmissionError() || runtimeSubmissionError())) { showNotice(policySubmissionError() || runtimeSubmissionError(), 'error'); return; }
   const objective = currentObjective(snapshot); let body;
@@ -5596,12 +5597,12 @@ function renderRoomMemberInvitation() {
     : currentObjective()?.status === 'complete' ? t("邀请后可继续补充，已有成果保留；不会重做已交付的工作。")
       : t("新伙伴可按需参考已有讨论与成果，接上当前协作；原伙伴继续。");
   const room = state.selected;
-  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), [room, candidates, state.connected, invitation?.can_invite, busy, request?.body.request_id]]);
+  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), [room, candidates, state.connected, invitation?.can_invite, busy, request?.body.request_id, staleRoomShown()]]);
   if (state.memberInvitationFingerprint !== fingerprint) {
     state.memberInvitationFingerprint = fingerprint;
     const options = candidates.map((candidate) => {
       const button = element('button', t("邀请 {p0}", { p0: candidate.name }), 'quiet-button'); button.type = 'button'; button.dataset.inviteMember = candidate.id;
-      button.disabled = !state.connected || invitation?.can_invite !== true || busy || !!request;
+      button.disabled = !state.connected || invitation?.can_invite !== true || busy || !!request || staleRoomShown();
       button.addEventListener('click', () => { if (state.selected === room) void inviteRoomMember(candidate.id); }); return button;
     });
     $('member-invitation-options').replaceChildren(...options);
@@ -5651,7 +5652,7 @@ async function submitMemberInvitation(request, { checkOnly = false } = {}) {
 }
 async function inviteRoomMember(provider) {
   const snapshot = state.snapshot, room = state.selected;
-  if (!room || !state.connected || !state.memberInvitationSupported || !state.hostOutboxSupported
+  if (!room || !state.connected || !state.memberInvitationSupported || !state.hostOutboxSupported || staleRoomShown()
       || snapshot?.member_invitation?.can_invite !== true || state.memberInvitations.has(room)
       || !roomInvitationCandidates().some((candidate) => candidate.id === provider)) return;
   saveDraft();
@@ -6219,7 +6220,7 @@ async function prepareFork() {
 async function submitFork(text) {
   if (blockedParticipants().length) { showNotice(availabilityBlockMessage(), 'error'); return; }
   const source = state.forkSource;
-  if (state.managementBusy || !activeEntry(state.snapshot?.room) || !source || source.roomId !== state.selected || !forkBinding(state.snapshot)) return;
+  if (state.managementBusy || staleRoomShown() || !activeEntry(state.snapshot?.room) || !source || source.roomId !== state.selected || !forkBinding(state.snapshot)) return;
   state.pending = capturePendingIntent({ kind: 'fork', roomId: source.roomId,
     body: { text, target: state.target, request_id: crypto.randomUUID(), ...source.binding } });
   await submitPending();
@@ -6245,7 +6246,7 @@ async function submitRunAction(kind, { retry = false, text, workMode = state.wor
   const intentSnapshot = state.snapshot;
   if (kind === 'run' && (policySubmissionError() || runtimeSubmissionError())) { showNotice(policySubmissionError() || runtimeSubmissionError(), 'error'); return; }
   if (kind === 'run' && submissionAvailabilityBlocked()) { showNotice(submissionAvailabilityMessage(), 'error'); return; }
-  if (state.busy || state.managementBusy || state.pending || !state.connected || !state.selected || !activeEntry(state.snapshot?.room)) return;
+  if (state.busy || state.managementBusy || state.pending || !state.connected || !state.selected || !activeEntry(state.snapshot?.room) || staleRoomShown()) return;
   const run = state.snapshot?.current_run;
   const binding = runBinding(run);
   const allowed = kind === 'accept' ? run?.can_accept : retry ? run?.can_retry : run?.can_continue;
@@ -6730,13 +6731,13 @@ function renderWorkIndicator(snapshot) {
     const label = t("{p0} 的一条命令已运行 {p1}", { p0: displayName(longTool.job.provider), p1: livenessMinutes(longTool.elapsed) });
     if (toolLine.textContent !== label) toolLine.textContent = label;
     interrupt.dataset.job = longTool.job.id; interrupt.dataset.room = snapshot.room.id;
-    interrupt.disabled = state.interruptingTool === longTool.job.id;
+    interrupt.disabled = state.interruptingTool === longTool.job.id || staleRoomShown();
   }
 }
 const INTERRUPTIBLE_TOOL_SECONDS = 120;
 async function interruptTool() {
   const button = $('interrupt-tool'); const jobId = button.dataset.job; const roomId = button.dataset.room;
-  if (!jobId || !roomId || state.interruptingTool) return;
+  if (!jobId || !roomId || state.interruptingTool || staleRoomShown()) return;
   state.interruptingTool = jobId; button.disabled = true;
   try {
     const result = await api(`${roomPath(roomId)}/interrupt-tool`, 'POST', { job_id: jobId });
@@ -6755,8 +6756,11 @@ function renderControls() {
   const room = state.snapshot?.room;
   const objective = currentObjective();
   const loading = !!state.selected && !room;
+  // A remembered state shown while the room's own read is on its way: readable, but nothing may act on it.
+  const stale = staleRoomShown();
   const inactive = !!room && !activeEntry(room);
-  const blocked = state.busy || !!state.pending || state.managementBusy;
+  const requestHeld = state.busy || !!state.pending || state.managementBusy;
+  const blocked = requestHeld || stale;
   const title = room ? roomDisplayTitle(room) : (loading ? roomTitle(state.rooms.find((entry) => entry.id === state.selected)) : t("新任务"));
   const headerGoal = typeof (objective?.original_goal ?? room?.goal) === 'string' ? (objective?.original_goal ?? room.goal).trim().replace(/\s+/g, ' ') : '';
   const headerSentence = headerGoal.split(/[。！？\n]/u)[0] || headerGoal;
@@ -6766,12 +6770,14 @@ function renderControls() {
   const displayedWorkMode = actualWorkMode();
   const workModeCaption = displayedWorkMode === 'plan' ? t("先聊方案") : displayedWorkMode === 'build' ? t("直接动手") : t("历史方式");
   $('room-subtitle').textContent = loading ? t("正在读取已保存的记录，不会重新启动模型。") : (room ? t("{p0}{p1} · {p2}创建 · {p3}", { p0: runCaption, p1: workModeCaption, p2: timeLabel(room.created_at, true), p3: state.snapshot?.collaboration?.mode === 'team' ? t("分工、讨论与交付都在这里") : state.snapshot?.members.length === 1 ? t("单伙伴任务；打开只读取，不会重跑") : t("历史记录；打开只读取，不会重跑") }) : t("选工具，写下要做的事。"));
+  $('room-refreshing').hidden = !stale;
+  if (stale) { $('room-refreshing').textContent = t("正在更新…"); $('room-refreshing').title = t("先显示上次看到的内容，读到最新状态后自动替换，在此之前暂不能操作。"); }
   $('room-status').hidden = !room;
   $('room-lifecycle-menu').hidden = !room;
   $('room-more').hidden = !room;
   const lifecycleFingerprint = JSON.stringify([window.BeanestI18n.getLocale(), [room?.id, lifecycleState(room), room?.status, room?.lifecycle_can_change, room?.lifecycle_blocked_reason, state.managementBusy, state.busy, !!state.pending,
     state.roomLifecycleSupported, state.lifecycleOperations.get(room?.id), state.connected, state.executionPolicySupported, state.snapshot?.current_run?.can_reassess_objective, runBinding(state.snapshot?.current_run), objective?.id,
-    state.snapshot?.jobs.map((job) => [job.id, job.status])]]);
+    state.snapshot?.jobs.map((job) => [job.id, job.status]), stale]]);
   if ($('room-lifecycle-actions').dataset.fingerprint !== lifecycleFingerprint) {
     $('room-lifecycle-actions').dataset.fingerprint = lifecycleFingerprint;
     const actions = room ? lifecycleActions('rooms', room) : null;
@@ -6780,6 +6786,7 @@ function renderControls() {
       reassess.title = t("沿用原目标与权限，重新核对完成情况；不重放旧调用或代你接受。");
       reassess.addEventListener('click', () => void submitObjectiveReassessment(state.snapshot)); actions.append(reassess);
     }
+    if (actions && stale) for (const node of descendantsOf(actions)) if (node.tagName === 'BUTTON') node.disabled = true;
     $('room-lifecycle-actions').replaceChildren(...(actions ? [actions] : []));
   }
   $('room-lifecycle-note').hidden = !inactive;
@@ -6824,10 +6831,10 @@ function renderControls() {
   if (objective && !inactive) $('room-status').textContent = objective.status === 'complete' && Number.isFinite(currentRun?.accepted_at) ? t("你已确认完成") : objectiveLabel(objective);
   if (!inactive && idleReadOnlyDiscussion()) $('room-status').textContent = readOnlyLabel();
   $('room-status').className = `status-badge ${statusClass(room?.status)}`;
-  $('new-room').disabled = blocked && !canDetachPendingRequest();
+  $('new-room').disabled = requestHeld && !canDetachPendingRequest();
   $('refresh').disabled = state.busy || state.refreshing;
   $('cancel-room').hidden = !roomNeedsStop(state.snapshot);
-  $('cancel-room').disabled = !room || inactive || !state.connected || state.stopRequests.has(room.id);
+  $('cancel-room').disabled = !room || inactive || !state.connected || state.stopRequests.has(room.id) || stale;
   // A stop the host resumes by itself (a quota wait, an automatic continue) can be held too.
   const resumesItself = ['auto', 'quota_wait'].includes(state.snapshot ? stopKind(state.snapshot, objective?.stop_reason) : null);
   $('pause-objective').hidden = !objective || inactive || !(['running', 'checkpoint', 'paused'].includes(objective.status) || resumesItself)
@@ -7008,12 +7015,31 @@ function renderControls() {
   renderNowCard();
 }
 
-function applySnapshot(snapshot) {
+// The last state each recently opened room showed. Switching back draws it at once while the
+// room's own read is on its way; until that read replaces it, it is only a picture (see staleRoomShown).
+const REMEMBERED_ROOMS = 6;
+const rememberedSnapshots = new Map();
+function rememberSnapshot(snapshot) {
+  rememberedSnapshots.delete(snapshot.room.id); rememberedSnapshots.set(snapshot.room.id, snapshot);
+  while (rememberedSnapshots.size > REMEMBERED_ROOMS) rememberedSnapshots.delete(rememberedSnapshots.keys().next().value);
+}
+function rememberedSnapshot(id) {
+  const snapshot = rememberedSnapshots.get(id);
+  if (!snapshot || state.deletedRooms.has(id)) return null;
+  // A paged room's timeline is whatever this window already read of it, which may be more than it showed then.
+  return pagedRoom(snapshot) && roomHistories.has(id) ? { ...snapshot, events: [...historyFor(id).events.values()].sort((a, b) => a.seq - b.seq) } : snapshot;
+}
+function staleRoomShown() {
+  return !!state.staleRoom && state.staleRoom === state.selected && state.snapshot?.room.id === state.staleRoom;
+}
+
+function applySnapshot(snapshot, { stale = false } = {}) {
   if (state.deletedRooms.has(snapshot?.room?.id)) return;
   if (!snapshot?.room || !uuidPattern.test(snapshot.room.id) || !Array.isArray(snapshot.events) || !Array.isArray(snapshot.members) || !Array.isArray(snapshot.jobs)) {
     throw new RequestError(t("本地服务返回的任务记录不完整。"), { uncertain: state.busy });
   }
-  if (snapshot.room.id === state.snapshot?.room.id) {
+  // A remembered state never holds back the read that replaces it.
+  if (snapshot.room.id === state.snapshot?.room.id && !staleRoomShown()) {
     const maxSeq = (events) => events.reduce((value, event) => Math.max(value, Number.isSafeInteger(event.seq) ? event.seq : 0), 0);
     if ((pagedRoom(snapshot) ? snapshot.through_seq : maxSeq(snapshot.events)) < (pagedRoom(state.snapshot) ? state.snapshot.through_seq : maxSeq(state.snapshot.events))) return;
   }
@@ -7021,6 +7047,8 @@ function applySnapshot(snapshot) {
     state.workMode = ['plan', 'build'].includes(snapshot.current_run?.work_mode) ? snapshot.current_run.work_mode : 'build';
   }
   state.snapshot = snapshot;
+  state.staleRoom = stale ? snapshot.room.id : null;
+  if (!stale) rememberSnapshot(snapshot);
   if (state.selected === snapshot.room.id) rememberRoomLocation(snapshot.room.id);
   const runtimeScope = `${snapshot.room.id}:${snapshot.current_run?.id || ''}`;
   const configuration = naturalRuntimeConfiguration(snapshot);
@@ -7049,12 +7077,14 @@ function applySnapshot(snapshot) {
   const outcomeState = terminalTeamState(snapshot) || (snapshot.collaboration?.mode === 'team' ? snapshot.collaboration.outcome?.state : null);
   if (Object.hasOwn(outcomeLabels, outcomeState)) listedRoom.outcome_state = outcomeState;
   const index = state.rooms.findIndex((room) => room.id === snapshot.room.id);
+  // The list's own row is newer than a remembered state.
   if (index === -1) state.rooms.push(listedRoom);
-  else state.rooms[index] = listedRoom;
+  else if (!stale) state.rooms[index] = listedRoom;
   renderRooms();
   renderMembers(snapshot);
   renderEvents(snapshot);
   renderControls();
+  if (stale) return;
   void refreshRoomMedia();
   void refreshCodeStatus();
 }
@@ -7076,6 +7106,7 @@ async function selectRoom(id, { restoringLocation = false } = {}) {
   state.selected = id;
   state.forkSource = null;
   state.snapshot = null;
+  state.staleRoom = null;
   await loadComposerDraft(id);
   if (state.selected !== id || epoch !== state.epoch) return;
   const draft = state.drafts.get(id);
@@ -7089,11 +7120,15 @@ async function selectRoom(id, { restoringLocation = false } = {}) {
   state.targetExplicit = draft?.targetExplicit ?? true;
   state.workMode = draft?.workMode || 'build';
   $('empty-room').hidden = true;
-  $('events').replaceChildren(element('li', t("正在读取已保存的对话…"), 'detail-caption'));
-  state.renderedRoom = `loading:${id}`;
-  state.eventNodes.clear();
-  renderProgressRecords(null, true);
-  renderRooms(); renderMembers(null); renderControls();
+  const remembered = rememberedSnapshot(id);
+  if (remembered) applySnapshot(remembered, { stale: true });
+  else {
+    $('events').replaceChildren(element('li', t("正在读取已保存的对话…"), 'detail-caption'));
+    state.renderedRoom = `loading:${id}`;
+    state.eventNodes.clear();
+    renderProgressRecords(null, true);
+    renderRooms(); renderMembers(null); renderControls();
+  }
   try {
     const snapshot = await readRoomSnapshot(id);
     if (epoch !== state.epoch || state.selected !== id) return;
@@ -7180,6 +7215,7 @@ async function refresh({ initial = false, restoreSelection = false } = {}) {
     setConnection(status.status === 'fulfilled' || list.status === 'fulfilled');
     if (list.status === 'fulfilled' && Array.isArray(list.value.rooms)) {
       state.rooms = list.value.rooms.map((room) => ({ ...room, ...(typeof room?.goal_preview === 'string' ? { goal: room.goal_preview } : {}) })).filter((room) => room && uuidPattern.test(room.id) && !state.deletedRooms.has(room.id));
+      for (const id of [...rememberedSnapshots.keys()]) if (!state.rooms.some((room) => room.id === id)) rememberedSnapshots.delete(id);
       acceptLifecycleOperations(list.value.lifecycle_operations);
       for (const room of state.rooms) acceptLifecycleOperation(room.lifecycle_operation);
       receiptRefresh = refreshMessageReceipts();
