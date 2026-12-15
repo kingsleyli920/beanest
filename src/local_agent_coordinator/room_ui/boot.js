@@ -65,7 +65,7 @@ $('task-mode').addEventListener('change', () => {
 });
 $('composer').addEventListener('submit', (event) => {
   event.preventDefault();
-  if (state.busy || state.pending || composingMessage || event.isComposing) return;
+  if (state.busy || state.pending || composingMessage || event.isComposing || staleRoomShown()) return;
   if (recipientProblem()) { showActionError(recipientProblem()); return; }
   if (!checkUserText($('message').value)) return;
   if (naturalContinuation()) {
@@ -117,7 +117,7 @@ $('composer').addEventListener('submit', (event) => {
 });
 
 $('cancel-room').addEventListener('click', () => {
-  if (!state.selected || !activeEntry(state.snapshot?.room)) return;
+  if (!state.selected || !activeEntry(state.snapshot?.room) || staleRoomShown()) return;
   void stopRoomIndependently(state.selected);
 });
 $('pause-objective').addEventListener('click', () => void submitObjectiveAction(currentObjective()?.status === 'paused' ? 'resume' : 'pause'));

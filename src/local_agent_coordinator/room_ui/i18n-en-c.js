@@ -225,6 +225,8 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "直接动手": "Build now",
   "历史方式": "Legacy mode",
   "正在读取已保存的记录，不会重新启动模型。": "Reading saved records without restarting the model.",
+  "正在更新…": "Updating…",
+  "先显示上次看到的内容，读到最新状态后自动替换，在此之前暂不能操作。": "Showing what you saw last time. It is replaced once the latest state is read; until then nothing here can be changed.",
   "{p0}{p1} · {p2}创建 · {p3}": "{p0}{p1} · Created {p2} · {p3}",
   "分工、讨论与交付都在这里": "Assignments, discussion, and deliveries in one place",
   "单伙伴任务；打开只读取，不会重跑": "Single-partner task; opening only reads records and does not rerun it",

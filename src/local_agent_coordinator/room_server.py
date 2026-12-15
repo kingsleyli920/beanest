@@ -35,6 +35,15 @@ AVAILABILITY_RECHECK_ROUTE = re.compile(r"/api/partners/([a-z][a-z0-9_-]{0,31})/
 ACCOUNT_REFRESH_ROUTE = re.compile(r"/api/partners/([a-z][a-z0-9_-]{0,31})/account/refresh")
 LIFECYCLE_ROUTE = re.compile(rf"/api/(projects|rooms|partners)/({TASK_ID}|[a-z][a-z0-9_-]{{0,31}})/lifecycle")
 PROJECT_NAME_ROUTE = re.compile(rf"/api/projects/({TASK_ID})/name")
+# Every request but a GET may have acted, so the next display read of any room
+# computes afresh (RoomService.display_changed), except these, which the window
+# sends by itself. Neither of these changes anything a room shows: a media access
+# link, a check that a message arrived.
+DISPLAY_NEUTRAL_ROUTE = re.compile(rf"/api/rooms/{TASK_ID}/(?:media/[0-9a-f]{{64}}/access|messages/receipt)")
+# Nor does the window's own availability refresh, every minute; it reads partners'
+# accounts again, which a kept display read cannot see. Each answers once more with
+# what it had and is computed again on a thread (RoomService.display_expired).
+AVAILABILITY_REFRESH_ROUTE = "/api/availability/refresh"
 ERROR_STATUS = {
     "invalid_native_change_workspace":400, "invalid_native_change_path":400,
     "native_change_not_found":404, "native_change_path_refused":403,
@@ -319,6 +328,8 @@ class _RoomHandler(_Handler):
                 if submission.get("ack"):
                     return submission["ack"]
             acts = self.command != "GET" and hasattr(self.server.service, "display_changed")
+            ages = acts and canonical == AVAILABILITY_REFRESH_ROUTE and hasattr(self.server.service, "display_expired")
+            acts = acts and not ages and DISPLAY_NEUTRAL_ROUTE.fullmatch(canonical) is None
             if acts:
                 # Whatever a request changes, the next read of any room shows it.
                 self.server.service.display_changed()
@@ -327,6 +338,8 @@ class _RoomHandler(_Handler):
             finally:
                 if acts:
                     self.server.service.display_changed()
+                elif ages:
+                    self.server.service.display_expired()
                 if submission:
                     self.server.service.finish_outbox_submission(submission)
             # Directory responses use a list; runtime catalogs are keyed by

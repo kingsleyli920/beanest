@@ -112,6 +112,37 @@ class RoomPagingHTTPTests(unittest.TestCase):
             self.assertEqual(self.request("GET", f"/api/rooms/{room}/state")[0], 200)
             self.assertEqual(len(projections), 2)
 
+    def test_the_desktop_wake_check_and_other_reads_keep_what_was_read(self):
+        # Catches: a read dropping every kept display read, above all the one
+        # request the desktop sends with the MCP token, a GET of /api/mcp/status
+        # every 15 s. On the service whose list stalled (2026-12-14) it was the
+        # only MCP request: partners' calls record into the service directly.
+        from unittest.mock import patch
+        room, _ = self.create()
+        self.assertTrue(self.started.wait(3))
+        projections = []
+        snapshot = self.service._snapshot
+        def counted(*args, **kwargs):
+            projections.append(1)
+            return snapshot(*args, **kwargs)
+        self.service._snapshot = counted
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            with patch("local_agent_coordinator.room_service._DISPLAY_REUSE_MIN_COST", 0):
+                self.assertEqual(self.request("GET", f"/api/rooms/{room}/state")[0], 200)
+                connection.request("GET", "/api/mcp/status", headers={
+                    "X-LAC-Token": self.server.mcp_token, "X-LAC-Instance": self.server.instance_id})
+                response = connection.getresponse()
+                self.assertEqual((response.status, json.loads(response.read())["instance_id"]),
+                                 (200, self.server.instance_id))
+                for path in ("/api/status", "/api/rooms", "/api/partners", f"/api/rooms/{room}"):
+                    self.assertEqual(self.request("GET", path)[0], 200)
+                self.assertEqual(self.request("GET", f"/api/rooms/{room}/state")[0], 200)
+        finally:
+            connection.close()
+        # The state once, and the room's own full read, which is never kept.
+        self.assertEqual(len(projections), 2)
+
     def test_one_mib_raw_utf8_reaches_worker_once_and_exact_readers_and_small_cancel(self):
         code, status, _ = self.request("GET", "/api/status")
         self.assertEqual(code, 200)

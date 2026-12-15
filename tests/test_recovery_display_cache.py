@@ -479,17 +479,25 @@ class SlowDisplayReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_reused_state_read_expires(self):
         # Catches: a reused answer that never expires, hiding what no event
         # records (a partner's quota coming back, a file edited in a tree).
+        # The expired read answers with what it had; the state is computed
+        # again on a thread, and that is what the next read shows.
         room_id = await self.stopped_room()
         self.count_projections()
         with patch("local_agent_coordinator.room_service._DISPLAY_REUSE_MIN_COST", 0):
-            await self.service.read_room_state(room_id)
+            first = await self.service.read_room_state(room_id)
             key = ("state", room_id)
             version, expires, value = self.service._display_reads[key]
             self.assertGreaterEqual(expires - time.monotonic(), 9)
             self.assertLessEqual(expires - time.monotonic(), 30)
             self.service._display_reads[key] = (version, time.monotonic() - 1, value)
-            await self.service.read_room_state(room_id)
+            self.assertEqual(await self.service.read_room_state(room_id), first)
+            for _ in range(200):
+                if not self.service._display_flights:
+                    break
+                await asyncio.sleep(0.05)
             self.assertEqual(self.projections, 2)
+            self.assertIsNot(self.service._display_reads[key][2], value)
+            self.assertGreaterEqual(self.service._display_reads[key][1] - time.monotonic(), 9)
 
     async def test_the_room_list_reuses_a_slow_room_too(self):
         # Catches: the list, polled with the state, projecting every long room again.

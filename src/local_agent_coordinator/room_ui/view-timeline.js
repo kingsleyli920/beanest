@@ -75,7 +75,7 @@ function renderProgressPane() {
   const stLabel = cancelled ? t("已取消") : progressToneLabels.st;
   const earlier = earlierRunProgress(snapshot);
   const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), snapshot.room.id, tasks, objective?.stage, objective?.status, canAnswer,
-    state.taskWithdrawalSupported, state.taskAnswerSupported, state.taskAnswerOptionsSupported, state.taskAnswer, lifecycleState(snapshot.room), snapshot.current_run?.id, state.connected,
+    state.taskWithdrawalSupported, state.taskAnswerSupported, state.taskAnswerOptionsSupported, state.taskAnswer, lifecycleState(snapshot.room), snapshot.current_run?.id, state.connected, staleRoomShown(),
     snapshot.team?.phase, summary, resumes, cancelled, snapshot.members.map((member) => [member.id, member.name, member.avatar]),
     earlier && [earlier.key, earlier.state, earlier.tasks.length]]);
   if (pane.dataset.fingerprint === fingerprint) return;
@@ -157,7 +157,9 @@ function taskAnswerControl(snapshot, task) {
   // What is being approved is the partner's own request, so it is shown in full (folded when long), not
   // summarised. With a short question of its own, those words are its background, under "技术细节".
   if (permission && asked && !question) box.append(foldableText(t("伙伴的原话：{p0}", { p0: asked }), 'task-answer-ask', `${task.id}:asked`));
-  const busy = state.taskAnswer?.taskId === task.id && state.taskAnswer.busy === true;
+  const answering = state.taskAnswer?.taskId === task.id && state.taskAnswer.busy === true;
+  // A remembered state waiting for the room's own read is not answered from; typing an answer is fine.
+  const busy = answering || staleRoomShown();
   const roomId = snapshot.room.id; const runId = snapshot.current_run.id;
   const input = element('input'); input.type = 'text'; input.maxLength = 2000; input.dataset.answerTaskInput = task.id;
   // One click answers: the option goes as it is, with whatever the user has typed so far.
@@ -173,7 +175,7 @@ function taskAnswerControl(snapshot, task) {
   }
   input.placeholder = options.length ? t("想补充的话（可不填），或不选上面的，直接写你的决定") : permission ? t("想补充的话（可不填）") : t("写下你的决定");
   input.setAttribute('aria-label', t("答复「{p0}」", { p0: taskDisplayTitle(task.title) }));
-  input.value = state.taskAnswerDrafts?.[task.id] || ''; input.disabled = busy || !state.connected;
+  input.value = state.taskAnswerDrafts?.[task.id] || ''; input.disabled = answering || !state.connected;
   input.addEventListener('input', () => { state.taskAnswerDrafts = { ...(state.taskAnswerDrafts || {}), [task.id]: input.value }; });
   const button = element('button', permission && !options.length ? t("同意") : t("回复"), 'btn sm primary task-answer-submit'); button.type = 'button';
   button.dataset.answerTask = task.id; button.disabled = busy || !state.connected;
@@ -188,7 +190,7 @@ function taskAnswerControl(snapshot, task) {
 }
 // option: the label of the option the user clicked. A service from before options gets it as their words.
 async function submitTaskAnswer(roomId, runId, task, permission, typed, option = null) {
-  if (state.taskAnswer?.busy) return;
+  if (state.taskAnswer?.busy || staleRoomShown()) return;
   let text = (typed || '').trim() || (permission && option === null ? t("同意，按原计划做。") : '');
   if (option !== null && !state.taskAnswerOptionsSupported) { text = [option, text].filter(Boolean).join('\n\n'); option = null; }
   if (!text && option === null) { state.taskAnswer = { taskId: task.id, busy: false, error: t("先写下你的决定。") }; $('progress-pane').dataset.fingerprint = ''; renderProgressPane(); return; }
@@ -217,14 +219,14 @@ function taskWithdrawControl(snapshot, task) {
   const button = element('button', t("撤掉"), 'quiet-button task-withdraw'); button.type = 'button';
   button.dataset.withdrawTask = task.id;
   button.setAttribute('aria-label', t("撤掉「{p0}」", { p0: taskDisplayTitle(task.title) }));
-  button.disabled = Boolean(reason) || !state.connected || Boolean(state.taskWithdraw);
+  button.disabled = Boolean(reason) || !state.connected || Boolean(state.taskWithdraw) || staleRoomShown();
   if (reason) button.title = reason;
   const roomId = snapshot.room.id; const runId = snapshot.current_run.id;
   button.addEventListener('click', () => openTaskWithdraw(roomId, runId, task, button));
   return reason ? [button, element('small', reason, 'task-withdraw-note')] : [button];
 }
 function openTaskWithdraw(roomId, runId, task, trigger) {
-  if (state.taskWithdraw) return;
+  if (state.taskWithdraw || staleRoomShown()) return;
   state.taskWithdraw = { roomId, runId, taskId: task.id, title: task.title, dependents: null, busy: false, error: '', trigger };
   $('task-withdraw-confirm').hidden = false; syncModalInert();
   renderTaskWithdraw(); $('task-withdraw-cancel').focus({ preventScroll: true });
@@ -524,7 +526,7 @@ function messageChoiceCard(event, choices, readOnly) {
     const chosen = answer?.label === choice.label;
     const button = element('button', choice.label, `message-choice${chosen ? ' chosen' : ''}`);
     button.type = 'button'; button.dataset.choiceId = String(choice.id ?? '');
-    button.disabled = !!answer || readOnly;
+    button.disabled = !!answer || readOnly || staleRoomShown();
     if (chosen) button.setAttribute('aria-pressed', 'true');
     if (!answer && !readOnly) button.addEventListener('click', () => void submitMessageChoice(event, choice));
     options.append(button);
@@ -750,7 +752,8 @@ function renderEvents(snapshot, { preservePosition = false } = {}) {
     const marked = checked.kind === 'message' && split.has(checked.sender) && !Number.isInteger(checked.parallel_session)
       ? { ...checked, main_session: true } : checked;
     const event = choiceAnswers.has(marked.seq) ? { ...marked, choice_answer: choiceAnswers.get(marked.seq) } : marked;
-    const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), event]);
+    // A question's option buttons wait while a remembered state is shown, so they redraw when it is replaced.
+    const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), event, Array.isArray(event.choices) && staleRoomShown()]);
     const existing = state.eventNodes.get(event.seq);
     if (existing?.fingerprint === fingerprint) continue;
     const node = eventNode(event, snapshot.jobs || []);

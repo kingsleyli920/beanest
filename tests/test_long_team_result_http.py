@@ -187,7 +187,10 @@ class LongTeamResultHTTPTests(unittest.TestCase):
             created = self.create()
             failed = self.settled(created["room"]["id"])
         self.assertEqual(failed["team"]["stop_reason"], "invalid_text", failed["team"])
-        self.assertEqual([job["error"] for job in failed["jobs"] if job["status"] == "failed"], ["invalid_text", "invalid_text"])
+        # A third call still running when the team stops is interrupted; whether one is, is timing.
+        errors = sorted(job["error"] for job in failed["jobs"] if job["status"] == "failed")
+        self.assertEqual([error for error in errors if error != "invoke_interrupted"], ["invalid_text", "invalid_text"])
+        self.assertLessEqual(errors.count("invoke_interrupted"), 1, errors)
         room_id, current = failed["room"]["id"], failed["current_run"]
         body = {"text": "继续", "target": "all", "request_id": str(uuid4()), "intent": "continue",
                 "binding": {"run_id": current["id"], "revision": current["revision"], "digest": current["digest"]}}
