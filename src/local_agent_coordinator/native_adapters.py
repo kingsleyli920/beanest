@@ -1703,7 +1703,11 @@ class _Stream:
         result['events'] = [e for e in result['events'] if e['type'] != 'tool_observed'] + self.events
         actual = result.get('session_id')
         if self.terminal_count != 1:
-            self.failure = self.failure or 'protocol_turn_incomplete'
+            # A CLI that refuses the call before its turn begins (Codex over its input limit says
+            # thread.started and exits 1) had no turn to cut short: it exited with an error. Told
+            # apart, the room sets back that one task instead of doubting the session and stopping.
+            refused = bool(exit_code) and self.terminal_count == 0 and not self.tools and len(self.final_lines) <= 1
+            self.failure = self.failure or ('cli_nonzero_exit' if refused else 'protocol_turn_incomplete')
         if result['status'] == 'completed' and set(self.tools) - self.finished_tools:
             self.failure = self.failure or 'native_tool_result_missing'
         if actual is None or expected_session is not None and actual != expected_session:
@@ -1845,6 +1849,7 @@ class _Launched:
         self.call, self.cli, self.runner, self.popen = call, cli, runner, popen
         self.pid = cli['pid']
         self.returncode = self.ended = None
+        self.said = None  # The end of the CLI's stderr, kept by the runner when it exited non-zero.
         self.known = False
         self.runner_gone = False
 
@@ -1854,6 +1859,7 @@ class _Launched:
             record = _read_record(self.call.directory / 'exit.json')
             if record is not None and (record.get('returncode') is None or type(record.get('returncode')) is int):
                 self.known, self.returncode, self.ended = True, record.get('returncode'), record.get('ended')
+                self.said = record['said'] if isinstance(record.get('said'), str) and record['said'] else None
         if self.popen is not None and self.popen.poll() is not None:
             self.runner_gone = True
         return self.known
@@ -2198,6 +2204,9 @@ async def _follow(agent, call, launched, stream, *, permission, session_id, resp
         try:
             exit_code = await asyncio.wait_for(collect(), timeout=remaining)
             result = stream.result(exit_code, session_id)
+            if result.get('status') != 'completed' and launched.said and not result.get('provider_said'):
+                # The CLI's own words for why it gave up; the room shows them as that partner's message.
+                result['provider_said'] = launched.said
         except asyncio.TimeoutError:
             # An interrupted process may have acted before its next event was
             # flushed. Absence of a tool event cannot prove an effect-free turn.

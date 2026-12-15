@@ -45,6 +45,9 @@ POLL_SECONDS = 0.05
 AWAY_SECONDS = 3.0
 TRACK_EVERY_SECONDS = 2.0
 TERM_GRACE_SECONDS = 5.0
+# How much of the CLI's stderr a failed call's record keeps, and how large the file may grow.
+SAID_BYTES = 2000
+STDERR_BYTES = 8 * 1024 * 1024
 
 
 def _write(directory, name, value):
@@ -64,6 +67,26 @@ def _save(directory, name, value):
         return True
     except OSError:
         return False
+
+
+def _said(directory):
+    """The end of what the CLI wrote to stderr, or '' (nothing written, or the file is gone)."""
+    try:
+        with open(os.path.join(directory, 'stderr'), 'rb') as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - SAID_BYTES))
+            return stream.read().decode('utf-8', 'replace').strip()
+    except OSError:
+        return ''
+
+
+def _bound_stderr(directory):
+    """A CLI that logs to stderr for hours must not fill the disk: past the limit the file starts over."""
+    path = os.path.join(directory, 'stderr')
+    try:
+        if os.stat(path).st_size > STDERR_BYTES:
+            os.truncate(path, 0)
+    except OSError:
+        pass
 
 
 def _table():
@@ -135,9 +158,13 @@ def main(argv):
     os.unlink(os.path.join(directory, 'stdin'))
     output = os.open(os.path.join(directory, 'output'),
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    # What the CLI says when it refuses a call ("Input exceeds the maximum length") goes to stderr only.
+    # Thrown away, a real room's calls ended in seconds for hours with nothing to say why.
+    errors = os.open(os.path.join(directory, 'stderr'),
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
         # restore_signals: the SIGPIPE Python ignores here is the default again in the CLI.
-        child = subprocess.Popen(command, stdin=stdin, stdout=output, stderr=subprocess.DEVNULL,
+        child = subprocess.Popen(command, stdin=stdin, stdout=output, stderr=errors,
                                  start_new_session=True, close_fds=True, restore_signals=True)
     except OSError:
         table = _table()
@@ -148,6 +175,7 @@ def main(argv):
     finally:
         os.close(stdin)
         os.close(output)
+        os.close(errors)
     finished, status = threading.Event(), {}
 
     def wait():
@@ -201,6 +229,7 @@ def _follow(directory, deadline, unclaimed, child, finished, status, terminate, 
             ended = 'unclaimed'
         if ended is not None:
             break
+        _bound_stderr(directory)
         if now - changed_at >= AWAY_SECONDS and (tracked_at is None or now - tracked_at >= TRACK_EVERY_SECONDS):
             tracked_at = now
             if _track(child.pid, owned, _table()):
@@ -209,7 +238,8 @@ def _follow(directory, deadline, unclaimed, child, finished, status, terminate, 
         _track(child.pid, owned, _table())
         _save(directory, 'owned.json', {'version': VERSION, 'processes': owned})
         _end(child.pid, owned, finished)
-    _save(directory, 'exit.json', {'version': VERSION, 'returncode': status['code'], 'ended': ended})
+    _save(directory, 'exit.json', {'version': VERSION, 'returncode': status['code'], 'ended': ended,
+                                   **({'said': said} if status['code'] and (said := _said(directory)) else {})})
     return 0
 
 
