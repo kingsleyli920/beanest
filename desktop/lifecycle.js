@@ -44,4 +44,33 @@ async function stopOwnedChild(child, graceMs = 20000) {
   };
 }
 
-module.exports = { parseServerUrl, stopOwnedChild };
+// One install's first launch showed "cannot start" while a second launch seconds later worked,
+// and nothing recorded why. A failed start is recorded, cleaned up and tried once more before
+// the user is told.
+async function startWithRetry(start, afterFailure, { attempts = 2, pauseMs = 2000, sleep } = {}) {
+  const wait = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  let last;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await start();
+    } catch (error) {
+      last = error;
+      await afterFailure(error, attempt);
+      if (attempt < attempts) await wait(pauseMs);
+    }
+  }
+  throw last;
+}
+
+// What a failed start leaves for whoever looks into it: when, which try, why, and the end of
+// what the server wrote to stderr. One JSON object per line.
+function startupFailureRecord(error, attempt, now) {
+  const text = (value) => (typeof value === 'string' ? value.slice(-2000) : '');
+  return `${JSON.stringify({
+    at: new Date(now).toISOString(), attempt, reason: text(error && error.message),
+    exit_code: error && Number.isInteger(error.exitCode) ? error.exitCode : null,
+    server_said: text(error && error.serverOutput),
+  })}\n`;
+}
+
+module.exports = { parseServerUrl, stopOwnedChild, startWithRetry, startupFailureRecord };
