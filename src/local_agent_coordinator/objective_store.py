@@ -9,7 +9,7 @@ import hashlib
 import json
 from uuid import uuid4
 
-from .block_contract import USER_BLOCK_CAUSES
+from .block_contract import USER_BLOCK_CAUSES, decision_options
 from .execution_policy import normalized_policy, effective_policy, ExecutionPolicyError, calls_available, public_deadline, deadline_reached, task_settled
 from .parallel_sessions import partner_of
 from .room_contract import RoomError, checked_text
@@ -264,6 +264,11 @@ class ObjectiveStore:
                 and (not isinstance(proposal["next_goal"], str) or not proposal["next_goal"].strip())
                 or decision == "needs_user" and not isinstance(proposal["question"], str)):
             raise RoomError("invalid_objective_checkpoint")
+        # A question for the user may come with options; those out of shape are dropped, never the
+        # assessment. Without any, the proposal (and its digest) is what it was before options existed.
+        options = decision_options(command.get("options")) if decision == "needs_user" else []
+        if options:
+            proposal["options"] = options
         return proposal
 
     def propose(self, db, room_id, provider, command, *, with_tasks=False):
@@ -371,7 +376,8 @@ class ObjectiveStore:
                    (status, stop, json.dumps(checkpoint), objective["id"]))
         db.execute("UPDATE teams SET phase='ready_for_user' WHERE room_id=?", (room_id,))
         question = ({"question": proposal["question"], "question_binding": checkpoint["binding"],
-                     "proposal_digest": checkpoint["proposal_digest"]}
+                     "proposal_digest": checkpoint["proposal_digest"],
+                     **({"options": proposal["options"]} if proposal.get("options") else {})}
                     if decision == "needs_user" else {})
         self.store._event(db, room_id, "objective_checkpoint_finished", sender="system",
                           objective_id=objective["id"], decision=decision, review_kind=checkpoint["review_kind"], code=stop, **question)
@@ -389,7 +395,10 @@ class ObjectiveStore:
         # to the user. The other blocked tasks are not part of the question:
         # the host hands them back (resume_recoverable_block) while this waits.
         tasks = [task for task in tasks if task["block_cause"] in USER_BLOCK_CAUSES] or tasks
-        question = native_question if native_question is not None else "；".join(task["title"] + "：" + (task["blocked_reason"] or "需要补充决定") for task in tasks)
+        # Each task's own short question when it asked one; its background stays on its card.
+        question = native_question if native_question is not None else "；".join(
+            task["title"] + "：" + ((json.loads(task["block_ask_json"]) if "block_ask_json" in task.keys() and task["block_ask_json"]
+                                    else {}).get("question") or task["blocked_reason"] or "需要补充决定") for task in tasks)
         proposal = {"decision": "needs_user", "summary": "有任务明确提出阻塞，未继续派发。",
                     "next_goal": None, "scope_reference": objective["original_goal"], "scope": "current_goal",
                     "question": question}
@@ -415,6 +424,7 @@ class ObjectiveStore:
             step = {"origin": checkpoint.get("origin"), "decision": proposal["decision"], "summary": proposal["summary"],
                     "goal": proposal["next_goal"], "scope_reference": proposal["scope_reference"],
                     "scope": proposal["scope"], "question": proposal["question"],
+                    **({"options": proposal["options"]} if proposal.get("options") else {}),
                     "binding": checkpoint["binding"], "review_kind": checkpoint["review_kind"],
                     "can_start": (row["status"] == "awaiting_continue" and checkpoint["reviewed"]
                                   and calls_available(budget["remaining"])
@@ -448,6 +458,29 @@ class ObjectiveStore:
         return [member for member in self.store.partner_ids_in_transaction(db, room_id)
                 if member not in retired and self.store._partner_dispatch_reason(db, member) is None
                 and not db.execute("SELECT identity_uncertain FROM members WHERE room_id=? AND provider=?", (room_id, member)).fetchone()[0]]
+
+    def account_successors(self, db, room_id, provider, capability=None):
+        """The partners who carry on when this one's own account turns its calls away.
+
+        Another partner (its own parallel sessions share its account) whose
+        session is usable and who can do the work in question: free to work now,
+        or out of quota only, which comes back by waiting. Not one whose own
+        account refused it too, nor one that left for anything else.
+        """
+        row = self.current(db, room_id)
+        retired = json.loads(row["retired_json"]) if row else {}
+        found = []
+        for member in self.store.partner_ids_in_transaction(db, room_id):
+            entry = retired.get(member)
+            if (partner_of(member) == partner_of(provider)
+                    or entry is not None and entry.get("reason") not in {"agent_quota_exhausted", "subscription_limit_reached"}
+                    or self.store._partner_dispatch_reason(db, member) is not None
+                    or db.execute("SELECT identity_uncertain FROM members WHERE room_id=? AND provider=?",
+                                  (room_id, member)).fetchone()[0]
+                    or capability is not None and capability not in self.store.task_capabilities(member)):
+                continue
+            found.append(member)
+        return found
 
     def session_available(self, db, room_id, provider):
         """Whether this identity may be handed a call: a partner, or one of its parallel sessions.

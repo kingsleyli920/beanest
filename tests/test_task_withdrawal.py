@@ -293,6 +293,9 @@ class TaskWithdrawal(unittest.IsolatedAsyncioTestCase):
         async def failing(agent, context, cwd):
             if context["job"]["job_phase"] == "work":
                 (cwd / "main.py").write_text("VALUE = 2\n")
+                # The other partner may still be planning: fail this call alone, as the room's only call,
+                # so the host stops on its unknown outcome instead of confining it and retrying T1.
+                await native.only_call_running(self.service, context["job"]["id"])
                 self.fake.failure = {"status": "failed", "failure_code": "cli_nonzero_exit", "native_execution": {
                     "permission": "full_access", "tool_calls": 1, "tool_results": 1, "cleanup_confirmed": True,
                     "side_effects_possible": True, "exit_code": 1, "duration_seconds": 0.01}}
@@ -304,6 +307,8 @@ class TaskWithdrawal(unittest.IsolatedAsyncioTestCase):
         self.fake.failure = None
         stopped = await self.service.read_room(room_id)
         self.assertEqual(stopped["team"]["phase"], "unknown")
+        self.assertEqual([(job["kind"], job["status"]) for job in stopped["jobs"] if job["error"]], [("team_work", "unknown")],
+                         "T1's work call alone ended, its outcome unconfirmed")
         await self.refused("task_withdraw_unconfirmed", room_id, "T1")
         after = await self.service.read_room(room_id)
         self.assertEqual(self.task(after, "T1")["status"], self.task(stopped, "T1")["status"])

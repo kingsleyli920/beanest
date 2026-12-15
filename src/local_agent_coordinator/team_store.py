@@ -13,8 +13,8 @@ from uuid import uuid4
 from .runtime_settings import normalized_settings, RuntimeSettingsError, read_only, read_only_capabilities
 from .execution_policy import task_settled, WITHDRAWN, public_call_limit, calls_available, public_deadline, deadline_reached
 from .objective_store import ObjectiveStore
-from .block_contract import PARTNER_BLOCK_CAUSES, USER_BLOCK_CAUSES, BlockContractError, normalize_block_cause
-from .room_contract import COMMAND_FIELDS as _COMMAND_FIELDS, RoomError, checked_text
+from .block_contract import PARTNER_BLOCK_CAUSES, USER_BLOCK_CAUSES, BlockContractError, decision_ask, normalize_block_cause
+from .room_contract import COMMAND_FIELDS as _COMMAND_FIELDS, OPTIONAL_COMMAND_FIELDS, RoomError, checked_text
 
 
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
@@ -35,7 +35,7 @@ _OUTSIDE_WAIT_NOTE = ("Host: this task was waiting for a condition outside this 
 _REPLAN_CAUSES_SQL = "(" + ",".join("'" + cause + "'" for cause in sorted(PARTNER_BLOCK_CAUSES)) + ")"
 from .stop_policy import BY_HOST, KEEP_SCENE, OWN_RECOVERY, TASK_AUTO_ATTEMPTS, USER_STOPS, continues_automatically
 from .native_outcome import (CALL_DIED, CONFINED_CALL_LIMIT, CONFINED_CALL_PHASES, FORMAT_ERRORS, NATIVE_METADATA_ERROR,
-                             NATIVE_PREFLIGHT_FAILED, REPLY_MISTAKES)
+                             NATIVE_PREFLIGHT_FAILED, PARTNER_ACCOUNT_REFUSED, REPLY_MISTAKES)
 from . import parallel_sessions, roles, workload
 from .parallel_sessions import is_lane, partner_of
 from .native_workspace import MERGE_LABELS
@@ -235,7 +235,9 @@ class TeamStore:
             "team_runs": {"allocation_json": "TEXT"},
             "shared_tasks": {"assignment_epoch": "INTEGER NOT NULL DEFAULT 0", "ownership_grant_json": "TEXT",
                              "review_kind": "TEXT NOT NULL DEFAULT 'independent_review'", "inherited_from_run": "TEXT",
-                             "block_cause": "TEXT", "internal_replan_revision": "INTEGER"},
+                             "block_cause": "TEXT", "internal_replan_revision": "INTEGER",
+                             # What a block that waits for the user asks: {"question", "options"} (decision_ask).
+                             "block_ask_json": "TEXT"},
             "team_jobs": {"assignment_epoch": "INTEGER NOT NULL DEFAULT 0", "claim_grants_json": "TEXT",
                           "extension_grants_json": "TEXT"},
         }.items():
@@ -293,13 +295,15 @@ class TeamStore:
         return {member for member in self.store.member_ids_in_transaction(db, room_id)
                 if "image" in self.store.task_capabilities(member)}
 
-    def answer_blocked_task(self, db, room_id, run_id, task_id, text):
+    def answer_blocked_task(self, db, room_id, run_id, task_id, text, option=None):
         """The user answers one task that waits on their decision or permission; that task alone goes on.
 
         Without this the task waits until nothing else in the room can run,
         and only then is its question put to the user. The answer is the
         user's own, said in the app: it is recorded as their message and
-        handed to the task's owner when the task resumes.
+        handed to the task's owner when the task resumes. option is the label
+        of one of the options the task offers; its owner gets that option
+        whole, with the user's words if they wrote any.
         """
         team = self.team(db, room_id)
         if team is None or team["current_run_id"] != run_id:
@@ -312,16 +316,33 @@ class TeamStore:
         if (task["status"] != "blocked" or task["block_cause"] not in USER_BLOCK_CAUSES or team["phase"] in _TERMINAL
                 or objective is not None and objective["status"] not in {"running", "checkpoint"}):
             raise RoomError("task_answer_unavailable")
-        answer = ("The user answered what this task was waiting for, in the app. Their words: " + text)
+        ask = json.loads(task["block_ask_json"]) if task["block_ask_json"] else {}
+        chosen = None
+        if option is not None:
+            # The card the user clicked may be older than the task's question now.
+            chosen = next((item for item in ask.get("options") or () if item["label"] == option), None)
+            if chosen is None:
+                raise RoomError("task_answer_option_changed")
+        text = text.strip() if isinstance(text, str) else ""
+        if chosen is None:
+            text = checked_text(text)
+        answer = "The user answered what this task was waiting for, in the app."
+        if chosen is not None:
+            answer += (' They chose your option "' + chosen["label"] + '"'
+                       + (" (" + chosen["effect"] + ")" if chosen["effect"] else "") + ".")
+        if text:
+            answer += " Their words: " + text
         db.execute("UPDATE shared_tasks SET status=CASE WHEN owner IS NOT NULL THEN 'assigned' ELSE 'open' END,"
-                   "blocked_reason=NULL,block_cause=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
+                   "blocked_reason=NULL,block_cause=NULL,block_ask_json=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
                    # A new attempt: what was refused or asked before no longer applies.
                    "assignment_epoch=assignment_epoch+1,ownership_grant_json=NULL WHERE room_id=? AND run_id=? AND id=?",
                    (answer, room_id, run_id, task_id))
         recipient = partner_of(task["owner"]) if task["owner"] else "all"
-        self.store._event(db, room_id, "message", sender="user", recipient=recipient, text=text, job_id=None)
+        said = "\n\n".join(part for part in (chosen and chosen["label"], text) if part)
+        self.store._event(db, room_id, "message", sender="user", recipient=recipient, text=said, job_id=None)
         self.store._event(db, room_id, "task_block_answered", sender="user", run_id=run_id, task_id=task_id,
-                          title=task["title"], cause=task["block_cause"], question=task["blocked_reason"], text=text)
+                          title=task["title"], cause=task["block_cause"], question=ask.get("question") or task["blocked_reason"],
+                          text=text, **({"option": chosen} if chosen else {}))
 
     def hand_words_said_during_the_call(self, db, room_id, run_id):
         """Before a task's question goes to the user, give it what the user said to its owner while that call ran.
@@ -356,17 +377,18 @@ class TeamStore:
             if not words:
                 continue
             said = "\n\n".join(words)
-            answer = ("You asked the user: " + (task["blocked_reason"] or "") + "\n\nWhile that call was running, the user said this "
+            asked = (json.loads(task["block_ask_json"]) if task["block_ask_json"] else {}).get("question")
+            answer = ("You asked the user: " + (asked or task["blocked_reason"] or "") + "\n\nWhile that call was running, the user said this "
                       "to you; it reached your inbox mid-call, so you may not have read it before you asked. If it settles what "
                       "you were waiting for, go on. If it does not, block again with the same cause and the question goes to "
                       "the user. Their words: " + said)
             db.execute("UPDATE shared_tasks SET status=CASE WHEN owner IS NOT NULL THEN 'assigned' ELSE 'open' END,"
-                       "blocked_reason=NULL,block_cause=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
+                       "blocked_reason=NULL,block_cause=NULL,block_ask_json=NULL,reviewer=NULL,help_to=NULL,help_text=NULL,help_result=?,"
                        "assignment_epoch=assignment_epoch+1,ownership_grant_json=NULL WHERE room_id=? AND run_id=? AND id=?",
                        (answer, room_id, run_id, task["id"]))
             # Not a new message: the user's words are already in the room, said before the question.
             self.store._event(db, room_id, "task_block_answered", sender="user", run_id=run_id, task_id=task["id"],
-                              title=task["title"], cause=task["block_cause"], question=task["blocked_reason"], text=said,
+                              title=task["title"], cause=task["block_cause"], question=asked or task["blocked_reason"], text=said,
                               said_during_call=True, blocking_job_id=block[1])
             handed.append(task["id"])
         return handed
@@ -585,8 +607,11 @@ class TeamStore:
         return new_id
 
     def carry_unfinished(self, db, room_id, source_run_id, target_run_id, *, source_room_id=None, recovery_errors=(),
-                         recovery_task_errors=None, quota_back=None):
-        """Carry a frozen board, not old calls or previous ownership grants."""
+                         recovery_task_errors=None, quota_back=None, user_started=None):
+        """Carry a frozen board, not old calls or previous ownership grants.
+
+        user_started: the user's own continue started this run, not the host
+        (default: unless the host is continuing by itself, BY_HOST)."""
         resumable = {"budget_exhausted", "objective_calls_exhausted", "objective_deadline_exceeded",
                      "deadline_exceeded", "cancelled", "service_shutdown",
                      "invoke_interrupted", "explicit_new_attempt", "invalid_team_commands",
@@ -594,6 +619,8 @@ class TeamStore:
                      "all_partners_quota_exhausted", "agent_quota_exhausted", "subscription_limit_reached",
                      # The call never reached a model; the task simply was not started.
                      NATIVE_PREFLIGHT_FAILED,
+                     # Its partner's own account turned the call away; another partner takes the task.
+                     PARTNER_ACCOUNT_REFUSED,
                      # Another call held the shared project too long; nothing about the task itself.
                      "project_busy",
                      # The stop named no task: no task list was written, or nobody here could take a ready
@@ -689,6 +716,18 @@ class TeamStore:
                         and partner_of(provider) not in set(quota_back)}
             else:
                 kept = {}
+            refused = {provider: entry for provider, entry in earlier.items() if entry.get("reason") == PARTNER_ACCOUNT_REFUSED}
+            if user_started is None:
+                user_started = not BY_HOST.get()
+            if refused and not user_started:
+                # A partner whose own account refused it stays out of every run the host starts
+                # by itself: the same call would get the same answer. The user's own continue
+                # lets it try once more.
+                kept.update(refused)
+            elif refused and kept is not earlier:
+                for partner in sorted({partner_of(provider) for provider in refused}):
+                    self.store._event(db, room_id, "partner_account_retry", sender="system", provider=partner,
+                                      source="user_continue")
             if kept:
                 retired = {**kept, **json.loads(objective["retired_json"] or "{}")}
                 db.execute("UPDATE objectives SET retired_json=? WHERE id=?", (json.dumps(retired), objective["id"]))
@@ -1505,7 +1544,8 @@ class TeamStore:
     def retire_quota(self, db, room_id, provider, reason, files, revision, *, preserve_task_id=None, defer_reconcile=False):
         objective = self.objectives.current(db, room_id)
         if (objective is None or not json.loads(objective["policy_json"])["quota_failover"]
-                or reason not in {"agent_quota_exhausted", "subscription_limit_reached", NATIVE_PREFLIGHT_FAILED}):
+                or reason not in {"agent_quota_exhausted", "subscription_limit_reached", NATIVE_PREFLIGHT_FAILED,
+                                  PARTNER_ACCOUNT_REFUSED}):
             return False
         if not self.provider_clean(db, room_id, provider):
             self.stop(db, room_id, "team_cleanup_unconfirmed", status="unknown")
@@ -2062,7 +2102,8 @@ class TeamStore:
                 self._check_added_dependencies(board, checked)
             if (len(commands) != 1 or not isinstance(commands[0], dict)
                     or commands[0].get("type") != context["job_phase"]
-                    or set(commands[0]) - ({"handoff"} if context["job_phase"] == "checkpoint" else set())
+                    or (set(commands[0]) - ({"handoff"} if context["job_phase"] == "checkpoint" else set())
+                        | OPTIONAL_COMMAND_FIELDS.get(context["job_phase"], frozenset()))
                     != _COMMAND_FIELDS[context["job_phase"]]):
                 raise RoomError("invalid_objective_checkpoint")
             objective = self.objectives.current(db, job["room_id"])
@@ -2131,7 +2172,8 @@ class TeamStore:
             if (set(command) != fields
                     and not (kind in {"complete", "review"} and set(command) == fields | {"handoff"})
                     and not (kind == "complete" and set(command) - {"handoff"} == fields - {"request_review"})
-                    and not (kind == "block" and set(command) == fields - {"cause"})
+                    and not (kind == "block" and fields - OPTIONAL_COMMAND_FIELDS["block"] <= set(command) <= fields)
+                    and not (kind == "checkpoint" and set(command) == fields - OPTIONAL_COMMAND_FIELDS["checkpoint"])
                     and not (kind == "request_help" and set(command) == fields - {"repair_paths"})):
                 raise RoomError("invalid_team_commands")
             if kind == "propose":
@@ -2682,11 +2724,13 @@ class TeamStore:
                             json.dumps(artifact_files) if artifact_files is not None else None, room_id, command["task_id"]))
             elif kind == "block":
                 cause = normalize_block_cause(command.get("cause"))
-                db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause=? "
+                # Only a block that waits for the user asks the user anything.
+                ask = decision_ask(command.get("question"), command.get("options")) if cause in USER_BLOCK_CAUSES else None
+                db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause=?,block_ask_json=? "
                            "WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?",
-                           (command["reason"], cause, room_id, command["task_id"]))
+                           (command["reason"], cause, json.dumps(ask) if ask else None, room_id, command["task_id"]))
                 self.store._event(db, room_id, "task_blocked", sender=provider, job_id=job["id"],
-                                  task_id=command["task_id"], cause=cause, reason=command["reason"])
+                                  task_id=command["task_id"], cause=cause, reason=command["reason"], **(ask or {}))
                 # Only user_decision and permission_required stay for the user. A technical
                 # block first gets a peer's diagnosis; when that is not possible, and for
                 # every other cause, the team replans the task itself.
@@ -3952,9 +3996,15 @@ class TeamStore:
                         choices, review_kind = [task["owner"]], "self_check"
                 self_check = review_kind != "independent_review"
                 order = self._fair_order(db, room_id, choices)
+                # A partner whose private copy keeps a held-back task's edits to a file this result
+                # changed would read them merged into it: another partner reviews first, then another
+                # session of that partner, and it reviews itself only when there is neither.
+                keeping = [] if self_check else [provider for provider in order if self._keeps_held_edits(db, room_id, provider, task)]
+                clear = [provider for provider in order if provider not in keeping]
                 # An account down to its reserve waits out a busy reviewer instead of taking the review.
-                spared = [provider for provider in order if provider not in self._reserved(db, room_id)]
-                for provider in spared or order:
+                reserved = self._reserved(db, room_id)
+                spared = [provider for provider in clear if provider not in reserved]
+                for provider in spared or clear:
                     db.execute("UPDATE shared_tasks SET review_kind=? WHERE room_id=? AND run_id=? AND id=?",
                                (review_kind, room_id, team["current_run_id"], task["id"]))
                     task = self.task(db, room_id, task["id"])
@@ -3963,7 +4013,11 @@ class TeamStore:
                         changed = True
                         break
                 else:
-                    changed = (not self_check and self._review_in_parallel(db, room_id, task, spared or order)) or changed
+                    if not self_check and clear and self._review_in_parallel(db, room_id, task, spared or clear):
+                        changed = True
+                    elif keeping and (self._review_in_other_session(db, room_id, task, keeping)
+                                      or not clear and self._review_keeping_held_edits(db, room_id, task, keeping, reserved)):
+                        changed = True
             elif task["status"] == "waiting_peer":
                 changed = self._queue(db, room_id, task["help_to"], "help", task=task) or changed
             elif task["status"] == "assigned":
@@ -4243,6 +4297,52 @@ class TeamStore:
                 return True
         return False
 
+    def _keeps_held_edits(self, db, room_id, member, task):
+        """Whether member's private copy may keep a held-back task's unpublished edits to a file
+        this result changed: the files its own blocked task lists (_set_aside_paths) and those a
+        refused reply of that task left kept for the host's audit (RoomStore.held_retained_work)."""
+        paths = {path.casefold() for path in json.loads(task["write_paths_json"])}
+        paths |= {file["path"].casefold() for file in json.loads(task["result_files_json"] or "[]") or []}
+        kept = self._set_aside_paths(db, room_id, task["run_id"], member)
+        kept |= {file["path"].casefold() for _, event in self.store._retained_records(db, room_id, member, held_only=True)
+                 for file in event["observation"]["files"]}
+        return bool(paths & kept)
+
+    def _assign_review(self, db, room_id, task, reviewer):
+        db.execute("UPDATE shared_tasks SET review_kind='independent_review' WHERE room_id=? AND run_id=? AND id=?",
+                   (room_id, task["run_id"], task["id"]))
+        if not self._queue(db, room_id, reviewer, "review", task=self.task(db, room_id, task["id"])):
+            return False
+        db.execute("UPDATE shared_tasks SET reviewer=? WHERE room_id=? AND run_id=? AND id=?",
+                   (reviewer, room_id, task["run_id"], task["id"]))
+        return True
+
+    def _review_in_other_session(self, db, room_id, task, keeping):
+        """Hand a review to another session of a partner whose own private copy keeps held-back edits to its files.
+
+        That session has a private copy of its own, which must keep no such edits
+        either; the same rules decide whether the partner may run one more session
+        (its limit, its quota, its share)."""
+        room = self._parallel_room(db, room_id, list(keeping))
+        for partner in keeping:
+            if partner not in room:
+                continue
+            lane, _ = self._lane_for(db, room_id, partner, task, {}, room[partner][0])
+            if lane is None or lane == partner or self._keeps_held_edits(db, room_id, lane, task):
+                continue
+            if self._assign_review(db, room_id, task, lane):
+                self.store._event(db, room_id, "review_taken_in_parallel", sender="system", run_id=task["run_id"],
+                                  task_id=task["id"], reviewer=lane, parallel_session=parallel_sessions.lane_number(lane))
+                return True
+        return False
+
+    def _review_keeping_held_edits(self, db, room_id, task, keeping, reserved):
+        """Nobody else can review the result: a partner keeping held-back edits to its files does.
+        Its call's start merges them with the result as git merges, and the host records what
+        it wrote (RoomService._record_held_merges); a conflict goes back with the held task."""
+        spared = [provider for provider in keeping if provider not in reserved]
+        return any(self._assign_review(db, room_id, task, provider) for provider in spared or keeping)
+
     def _take_in_parallel(self, db, room_id, members, ready, by_id):
         """Hand ready tasks no free partner took to partners that can work on one more at once.
 
@@ -4451,7 +4551,10 @@ class TeamStore:
             "SELECT t.task_id FROM team_jobs t JOIN jobs j ON j.id=t.job_id WHERE t.room_id=? AND t.run_id=? "
             "AND t.task_id IS NOT NULL AND j.status='working'", (room_id, team["current_run_id"]))}
         for row in db.execute("SELECT * FROM shared_tasks WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? ORDER BY rowid", (room_id,)):
-            value = {key: row[key] for key in row.keys() if key not in {"room_id", "dependencies_json", "write_paths_json", "result_files_json", "capacity_rejection_json", "ownership_grant_json"}}
+            value = {key: row[key] for key in row.keys() if key not in {"room_id", "dependencies_json", "write_paths_json", "result_files_json", "capacity_rejection_json", "ownership_grant_json", "block_ask_json"}}
+            # What the task asks the user, for its card; only while it waits for the user.
+            if row["block_ask_json"] and row["status"] == "blocked" and row["block_cause"] in USER_BLOCK_CAUSES:
+                value["block_ask"] = json.loads(row["block_ask_json"])
             value["dependencies"] = json.loads(row["dependencies_json"])
             value["write_paths"] = json.loads(row["write_paths_json"])
             value["result_files"] = json.loads(row["result_files_json"]) if row["result_files_json"] is not None else None

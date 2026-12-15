@@ -56,14 +56,16 @@ class RoomResponseSchemaTests(unittest.TestCase):
         schema = response_schema(project=True, native=True, collaboration=True, team_phase="review",
                                  member_ids=("claude", "codex"), provider="claude")
         fields = schema["properties"]["commands"]["items"]["properties"]
-        self.assertEqual(set(fields), {"type", "task_id", "verdict", "reason", "cause"})
+        # A reviewer's block may wait for the user, so it can ask its question with options.
+        self.assertEqual(set(fields), {"type", "task_id", "verdict", "reason", "cause", "question", "options"})
         self.assertEqual(fields["reason"]["type"], "string")
         base = {"message": "已核对实际私有版本。", "state": "done", "base_revision": 2, "files": [], "edits": [],
                 "unchanged_paths": [], "resolved_conflicts": []}
-        valid = {"type": "review", "task_id": "T2", "verdict": "accept", "reason": "Exact code and checks inspected.", "cause": None}
+        valid = {"type": "review", "task_id": "T2", "verdict": "accept", "reason": "Exact code and checks inspected.", "cause": None,
+                 "question": None, "options": None}
         parsed = _response(json.dumps({**base, "commands": [valid]}), "claude", ("claude", "codex"),
                            project=True, team=True, native=True, native_phase="review")
-        self.assertEqual(parsed["commands"], [{key: value for key, value in valid.items() if key != "cause"}])
+        self.assertEqual(parsed["commands"], [{key: value for key, value in valid.items() if key not in {"cause", "question", "options"}}])
         # Sanitized shapes from the real failed native review and its correction:
         # findings were put in result, then result+summary remained populated.
         all_fields = set().union(*_COMMAND_FIELDS.values())

@@ -35,7 +35,10 @@ PLAN_AUTHOR_COMMANDS = frozenset({"propose", "adjust"})
 # schema without them, and its receipt must still prove itself after upgrade.
 ADDED_COMMAND_KINDS = ("adjust", "extend", "allocate")
 # Fields a command gained after release; a call made by an older release sent a schema without them.
-ADDED_FIELDS = ("request_review",)
+ADDED_FIELDS = ("request_review", "options")
+# Fields a phase's own schema gained after release, though the field existed in another phase's
+# (question was the checkpoint's before a block could ask one); the stable union always had them.
+ADDED_PHASE_FIELDS = {"work": ("question",), "review": ("question",)}
 # Kinds a phase gained after release, though the kind itself existed elsewhere; a call made by an
 # older release sent that phase's schema without them.
 ADDED_PHASE_KINDS = {"work": ("propose", "adjust"), "checkpoint": ("propose",)}
@@ -197,6 +200,21 @@ def response_schema(*, project: bool, member_ids: tuple[str, ...], provider: str
                                 "false or null and it counts as done now, shown as not reviewed by anyone. "
                                 "For every other command, use null."),
             }
+        if "options" in fields:
+            command_properties["options"] = {
+                "type": ["array", "null"],
+                "items": _object({"label": {"type": "string"}, "effect": {"type": "string"},
+                                  "recommended": {"type": "boolean"}}),
+                "description": ("For a block that waits for the user, or a checkpoint with needs_user, when there "
+                                "are distinct ways forward: 2 to 4 options, each a short label, effect (what "
+                                "choosing it leads to, one sentence) and recommended (true on the one you advise, "
+                                "at most one). Otherwise null."),
+            }
+        if "question" in fields:
+            command_properties["question"]["description"] = (
+                "For a block that waits for the user (user_decision or permission_required), or a checkpoint "
+                "with needs_user: one plain sentence the user can answer, under 120 characters, without "
+                "internal IDs or jargon; background goes in reason (block) or summary (checkpoint). Otherwise null.")
         if "cause" in fields:
             command_properties["cause"] = {
                 "type": ["string", "null"],

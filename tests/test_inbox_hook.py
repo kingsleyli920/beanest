@@ -79,6 +79,38 @@ class InboxHook(unittest.TestCase):
         Path(str(job_progress.inbox_path(self.progress)) + ".seen").write_text("not a number")
         self.assertTrue(self.context(self.run_hook()).endswith("## From the user\nhello"))
 
+    def test_a_long_tool_result_is_taken_whole_before_the_inbox_is_marked_read(self):
+        # Catches the hook exiting without reading its input. Codex writes the whole input first and
+        # throws the hook's answer away when that write fails (run_command in
+        # codex-rs/hooks/src/engine/command_runner.rs, rust-v0.144.4). After a command with long output
+        # the hook had already marked the user's message read, so the message was lost.
+        job_progress.append_inbox(self.progress, "From the user", "Please also update the README.")
+        # The fields Codex 0.144.4 sent this hook after a shell command in a real run; that call's
+        # input was 240,701 bytes, far past what a pipe holds unread.
+        payload = json.dumps({
+            "session_id": "01a26e10-872a-70c3-aed3-e84f9b310366", "turn_id": "01a26e10-8747-7140-8f05-7a7e99f6943e",
+            "transcript_path": "/tmp/home/sessions/2026/12/12/rollout-2026-12-12T23-21-46-01a26e10-872a-70c3-aed3-e84f9b310366.jsonl",
+            "cwd": "/tmp/project", "hook_event_name": "PostToolUse", "model": "gpt-5.6-sol",
+            "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": "npm test"},
+            "tool_response": "Exit code: 0\nOutput:\n" + "ok 1 - a passing check\n" * 10000, "tool_use_id": "call-1"}).encode()
+        self.assertGreater(len(payload), 240000)
+        process = subprocess.Popen([sys.executable, "-I", str(SCRIPT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env={"PATH": os.environ.get("PATH", ""),
+                                                                "BEANEST_PROGRESS_FILE": str(self.progress)})
+        written = 0
+        try:
+            while written < len(payload):  # all of it, as Codex's write_all does
+                written += os.write(process.stdin.fileno(), payload[written:])
+        except BrokenPipeError:
+            pass
+        finally:
+            process.stdin.close()
+            process.stdin = None  # communicate() on Python 3.12 flushes stdin and fails on a closed one
+        stdout, stderr = process.communicate(timeout=20)
+        self.assertEqual((written, process.returncode, stderr), (len(payload), 0, b""),
+                         "Codex discards the answer of a hook that did not take its whole input")
+        self.assertTrue(self.context(stdout.decode()).endswith("## From the user\nPlease also update the README."))
+
     def test_the_offset_file_goes_with_the_call(self):
         # Catches the hook's own bookkeeping being left behind in the runtime folder after the call.
         job_progress.append_inbox(self.progress, "From the user", "hello")

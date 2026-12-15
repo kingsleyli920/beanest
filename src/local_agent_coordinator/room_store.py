@@ -29,7 +29,7 @@ PROJECT_MODES = ("python_artifacts", "python_sandbox", "project_files", "project
 # and change no job, task or objective, so they do not make a room's state stale.
 STREAM_EVENT_KINDS = frozenset({"native_tool_activity", "native_progress_status"})
 from .stop_policy import continues_automatically, HOST_CONTINUES, OWN_RECOVERY, TASK_AUTO_ATTEMPTS
-from .native_outcome import NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, FORMAT_ERRORS, completed_execution
+from .native_outcome import NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, FORMAT_ERRORS, PARTNER_ACCOUNT_REFUSED, completed_execution
 NATIVE_PARTIAL_RECOVERY_ERRORS = NATIVE_RECOVERY_ERRORS | {"cli_nonzero_exit", "native_side_effects_unconfirmed"}
 # Outcomes that are themselves unknown; abandoning their calls could hide a
 # canonical commit or a live process, so they keep their dedicated handling.
@@ -984,18 +984,59 @@ class RoomStore:
                     return True
         return False
 
+    @staticmethod
+    def _retained_records(db, room_id, provider, excluding_task=None, *, held_only=False):
+        """(task row, event) for each record of a task's unpublished edits kept in provider's private copy, oldest first.
+
+        held_only: only a refused reply's edits (and the host's later merges of them) whose task is blocked."""
+        kinds = ("'native_submission_rejected','held_work_merged'" if held_only
+                 else "'partner_handoff_ready','native_submission_rejected','held_work_merged'")
+        statuses = "('blocked')" if held_only else "('assigned','working','waiting_peer','blocked')"
+        return [(row, json.loads(row["value_json"])) for row in db.execute(
+            "SELECT t.id,t.run_id,t.assignment_epoch,t.result_version,e.value_json FROM events e JOIN shared_tasks t "
+            "ON t.room_id=e.room_id AND t.run_id=json_extract(e.value_json,'$.run_id') AND t.id=json_extract(e.value_json,'$.task_id') "
+            "WHERE e.room_id=? AND t.run_id=(SELECT current_run_id FROM teams WHERE room_id=e.room_id) "
+            "AND t.owner=? AND t.id IS NOT ? AND t.assignment_epoch=json_extract(e.value_json,'$.assignment_epoch') "
+            "AND t.result_version=json_extract(e.value_json,'$.result_version') "
+            "AND t.status IN " + statuses + " AND json_extract(e.value_json,'$.kind') IN (" + kinds + ") ORDER BY e.seq",
+            (room_id, provider, excluding_task))]
+
     def partner_retained_files(self, room_id, provider, excluding_task=None):
         with self._connection() as db:
             files = {}
-            for row in db.execute("SELECT e.value_json FROM events e JOIN shared_tasks t ON t.room_id=e.room_id "
-                "AND t.run_id=json_extract(e.value_json,'$.run_id') AND t.id=json_extract(e.value_json,'$.task_id') "
-                "WHERE e.room_id=? AND t.run_id=(SELECT current_run_id FROM teams WHERE room_id=e.room_id) "
-                "AND t.owner=? AND t.id IS NOT ? AND t.assignment_epoch=json_extract(e.value_json,'$.assignment_epoch') "
-                "AND t.result_version=json_extract(e.value_json,'$.result_version') "
-                "AND t.status IN ('assigned','working','waiting_peer','blocked') "
-                "AND json_extract(e.value_json,'$.kind') IN ('partner_handoff_ready','native_submission_rejected') ORDER BY e.seq", (room_id, provider, excluding_task)):
-                files.update({file["path"]: file for file in json.loads(row[0])["observation"]["files"]})
+            for _, event in self._retained_records(db, room_id, provider, excluding_task):
+                files.update({file["path"]: file for file in event["observation"]["files"]})
             return files
+
+    def held_retained_work(self, room_id, provider, excluding_task=None):
+        """A held-back task's edits a refused reply left in provider's private copy, per blocked task.
+
+        [{task_id, run_id, assignment_epoch, result_version, source_job_id, files: {path: file}}], where
+        source_job_id is the refused call's. The latest record of a file wins: the host records
+        again what it wrote when a newer shared version met the file (record_held_work_merged)."""
+        with self._connection() as db:
+            held = {}
+            for task, event in self._retained_records(db, room_id, provider, excluding_task, held_only=True):
+                entry = held.setdefault(task["id"], {
+                    "task_id": task["id"], "run_id": task["run_id"], "assignment_epoch": task["assignment_epoch"],
+                    "result_version": task["result_version"], "source_job_id": None, "files": {}})
+                entry["source_job_id"] = event.get("source_job_id", event.get("job_id"))
+                entry["files"].update({file["path"]: file for file in event["observation"]["files"]})
+            return list(held.values())
+
+    def record_held_work_merged(self, job_id, work):
+        """What a held-back task's kept files now hold after this call's start met them with a newer
+        shared version: the host merged them, as git merges, and records the bytes it wrote."""
+        with self._connection(write=True) as db:
+            job = db.execute("SELECT room_id,status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None or job["status"] != "working":
+                raise RoomError("team_context_changed")
+            for item in work:
+                self._event(db, job["room_id"], "held_work_merged", sender="system", job_id=job_id,
+                            run_id=item["run_id"], task_id=item["task_id"], assignment_epoch=item["assignment_epoch"],
+                            result_version=item["result_version"], source_job_id=item["source_job_id"],
+                            observation={"files": item["files"]}, conflict_paths=item["conflict_paths"],
+                            canonical_imported=False)
 
     @staticmethod
     def partner_receiver_reservation(db, room_id, provider):
@@ -1325,16 +1366,113 @@ class RoomStore:
         quota this does not come back by waiting: the same call gets the same
         answer until the user fixes that account."""
         with self._connection() as db:
-            team = self._team.team(db, room_id)
-            if team is None or not team["stop_reason"] or not team["current_run_id"]:
-                return None
-            for row in db.execute("SELECT j.provider,n.metadata_json FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
-                                  "JOIN native_executions n ON n.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
-                                  "AND j.status IN ('failed','unknown') AND j.error=?",
-                                  (room_id, team["current_run_id"], team["stop_reason"])).fetchall():
-                if (json.loads(row["metadata_json"]).get("failure_diagnostic") or {}).get("reason") == "provider_auth_error":
-                    return row["provider"]
+            refusal = self._stop_refusal(db, room_id)
+            # A parallel session runs on its partner's account: the partner is whose account refused.
+            return partner_of(refusal["provider"]) if refusal else None
+
+    def stop_refusal_successors(self, room_id):
+        """Who carries on without the partner whose account refusal stopped the run (see account_successors)."""
+        with self._connection() as db:
+            refusal = self._stop_refusal(db, room_id)
+            return self._account_successors(db, room_id, refusal["provider"], refusal["job_id"]) if refusal else []
+
+    def _stop_refusal(self, db, room_id):
+        team = self._team.team(db, room_id)
+        if team is None or not team["stop_reason"] or not team["current_run_id"]:
             return None
+        for row in db.execute("SELECT j.id,j.provider,n.metadata_json FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
+                              "JOIN native_executions n ON n.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
+                              "AND j.status IN ('failed','unknown') AND j.error=?",
+                              (room_id, team["current_run_id"], team["stop_reason"])).fetchall():
+            if ((json.loads(row["metadata_json"]).get("failure_diagnostic") or {}).get("reason") == "provider_auth_error"
+                    and not self._account_retried_since(db, room_id, row["provider"], row["id"])):
+                return {"provider": row["provider"], "job_id": row["id"]}
+        return None
+
+    def _account_retried_since(self, db, room_id, provider, job_id):
+        """The user let this partner's account be tried again after this call was refused."""
+        retry = db.execute("SELECT max(seq) FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='partner_account_retry' "
+                           "AND json_extract(value_json,'$.provider')=?", (room_id, partner_of(provider))).fetchone()[0]
+        if retry is None:
+            return False
+        finished = db.execute("SELECT max(seq) FROM events WHERE room_id=? AND json_extract(value_json,'$.job_id')=? "
+                              "AND json_extract(value_json,'$.kind')='job_finished'", (room_id, job_id)).fetchone()[0]
+        return finished is None or retry > finished
+
+    def _account_successors(self, db, room_id, provider, job_id=None):
+        """The partners who can take on a refused partner's work (ObjectiveStore.account_successors):
+        for a work call, ones able to do its task."""
+        context = self._team.job_context(db, job_id) if job_id else None
+        capability = None
+        if context and context["job_phase"] == "work" and context["task_id"]:
+            task = db.execute("SELECT capability FROM shared_tasks WHERE room_id=? AND run_id=? AND id=?",
+                              (room_id, context["run_id"], context["task_id"])).fetchone()
+            capability = task["capability"] if task else None
+        successors = self._team.objectives.account_successors(db, room_id, provider, capability)
+        # And whose role in this room lets it do what the refused call was for.
+        needed = {"work": "work", "plan": "plan", "coordinate": "plan", "review": "review",
+                  "checkpoint": "checkpoint", "checkpoint_review": "checkpoint"}.get((context or {}).get("job_phase"))
+        if needed:
+            abilities = self._team._abilities(db, room_id)
+            successors = [member for member in successors if roles.can(abilities, member, needed)]
+        return successors
+
+    def retire_refused_account(self, room_id, provider):
+        """Take a partner whose own account refused it out of the current objective,
+        when someone can carry on without it. Only the record: what it held goes
+        to the others when the room next hands out work. False when nobody can."""
+        with self._connection() as db:
+            objective = self._team.objectives.current(db, room_id)
+            refusal = self._stop_refusal(db, room_id)
+            if (objective is None or not json.loads(objective["policy_json"]).get("quota_failover")
+                    or refusal is None or partner_of(refusal["provider"]) != partner_of(provider)
+                    or not self._account_successors(db, room_id, provider, refusal["job_id"])):
+                return False
+            sessions = [partner_of(provider), *(lane for lane in self.member_ids_in_transaction(db, room_id)
+                                                if is_lane(lane) and partner_of(lane) == partner_of(provider))]
+            if all(member in json.loads(objective["retired_json"]) for member in sessions):
+                return True  # Recorded on an earlier pass of the watchdog.
+        with self._connection(write=True) as db:
+            objective = self._team.objectives.current(db, room_id)
+            retired = json.loads(objective["retired_json"])
+            for member in sessions:
+                if member in retired:
+                    continue
+                retired[member] = {"reason": PARTNER_ACCOUNT_REFUSED, "at": self.clock(), "cleanup_confirmed": True}
+                db.execute("UPDATE members SET status='needs_user',current_task=NULL WHERE room_id=? AND provider=?",
+                           (room_id, member))
+                self._event(db, room_id, "partner_retired", sender="system", provider=member,
+                            objective_id=objective["id"], code=PARTNER_ACCOUNT_REFUSED)
+            db.execute("UPDATE objectives SET retired_json=? WHERE id=?", (json.dumps(retired), objective["id"]))
+            return True
+
+    def release_account_refusals(self, room_id, partners=None, *, source):
+        with self._connection(write=True) as db:
+            return self._release_account_refusals(db, room_id, partners, source=source)
+
+    def _release_account_refusals(self, db, room_id, partners, *, source):
+        """Partners whose own account refused them may be tried again: the user
+        spoke to them, or changed their login or settings. Each gets one more
+        call; a new refusal takes it out again. partners: None for all."""
+        if self._room(db, room_id)["lifecycle_state"] != "active":
+            return []
+        objective = self._team.objectives.current(db, room_id)
+        retired = json.loads(objective["retired_json"]) if objective else {}
+        released = set()
+        for member, entry in list(retired.items()):
+            if entry.get("reason") == PARTNER_ACCOUNT_REFUSED and (partners is None or partner_of(member) in partners):
+                del retired[member]
+                released.add(partner_of(member))
+                db.execute("UPDATE members SET status='idle',current_task=NULL WHERE room_id=? AND provider=? "
+                           "AND status='needs_user'", (room_id, member))
+        if released:
+            db.execute("UPDATE objectives SET retired_json=? WHERE id=?", (json.dumps(retired), objective["id"]))
+        refusal = self._stop_refusal(db, room_id)
+        if refusal and (partners is None or partner_of(refusal["provider"]) in partners):
+            released.add(partner_of(refusal["provider"]))
+        for partner in sorted(released):
+            self._event(db, room_id, "partner_account_retry", sender="system", provider=partner, source=source)
+        return sorted(released)
 
     def _auto_continue_state(self, db, room_id):
         team = self._team.team(db, room_id)
@@ -2086,6 +2224,14 @@ class RoomStore:
             if job is not None:
                 self._event(db, job["room_id"], "native_process_started", sender="system", job_id=job_id,
                             provider=job["provider"], pid=pid)
+
+    def record_native_call_resumed(self, job_id):
+        """A call the previous service left running is followed again by this one."""
+        with self._connection(write=True) as db:
+            job = db.execute("SELECT room_id,provider FROM jobs WHERE id=? AND status='working'", (job_id,)).fetchone()
+            if job is not None:
+                self._event(db, job["room_id"], "native_call_resumed", sender="system", job_id=job_id,
+                            provider=job["provider"])
 
     def native_call_process(self, room_id, job_id):
         """The process of a native call still working in this room, or None."""
@@ -4240,7 +4386,8 @@ class RoomStore:
             for source_run, error in hint_sources:
                 task_errors.update(self._revision_hint_recovery_tasks(db, room_id, source_run, error=error))
             self._team.carry_unfinished(db, room_id, board_run, new_id, recovery_errors=errors,
-                                        recovery_task_errors=task_errors, quota_back=quota_back)
+                                        recovery_task_errors=task_errors, quota_back=quota_back,
+                                        user_started=None if recovery_source == "user" else False)
             if unconfirmed_restart:
                 # The facts the next partners judge for themselves.
                 objective = self._team.objectives.current(db, room_id)
@@ -5009,16 +5156,23 @@ class RoomStore:
             self._settle(db, room_id)
             return result
 
-    def answer_task(self, room_id, request_id, *, run_id, task_id, text):
-        """Record the user's answer to one waiting task once per request; a repeated request changes nothing."""
-        text = checked_message(text)
-        parameters = ["answer_task", room_id, run_id, task_id, text]
+    def answer_task(self, room_id, request_id, *, run_id, task_id, text, option=None):
+        """Record the user's answer to one waiting task once per request; a repeated request changes nothing.
+
+        option, the label of one of the options the task offers, is an answer by itself; text then
+        adds the user's own words and may be empty."""
+        if option is None:
+            text = checked_message(text)
+        else:
+            option = checked_text(option)
+            text = checked_message(text) if isinstance(text, str) and text.strip() else ""
+        parameters = ["answer_task", room_id, run_id, task_id, text, *([option] if option is not None else [])]
         with self._connection(write=True) as db:
             self._require_active(self._room(db, room_id))
             key, fingerprint, previous = self._request(db, request_id, parameters)
             if previous is not None:
                 return False
-            self._team.answer_blocked_task(db, room_id, checked_id(run_id), task_id, text)
+            self._team.answer_blocked_task(db, room_id, checked_id(run_id), task_id, text, option)
             self._remember_request(db, key, fingerprint, room_id)
             db.execute("UPDATE rooms SET blocked_reason=NULL WHERE id=? AND blocked_reason='needs_user'", (room_id,))
             self._settle(db, room_id)
@@ -5631,6 +5785,8 @@ class RoomStore:
 
         A refusal the caller retires a partner for is not a question of quota,
         so when no other partner remains (peer_required) the caller stops instead.
+        A partner's own account refusing it (PARTNER_ACCOUNT_REFUSED) needs a
+        partner who can do its work, now or once its quota is back.
         """
         with self._connection(write=True) as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -5639,8 +5795,11 @@ class RoomStore:
             objective = self._team.objectives.current(db, job["room_id"])
             if objective is None or not json.loads(objective["policy_json"])["quota_failover"]:
                 return False
-            if peer_required and not [member for member in self._team.objectives.available_members(db, job["room_id"])
-                                      if member != job["provider"]]:
+            if code == PARTNER_ACCOUNT_REFUSED:
+                if not self._account_successors(db, job["room_id"], job["provider"], job_id):
+                    return False
+            elif peer_required and not [member for member in self._team.objectives.available_members(db, job["room_id"])
+                                        if member != job["provider"]]:
                 return False
             db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?", (code, job_id))
             db.execute("UPDATE members SET status='needs_user',current_task=NULL WHERE room_id=? AND provider=?",
@@ -5716,6 +5875,11 @@ class RoomStore:
             if job is not None:
                 self._event(db, job["room_id"], "native_preflight_retry", sender=job["provider"], job_id=job_id,
                             attempt=attempt, diagnostic=diagnostic if isinstance(diagnostic, dict) else None)
+
+    def session_idle(self, room_id, member):
+        """No call of this session runs and none it made left anything unconfirmed."""
+        with self._connection() as db:
+            return self._team.provider_clean(db, room_id, member)
 
     def idle_parallel_sessions(self, room_id, partner):
         """This partner's parallel sessions with no call running and nothing left behind in their workspace."""
@@ -6356,8 +6520,8 @@ class RoomStore:
                 self._event(db, room_id, "message", sender=provider, recipient="all", job_id=job_id,
                             text=question, native_question=True)
                 if is_team and team_context["task_id"] is not None:
-                    db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause='permission_required' "
-                               "WHERE room_id=? AND run_id=? AND id=?",
+                    db.execute("UPDATE shared_tasks SET status='blocked',blocked_reason=?,block_cause='permission_required',"
+                               "block_ask_json=NULL WHERE room_id=? AND run_id=? AND id=?",
                                (question, room_id, team_context["run_id"], team_context["task_id"]))
                     self._team.reconcile(db, room_id)
                 db.execute("UPDATE members SET status='needs_user' WHERE room_id=? AND provider=?", (room_id, provider))
@@ -6706,13 +6870,30 @@ class RoomStore:
         except sqlite3.Error:
             pass
 
-    def recover(self):
+    def unfinished_work(self):
+        """Queued and working jobs ({id: {room_id, provider, status}}) and the rooms with an unfinished execution."""
+        with self._connection() as db:
+            jobs = {row["id"]: {"room_id": row["room_id"], "provider": row["provider"], "status": row["status"]}
+                    for row in db.execute("SELECT id,room_id,provider,status FROM jobs WHERE status IN ('queued','working')")}
+            executing = {row[0] for row in db.execute(
+                "SELECT DISTINCT room_id FROM executions WHERE status IN ('queued','working')")}
+        return {"jobs": jobs, "executing": executing}
+
+    def recover(self, keep=frozenset()):
+        """Settle what a stopped service left unfinished.
+
+        Rooms in keep are left as they are: every call working in them goes on
+        under a native runner that the new service follows again (see
+        RoomService._find_resumable_calls).
+        """
         self.refresh_statistics()
         with self._connection(write=True) as db:
             rooms = db.execute("SELECT DISTINCT room_id FROM jobs WHERE status IN ('queued','working') "
                                "UNION SELECT room_id FROM executions WHERE status IN ('queued','working')").fetchall()
             for row in rooms:
                 room_id = row[0]
+                if room_id in keep:
+                    continue
                 # A collaborating reply-only call applies nothing before its reply is
                 # parsed; one the restart cut off is isolated below, not a doubt about
                 # who the partner is. Native work and plain chats keep the old rule.
@@ -6750,6 +6931,8 @@ class RoomStore:
             # session identity allow that.
             for row in db.execute("SELECT DISTINCT t.room_id FROM teams t JOIN team_runs r ON r.id=t.current_run_id "
                                   "JOIN objectives o ON o.id=r.objective_id WHERE o.status IN ('running','checkpoint')").fetchall():
+                if row[0] in keep:
+                    continue
                 self._team.stop(db, row[0], "service_restarted", status="interrupted")
                 self._settle(db, row[0])
 

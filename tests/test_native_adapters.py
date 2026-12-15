@@ -1225,7 +1225,9 @@ time.sleep(60)
             looks.append(watch)
             return table(watch)
 
-        with self.make_stub(codex_events(), before='time.sleep(1)'), \
+        # Two seconds: the CLI starts under its runner, which on a busy machine takes
+        # part of a second before the tracker's first look.
+        with self.make_stub(codex_events(), before='time.sleep(2)'), \
                 patch.object(native._ProcessWatch, 'table', autospec=True, side_effect=counted):
             result = await native.invoke_native('codex', 'hello', self.root)
         self.assertEqual((result['status'], result['cleanup_confirmed']), ('completed', True))
@@ -1385,6 +1387,58 @@ class CommandTests(unittest.TestCase):
             for value in ('last', '', '--last'):
                 with self.assertRaises(ValueError):
                     native.native_command('codex', value)
+
+    def test_codex_is_handed_its_inbox_by_a_hook_trusted_for_that_call_only(self):
+        # Catches Codex left to read its inbox only when the prompt reminds it (a partner in a long
+        # call read it once and then not again), the hook missing from the legacy modes, a trust that
+        # names another key (Codex then lists the hook as untrusted and never runs it), and the trust
+        # widened to every hook the user has never trusted.
+        import shlex
+        import tomllib
+        with patch.object(native.adapters, 'find_codex', return_value='/codex'):
+            for permission in ('plan', 'read_only', 'workspace_write', 'full_access'):
+                for session in (None, SESSION):
+                    with self.subTest(permission=permission, resumed=session is not None):
+                        command = native.native_command('codex', session, permission=permission)
+                        values = {}
+                        for index, word in enumerate(command):
+                            if word == '-c' and command[index + 1].startswith('hooks.'):
+                                key, _, value = command[index + 1].partition('=')
+                                values[key] = tomllib.loads('value = ' + value)['value']
+                                if session:
+                                    self.assertLess(index, command.index('resume'), 'a flag after resume is not read')
+                        self.assertEqual(sorted(values), ['hooks.PostToolUse', 'hooks.state'])
+                        (group,) = values['hooks.PostToolUse']
+                        (hook,) = group['hooks']
+                        self.assertEqual(sorted(group), ['hooks', 'matcher'])
+                        self.assertEqual(sorted(hook), ['command', 'timeout', 'type'])
+                        self.assertEqual((group['matcher'], hook['type'], hook['timeout']), ('*', 'command', 5))
+                        executable, isolated, script = shlex.split(hook['command'])
+                        self.assertEqual((executable, isolated, Path(script).name), (sys.executable, '-I', 'inbox_hook.py'))
+                        self.assertTrue(Path(script).is_file())
+                        self.assertEqual(values['hooks.state'], {'/<session-flags>/config.toml:post_tool_use:0:0':
+                                                                 {'trusted_hash': native._codex_hook_trust(hook['command'], 5)}})
+                        self.assertNotIn('--dangerously-bypass-hook-trust', command)
+                        self.assertNotIn('hooks', [command[index + 1] for index, word in enumerate(command) if word == '--disable'])
+                        if permission in ('read_only', 'workspace_write'):
+                            # The user's own hooks stay out: their config, and so their trust, is not read.
+                            self.assertIn('--ignore-user-config', command)
+                            self.assertEqual([command[index + 1] for index, word in enumerate(command) if word == '--disable'],
+                                             ['plugins', 'apps', 'remote_plugin', 'multi_agent', 'multi_agent_v2'])
+
+    def test_codex_trust_hash_is_the_one_codex_reports_for_the_same_hook(self):
+        # Catches a hash computed differently from Codex's own (key order, spacing, escaping, the
+        # async field): Codex would list the hook as untrusted and skip it after every tool call.
+        # Both samples are what `codex app-server` (codex-cli 0.144.4) answered to hooks/list for a
+        # -c hooks.PostToolUse=[{matcher="*",hooks=[{type="command",command=...,timeout=5}]}] hook.
+        self.assertEqual(native._codex_hook_trust('/usr/bin/true', 5),
+                         'sha256:69d37d6fe3e70857735b0f520ad9947b1d3b03bd127d949071345f13e571d6f5')
+        tricky = '\'/tmp/豆窝 dir/py\' -I "a\\"b\\\\c"\ttab'
+        self.assertEqual(native._codex_hook_trust(tricky, 5),
+                         'sha256:1fbe2789077e46eb38f8bceb5df6d94fc9ce18a6cd6fb5ab79541717fe469373')
+        import tomllib
+        for text in (tricky, 'line\nbreak \x7f \x01 "q" \\ end', '/Users/豆窝/.venv/bin/python'):
+            self.assertEqual(tomllib.loads('value = ' + native._toml_string(text))['value'], text)
 
 
 

@@ -88,6 +88,7 @@ const executionLabels = localizedLabels({
   invoke_failed: '本轮调用未取得可确认的结果。',
   provider_failed: '供应商调用未完成，请在伙伴与额度中核对异常。',
   native_preflight_failed: '伙伴的模型服务连接失败，提示词没有发出。',
+  partner_account_refused: '这位伙伴的账号拒绝了调用，需要你处理它的账号；其余伙伴继续。',
   subscription_limit_reached: '订阅额度已用完，请在对应工具查看恢复时间。',
   cli_nonzero_exit: '本地 CLI 未正常完成，请在伙伴与额度中核对异常。',
   native_cleanup_slow: '伙伴这次没有动用工具，只是退出得慢；豆窝按普通失败记下，接着做。',
@@ -254,6 +255,7 @@ const errorLabels = localizedLabels({
   team_run_not_ready: '这一轮仍有工作或检查在进行，请先等待当前结果。',
   team_task_not_found: '这一轮里找不到这一项，刷新后再看看。',
   task_already_withdrawn: '这一项已经撤掉了。',
+  task_answer_option_changed: '伙伴刚换了问题或选项，看看最新的再选。',
   task_withdraw_finished: '这一项已经做完，不能再撤。',
   task_withdraw_busy: '伙伴正在处理，这一步结束后才能撤。',
   tool_interrupt_unavailable: '这条命令已经结束，或这次调用已不在运行。', user_tool_interrupt_required: '中断命令要你本人在界面里操作。',
@@ -339,6 +341,7 @@ const state = {
   drafts: new Map(), roomNodes: new Map(), eventNodes: new Map(), progressNodes: new Map(),
   renderedRoom: null, jobsFingerprint: '', collaborationFingerprint: '', unseen: 0,
   roomTabs: new Map(), nowFolded: new Set(), interruptingTool: null, deliveryPending: 0, earlierRuns: new Map(),
+  unfoldedTexts: new Set(), taskAnswerOptionsSupported: false,
 };
 $('task-mode').value = 'text';
 
@@ -353,6 +356,50 @@ function taskNeedsUser(task) { return task?.status === 'blocked' && decisionBloc
 // A task held only because partners ran out of quota simply waits to continue; nothing about it is rearranged.
 const quotaBlockCodes = new Set(['all_partners_quota_exhausted', 'subscription_limit_reached', 'agent_quota_exhausted', 'quota_exhausted']);
 function taskQuotaHeld(task) { return task?.status === 'blocked' && task.block_cause == null && quotaBlockCodes.has(task.blocked_reason); }
+// What a task waiting for the user asks (block_ask): one plain question and 2-4 options, each a label and
+// what choosing it leads to. A task blocked in the older shape has neither; its partner's own words stand.
+function decisionOptions(value) {
+  const options = (Array.isArray(value) ? value : []).filter((option) => typeof option?.label === 'string' && option.label.trim())
+    .map((option) => ({ label: option.label.trim(), effect: typeof option.effect === 'string' ? option.effect.trim() : '',
+      recommended: option.recommended === true })).slice(0, 4);
+  return options.length >= 2 ? options : [];
+}
+function taskAsk(task) {
+  const ask = taskNeedsUser(task) && task.block_ask && typeof task.block_ask === 'object' ? task.block_ask : {};
+  return { question: typeof ask.question === 'string' ? ask.question.trim() : '', options: decisionOptions(ask.options) };
+}
+// One option as a button: its label, a mark on the one the partner recommends, and what choosing it leads to.
+function decisionOptionButton(option) {
+  const button = element('button', '', 'decision-option'); button.type = 'button';
+  const head = element('span', '', 'decision-option-head');
+  head.append(element('span', option.label, 'decision-option-label'));
+  if (option.recommended) head.append(element('span', t("推荐"), 'decision-option-badge'));
+  button.append(head);
+  if (option.effect) button.append(element('span', option.effect, 'decision-option-effect'));
+  if (option.recommended) button.classList.toggle('recommended', true);
+  return button;
+}
+// Long text a partner wrote shows its first lines and opens in place: nothing is cut off, so nothing
+// needs a way back to the rest. key keeps a block the user opened open across redraws.
+const FOLD_LINES = 3;
+const FOLD_CHARACTERS = 180;
+function foldableText(text, className = '', key = '') {
+  const value = String(text ?? '').trim();
+  const box = element('div', '', ['fold-text', className].filter(Boolean).join(' '));
+  box.append(element('p', value, 'fold-body'));
+  if (value.split('\n').length <= FOLD_LINES && [...value].length <= FOLD_CHARACTERS) return box;
+  const open = !!key && state.unfoldedTexts.has(key);
+  box.classList.toggle('folded', !open);
+  const toggle = element('button', open ? t("收起") : t("展开全文"), 'quiet-button fold-toggle'); toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.addEventListener('click', () => {
+    const opened = !box.classList.toggle('folded');
+    if (key) { if (opened) state.unfoldedTexts.add(key); else state.unfoldedTexts.delete(key); }
+    toggle.textContent = opened ? t("收起") : t("展开全文"); toggle.setAttribute('aria-expanded', String(opened));
+  });
+  box.append(toggle);
+  return box;
+}
 function taskAutoBlocked(task) { return task?.status === 'blocked' && !decisionBlockCauses.has(task.block_cause) && !taskQuotaHeld(task); }
 // A task the user withdrew stays listed but is never counted as work to do, done or delivered.
 function taskWithdrawn(task) { return task?.status === 'withdrawn'; }
@@ -428,11 +475,14 @@ function roomStopKind(room) {
   const value = snapshot && Object.hasOwn(snapshot, 'stop_kind') ? snapshot.stop_kind : room.stop_kind;
   return ['auto', 'quota_wait'].includes(value) ? value : null;
 }
+// Whole, never cut: a long one is folded where it is shown (foldableText).
 function blockedTaskReason(task) {
+  const { question } = taskAsk(task);
+  if (question) return question;
   if (task?.block_cause === 'permission_required') return t("需要权限确认：这一步要用到当前权限以外的操作。同意就按原计划做，不同意伙伴会换一种做法。");
   if (task?.block_cause === 'user_decision') {
     const raw = typeof task.blocked_reason === 'string' ? task.blocked_reason.trim() : '';
-    return raw && !blockCodePattern.test(raw) ? raw.length > 240 ? `${raw.slice(0, 240)}…` : raw : t("伙伴需要你定一个方向，具体问题见“讨论”。");
+    return raw && !blockCodePattern.test(raw) ? raw : t("伙伴需要你定一个方向，具体问题见“讨论”。");
   }
   if (task?.block_cause === 'external_dependency') return t("在等这个任务之外的条件，豆窝会定时让负责的伙伴复查。");
   return t("这项需要重新安排，豆窝会接着处理，不用你选。");
@@ -447,7 +497,8 @@ function stopReasonMessage(code) {
 }
 function blockedTaskTechnical(task) {
   const raw = typeof task?.blocked_reason === 'string' ? task.blocked_reason.trim() : '';
-  if (task?.block_cause === 'user_decision' && !blockCodePattern.test(raw)) return typeof task.block_cause === 'string' ? task.block_cause : '';
+  // With a question of its own, the partner's reason is the background behind it.
+  if (task?.block_cause === 'user_decision' && !blockCodePattern.test(raw) && !taskAsk(task).question) return typeof task.block_cause === 'string' ? task.block_cause : '';
   return [typeof task?.block_cause === 'string' ? task.block_cause : '', raw].filter(Boolean).join('\n');
 }
 function techDetails(raw, summary = t("技术细节")) {
@@ -466,24 +517,32 @@ function fillAnswerDraft(text) {
   message.value = combined; saveDraft(); renderControls(); message.focus();
 }
 function quickAnswers(task) {
-  if (task.block_cause !== 'permission_required') return [];
   const title = taskDisplayTitle(task.title || task.id);
+  // The partner's own options, named with the task so one reply can answer several.
+  const { options } = taskAsk(task);
+  if (options.length) return options.map((option) => [option, t("「{p0}」：{p1}", { p0: title, p1: option.label })]);
+  if (task.block_cause !== 'permission_required') return [];
   return [[t("同意，按原计划做"), t("同意「{p0}」需要的权限，按原计划继续。", { p0: title })],
     [t("不同意，换个做法"), t("不同意「{p0}」需要的权限，请换一种不需要这个权限的做法。", { p0: title })]];
 }
-function blockedTaskBody(task, canAnswer, className) {
-  const body = element('div', '', className);
-  body.append(element('p', blockedTaskReason(task)));
-  const answers = canAnswer ? quickAnswers(task) : [];
-  if (answers.length) {
-    const row = element('div', '', 'quick-row');
-    for (const [label, text] of answers) {
-      const button = element('button', label, 'btn sm'); button.type = 'button'; button.title = t("填入输入框：{p0}", { p0: text });
-      button.addEventListener('click', () => fillAnswerDraft(text));
-      row.append(button);
-    }
-    body.append(row, element('p', t("点选项只会把回复填进输入框，确认后再发送。"), 'quick-note'));
+// Options that fill the composer: the user still reviews and sends, and may add words of their own.
+function fillingOptions(answers) {
+  const row = element('div', '', 'quick-row decision-options');
+  for (const [choice, text] of answers) {
+    const button = typeof choice === 'string' ? element('button', choice, 'btn sm') : decisionOptionButton(choice);
+    button.type = 'button'; button.title = t("填入输入框：{p0}", { p0: text });
+    button.addEventListener('click', () => fillAnswerDraft(text));
+    row.append(button);
   }
+  return [row, element('p', t("点选项只会把回复填进输入框，确认后再发送。"), 'quick-note')];
+}
+// The question first, then what answers it (answer: the card's own control), then the background, folded.
+function blockedTaskBody(task, canAnswer, className, answer = null) {
+  const body = element('div', '', className);
+  body.append(foldableText(blockedTaskReason(task), 'task-ask', `${task.id}:${className}`));
+  const answers = canAnswer ? quickAnswers(task) : [];
+  if (answers.length) body.append(...fillingOptions(answers));
+  if (answer) body.append(answer);
   const raw = blockedTaskTechnical(task);
   if (raw) body.append(techDetails(raw));
   return body;
@@ -538,7 +597,8 @@ function nowSummary(snapshot) {
     const permission = blocked.length && blocked.every((task) => task.block_cause === 'permission_required');
     return { tone: 'ask', label: label(t("等你决定")), blocked, canAnswer,
       title: blocked.length ? permission ? t("有一步要你同意权限") : t("伙伴需要你定个方向") : t("伙伴有个问题要你回答"),
-      question: question.length > 220 ? `${(question.split('\n').find((line) => line.trim()) || question).slice(0, 200)}…` : question,
+      // Whole: a long one is folded in the card, never cut off.
+      question, options: question ? decisionOptions(next?.options) : [],
       text: [canAnswer ? t("在下面回复后，伙伴会沿原目标接着做。") : t("先看看问题；在你回复前豆窝不会重新开始。"), autoNote].filter(Boolean).join(' ') };
   }
   if (pauseCancelled(objective)) return { tone: 'go', label: label(t("进行中")), title: t("暂停已撤销"),
@@ -585,9 +645,13 @@ function nowSummary(snapshot) {
       const hands = membersWaitingOnUser(snapshot);
       if (hands.all) return { tone: 'stop', label: label(t("等你处理"), room.updated_at), title: t("伙伴的密钥或余额要你处理"),
         text: [doneNote, t("换好密钥或充值后，在“伙伴与额度”里点“检查连接”，豆窝会接着做。")].join(' ') };
+      // A partner whose own account refused its call does not come back with quota either.
+      const refused = (snapshot.members || []).filter((member) => objective?.retired_partners?.[member?.id]?.reason === 'partner_account_refused')
+        .map((member) => member.name || member.id);
       return { tone: 'stop', autoContinue: true, label: label(t("等额度恢复"), room.updated_at),
         title: t("伙伴额度都用完了，恢复后自动继续"), text: [doneNote, t("有伙伴额度恢复后豆窝会自己接着做，不用你操作。"),
-          ...(hands.names.length ? [t("{p0}的密钥或余额要你处理，换好后点“检查连接”。", { p0: hands.names.join(t("、")) })] : [])].join(' ') };
+          ...(hands.names.length ? [t("{p0}的密钥或余额要你处理，换好后点“检查连接”。", { p0: hands.names.join(t("、")) })] : []),
+          ...(refused.length ? [t("{p0}的账号拒绝了调用，需要你处理它的账号。", { p0: refused.join(t("、")) })] : [])].join(' ') };
     }
     // The host already tried as often as it will (auto_recovery below): no "will try again".
     if ((kind === 'auto' || kind === 'repeated') && snapshot.auto_recovery?.spent !== true) {
@@ -606,6 +670,11 @@ function nowSummary(snapshot) {
           text: [t("几秒后自动继续，不用你操作。"), doneNote].join(' ') };
     }
   }
+  // One partner's own account refused its call and nobody else can carry on
+  // (room_service._account_refused): say whose account, not "unconfirmed".
+  if (typeof snapshot.account_refused_by === 'string' && ['stopped', 'interrupted'].includes(status)) return { tone: 'stop',
+    label: label(t("等你处理账号"), room.updated_at), title: t("{p0} 的账号拒绝了调用", { p0: displayName(snapshot.account_refused_by) }),
+    text: [t("登录失效、密钥被拒或订阅没有权限，房间里没有别的伙伴能接着做。处理好它的账号后，说一声或点“继续”，豆窝会再试它一次。"), doneNote].join(' ') };
   // A stop with a known reason says that reason; only a result nobody can
   // name yet reads as "unconfirmed".
   const namedStop = ['stopped', 'interrupted'].includes(status) && (Object.hasOwn(executionLabels, stopReason) || Object.hasOwn(errorLabels, stopReason));
@@ -664,8 +733,8 @@ function renderNowCard() {
   if (blockedPrimary) actions.push({ id: 'refresh', label: t("重新读取状态"), className: 'btn', disabled: $('refresh').disabled });
   if (stop && summary.tone === 'go' && !summary.autoContinue) actions.push(nowAction('cancel-room', t("停止任务"), 'btn ghost danger'));
   else if (stop) delete stop.dataset.mirrored;
-  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), summary.tone, summary.label, summary.title, summary.text, summary.question,
-    (summary.blocked || []).map((task) => [task.id, task.title, task.blocked_reason, task.block_cause]), summary.canAnswer, $('message').disabled, actions,
+  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), summary.tone, summary.label, summary.title, summary.text, summary.question, summary.options,
+    (summary.blocked || []).map((task) => [task.id, task.title, task.blocked_reason, task.block_cause, task.block_ask]), summary.canAnswer, $('message').disabled, actions,
     state.nowFolded.has(snapshot.room.id)]);
   card.hidden = false;
   if (card.dataset.fingerprint === fingerprint) return;
@@ -675,7 +744,10 @@ function renderNowCard() {
   $('now-title').textContent = summary.title;
   $('now-text').textContent = summary.text;
   const detail = $('now-detail'); detail.replaceChildren();
-  if (summary.question) detail.append(element('p', summary.question, 'now-text'));
+  if (summary.question) {
+    detail.append(foldableText(summary.question, 'now-text', `${snapshot.room.id}:now-question`));
+    if (summary.options?.length && summary.canAnswer && !$('message').disabled) detail.append(...fillingOptions(summary.options.map((option) => [option, option.label])));
+  }
   // Decision tasks only; anything the service replans stays on the progress board.
   const blocked = summary.blocked || [];
   for (const task of blocked.slice(0, 3)) {
@@ -4829,7 +4901,8 @@ function renderCurrentTaskQuestion(result, snapshot, objective, expanded) {
   result.append(element('h2', t("当前需要处理")));
   for (const task of snapshot.team?.tasks || []) {
     if (next.origin === 'task_block' && taskNeedsUser(task)) {
-      result.append(element('p', t("{p0}：{p1}", { p0: taskDisplayTitle(task.title || task.id), p1: blockedTaskReason(task) }), 'detail-caption'));
+      result.append(foldableText(t("{p0}：{p1}", { p0: taskDisplayTitle(task.title || task.id), p1: blockedTaskReason(task) }), 'detail-caption',
+        `${task.id}:current-task-question`));
     }
   }
   const replanned = next.origin === 'task_block' ? (snapshot.team?.tasks || []).filter(taskAutoBlocked).length : 0;
@@ -5633,11 +5706,13 @@ function memberActivity(snapshot, member) {
     ? t("现在是只读权限，伙伴只能看不能改。要改文件，在“设置”里把权限换成 {p0}。", { p0: writablePermissionName(snapshot) })
     : isReadOnlyDiscussion(snapshot) ? t("回复和建议都在聊天里。要开工，切到“动手”再发一句话。") : t("查看这个目标的成果；只做了自查的部分会单独注明。"); }
   else if (!job && retired?.cleanup_confirmed === true) {
-    status = 'needs_user'; label = t("本轮暂不参与");
+    status = 'needs_user'; label = retired.reason === 'partner_account_refused' ? t("等你处理账号") : t("本轮暂不参与");
     const takeover = [...(snapshot.events || [])].reverse().find((event) => event.kind === 'task_taken_over' && event.previous_owner === id
       && event.owner && (snapshot.team?.tasks || []).some((entry) => entry.owner === event.owner && ['assigned', 'working', 'waiting_peer', 'review'].includes(entry.status) && (!event.task_id || entry.id === event.task_id)));
     const handedOn = takeover ? t("{p0} 正在接着做。", { p0: displayName(takeover.owner) }) : t("本轮安排保持。");
-    task = retired.reason === 'native_preflight_failed' ? t("模型服务连接失败，本目标不再安排它。{p0}", { p0: handedOn }) : t("此前额度受限。{p0}当前额度见下方。", { p0: handedOn });
+    task = retired.reason === 'native_preflight_failed' ? t("模型服务连接失败，本目标不再安排它。{p0}", { p0: handedOn })
+      : retired.reason === 'partner_account_refused' ? t("这位伙伴的账号拒绝了调用，需要你处理它的账号；其余伙伴继续。{p0}", { p0: handedOn })
+      : t("此前额度受限。{p0}当前额度见下方。", { p0: handedOn });
   }
   else if (!job && objective?.status === 'awaiting_continue') { label = t("阶段已交付"); task = t("下一步已列在交付卡；无需逐阶段接受。"); }
   else if (objective?.status === 'paused' && !job) { label = objectiveLabel(objective); task = pauseCancelled(objective) ? t("暂停已撤销，当前处理结束后接着推进。") : objective.pause_requested ? t("等当前处理结束后，不再派发下一项。") : t("当前进度保留，继续后接着处理原目标。"); }
@@ -5991,7 +6066,7 @@ function renderMembers(snapshot) {
     const retiredActivity = member && ((objective?.status === 'running' && snapshot.room.status === 'running') || objective?.status === 'paused')
       && activeEntry(snapshot.room) && !terminalTeamState(snapshot) && !member.identity_uncertain
       && ['idle', 'needs_user'].includes(member.status) && retirement?.cleanup_confirmed === true
-      && ['agent_quota_exhausted', 'subscription_limit_reached', 'native_preflight_failed'].includes(retirement.reason)
+      && ['agent_quota_exhausted', 'subscription_limit_reached', 'native_preflight_failed', 'partner_account_refused'].includes(retirement.reason)
       && !snapshot.jobs.some((job) => job.provider === provider && ['queued', 'working'].includes(job.status))
       ? memberActivity(snapshot, member) : null;
     const paused = objective?.status === 'paused' && !pauseCancelled(objective) && activeEntry(snapshot?.room) && !member?.identity_uncertain

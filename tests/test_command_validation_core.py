@@ -40,7 +40,9 @@ class CommandValidationTests(unittest.TestCase):
                   "reason":"Observed", "cause":"technical", "to":"codex", "text":"Question", "repair_paths":None,
                   "verdict":"accept", "decision":"complete", "summary":"Summary", "next_goal":None,
                   "scope_reference":"Original goal", "question":None, "proposal_digest":"a" * 64,
-                  "shares":{"claude":40, "codex":60}, "request_review":True}
+                  "shares":{"claude":40, "codex":60}, "request_review":True,
+                  "options":[{"label":"Keep it", "effect":"Nothing changes.", "recommended":True},
+                             {"label":"Change it", "effect":"The import needs a fix.", "recommended":False}]}
         for phase in ("plan", "coordinate", "work", "review", "help", "user", "checkpoint", "checkpoint_review"):
             kinds, fields = command_shape(team_phase=phase, native=True)
             for kind in kinds:

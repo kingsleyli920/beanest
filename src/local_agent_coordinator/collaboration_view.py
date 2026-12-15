@@ -67,6 +67,7 @@ def _with_display_i18n(view):
 _REASONS = {
     "all_partners_quota_exhausted": _system("伙伴的额度都用完了，进度已保留。有伙伴额度恢复后会自动继续。"),
     "native_preflight_failed": _system("伙伴的模型服务暂时连不上，提示词没有发出，已有工作不受影响。"),
+    "partner_account_refused": _system("这位伙伴的账号拒绝了调用，需要你处理它的账号；其余伙伴继续。"),
     "plan_read_only": _system("本轮只讨论方案，未保存文件修改；需要动手时可明确开始新一轮。"),
     "permission_read_only": _system("本轮统一为只读，不能修改文件或运行项目；需要动手时可在下一轮调整权限。"),
     "invalid_team_task": _system("伙伴提交的任务清单缺少有效信息，尚未接受这次交付。"),
@@ -203,7 +204,9 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
             tasks.append({"id": task["id"], "title": task["title"], "owner": task["owner"],
                           "status": task["status"], "waiting_for": "", "result": ""})
             continue
-        waiting = (_system("等伙伴重新分配文件后继续") if task["id"] in replanning else task.get("blocked_reason") or
+        # A task that asks the user waits on its short question; its background stays on its card.
+        waiting = (_system("等伙伴重新分配文件后继续") if task["id"] in replanning else
+                   (task.get("block_ask") or {}).get("question") or task.get("blocked_reason") or
                    (_system("等待 {p0} 的协助", names.get(task.get("help_to"), task.get("help_to"))) if task["status"] == "waiting_peer" else
                     _system("等待独立审核") if task["status"] == "review" else
                     _system("等待依赖：") + _listed(task["dependencies"]) if task["status"] == "assigned" and task["dependencies"] else ""))
@@ -240,6 +243,12 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
         next_action = (_system("不用你操作；有伙伴额度恢复后会自动继续。") if reason_code == "all_partners_quota_exhausted"
                        else _system("点“继续”再试一次；没有发出的工作不会重复。") if reason_code == "native_preflight_failed"
                        else _system("先核对停止原因和现有交付；未确认结果不会自动重跑。"))
+        refused_by = snapshot.get("account_refused_by")
+        if refused_by:
+            # One partner's own account refused its call and nobody else can carry on: say whose.
+            name = names.get(refused_by) or names.get(refused_by.split("~")[0]) or refused_by
+            reason = _system("{p0} 的账号拒绝了调用（登录失效、密钥被拒或订阅没有权限），房间里没有别的伙伴能接着做。", name)
+            next_action = _system("处理好 {p0} 的账号后，说一声或点“继续”，豆窝会再试它一次。", name)
     # While an objective advances by itself this generic question never shows:
     # what the user must decide comes as the objective's own needs_user with a
     # concrete question; everything else (reviews, re-splits, rework, a stale

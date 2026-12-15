@@ -283,7 +283,7 @@ function savedOutbox(storage) {
   const main = entries.find((entry) => entry.request.body.request_id === hint?.request_id) || entries.find((entry) => !entry.request.detached && !entry.request.intervened);
   return { scope: index.scope, request: main?.request || null, sidelined_requests: entries.filter((entry) => entry !== main), deleted_rooms: index.deleted_rooms };
 }
-async function browser({ language = 'zh-CN', languageStorage = new Map(), agents = catalog, rooms = [], projects = [], partners, saved, storage = new Map(), token = 'fictional-test-connection', route, taskModes = ['text'], desktopBridge, selectSaved = true, now = Date.now, selection = '', executionPolicySupport = false, continuousObjectiveSupport = executionPolicySupport, nativeProjectSupport = false, naturalContinuationSupport = false, roomLifecycleSupport = false, roomNativeSessionCleanupSupport = false, messageReceiptsSupport = false, projectDeletionSupport = false, naturalRuntimeSupport = false, partnerLifecycleSupport = false, locationHash = '', idbFailure, pagingSupport = false, hostOutboxScope = null, mediaSupport = false, codeStatusSupport = false, memberInvitationSupport = false, taskWithdrawalSupport = false, taskAnswerSupport = false, requestIdStart = 0 } = {}) {
+async function browser({ language = 'zh-CN', languageStorage = new Map(), agents = catalog, rooms = [], projects = [], partners, saved, storage = new Map(), token = 'fictional-test-connection', route, taskModes = ['text'], desktopBridge, selectSaved = true, now = Date.now, selection = '', executionPolicySupport = false, continuousObjectiveSupport = executionPolicySupport, nativeProjectSupport = false, naturalContinuationSupport = false, roomLifecycleSupport = false, roomNativeSessionCleanupSupport = false, messageReceiptsSupport = false, projectDeletionSupport = false, naturalRuntimeSupport = false, partnerLifecycleSupport = false, locationHash = '', idbFailure, pagingSupport = false, hostOutboxScope = null, mediaSupport = false, codeStatusSupport = false, memberInvitationSupport = false, taskWithdrawalSupport = false, taskAnswerSupport = false, taskAnswerOptionsSupport = false, requestIdStart = 0 } = {}) {
   const document = createDocument();
   const location = { hash: locationHash, pathname: '/', search: '' };
   const history = { replaceState(_state, _title, url) { location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; } };
@@ -316,7 +316,7 @@ async function browser({ language = 'zh-CN', languageStorage = new Map(), agents
       requests.push(request);
       let value = route ? await route(request, document, options) : undefined;
       if (value === undefined) {
-        if (url === '/api/status') value = { app: 'local-agent-rooms', agents, task_modes: taskModes, ...(executionPolicySupport || nativeProjectSupport || naturalContinuationSupport || roomLifecycleSupport || roomNativeSessionCleanupSupport || messageReceiptsSupport || projectDeletionSupport || naturalRuntimeSupport || partnerLifecycleSupport || pagingSupport || hostOutboxScope || mediaSupport || codeStatusSupport || memberInvitationSupport || taskWithdrawalSupport || taskAnswerSupport ? { ...(hostOutboxScope ? { user_outbox_scope: hostOutboxScope } : {}), ...(pagingSupport ? { transport_limits: { max_message_utf8_bytes: null, max_request_utf8_bytes: null, event_page_default_limit: 100, event_page_default_bytes: 262144, event_page_max_limit: 500, event_page_max_bytes: 8388608 } } : {}), capabilities: { ...(taskWithdrawalSupport ? { task_withdrawal_v1: true } : {}), ...(taskAnswerSupport ? { task_answer_v1: true } : {}), ...(memberInvitationSupport ? { room_member_invitation_v1: true } : {}), ...(codeStatusSupport ? { room_code_status_v1: true } : {}), ...(mediaSupport ? { room_media_v1: true } : {}), ...(hostOutboxScope ? { user_outbox_v1: true } : {}), ...(pagingSupport ? { room_paging_v1: true } : {}), ...(partnerLifecycleSupport ? { partner_lifecycle_operations: true } : {}), ...(naturalRuntimeSupport ? { natural_runtime_settings: true } : {}), ...(messageReceiptsSupport ? { message_receipts: true } : {}), ...(projectDeletionSupport ? { project_registration_deletion: true } : {}), ...(roomNativeSessionCleanupSupport ? { room_native_session_cleanup: true } : {}), ...(roomLifecycleSupport ? { room_lifecycle_operations: true } : {}), ...(executionPolicySupport ? { execution_policy: true } : {}), ...(continuousObjectiveSupport ? { continuous_objective: true } : {}), ...(nativeProjectSupport ? { native_project: true } : {}), ...(naturalContinuationSupport ? { natural_continuation: true } : {}) } } : {}) };
+        if (url === '/api/status') value = { app: 'local-agent-rooms', agents, task_modes: taskModes, ...(executionPolicySupport || nativeProjectSupport || naturalContinuationSupport || roomLifecycleSupport || roomNativeSessionCleanupSupport || messageReceiptsSupport || projectDeletionSupport || naturalRuntimeSupport || partnerLifecycleSupport || pagingSupport || hostOutboxScope || mediaSupport || codeStatusSupport || memberInvitationSupport || taskWithdrawalSupport || taskAnswerSupport || taskAnswerOptionsSupport ? { ...(hostOutboxScope ? { user_outbox_scope: hostOutboxScope } : {}), ...(pagingSupport ? { transport_limits: { max_message_utf8_bytes: null, max_request_utf8_bytes: null, event_page_default_limit: 100, event_page_default_bytes: 262144, event_page_max_limit: 500, event_page_max_bytes: 8388608 } } : {}), capabilities: { ...(taskWithdrawalSupport ? { task_withdrawal_v1: true } : {}), ...(taskAnswerSupport ? { task_answer_v1: true } : {}), ...(taskAnswerOptionsSupport ? { task_answer_options_v1: true } : {}), ...(memberInvitationSupport ? { room_member_invitation_v1: true } : {}), ...(codeStatusSupport ? { room_code_status_v1: true } : {}), ...(mediaSupport ? { room_media_v1: true } : {}), ...(hostOutboxScope ? { user_outbox_v1: true } : {}), ...(pagingSupport ? { room_paging_v1: true } : {}), ...(partnerLifecycleSupport ? { partner_lifecycle_operations: true } : {}), ...(naturalRuntimeSupport ? { natural_runtime_settings: true } : {}), ...(messageReceiptsSupport ? { message_receipts: true } : {}), ...(projectDeletionSupport ? { project_registration_deletion: true } : {}), ...(roomNativeSessionCleanupSupport ? { room_native_session_cleanup: true } : {}), ...(roomLifecycleSupport ? { room_lifecycle_operations: true } : {}), ...(executionPolicySupport ? { execution_policy: true } : {}), ...(continuousObjectiveSupport ? { continuous_objective: true } : {}), ...(nativeProjectSupport ? { native_project: true } : {}), ...(naturalContinuationSupport ? { natural_continuation: true } : {}) } } : {}) };
         else if (['/api/rooms', '/api/rooms?view=compact'].includes(url) && options.method === 'GET') value = { rooms };
         else if (url === '/api/projects' && options.method === 'GET') value = { projects };
         else if (['/api/partners', '/api/partners?view=compact'].includes(url) && options.method === 'GET') value = { partners: partners || agents, supported_adapters: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }] };
@@ -5891,6 +5891,30 @@ test('a partner retired because its model service never connected is not describ
   const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
   assert.match(ui.get('partner-activity-claude').textContent, /本轮暂不参与.*模型服务连接失败.*Codex 正在接着做/);
   assert.doesNotMatch(ui.get('partner-activity-claude').textContent, /额度/);
+});
+
+test('a partner whose own account refused its call asks the user to see to that account while the others go on', async () => {
+  // Catches a refused login or subscription shown as a quota limit, or as nothing the user can act on.
+  const saved = objectiveSnapshot({ status: 'running' });
+  saved.objective.retired_partners = { claude: { reason: 'partner_account_refused', cleanup_confirmed: true } };
+  saved.team = { run_id: saved.current_run.id, phase: 'working', tasks: [{ id: 'takeover-task', owner: 'codex', status: 'working', title: '真实接手任务' }] };
+  saved.events = [{ seq: 1, kind: 'task_taken_over', owner: 'codex', previous_owner: 'claude', task_id: 'takeover-task', created_at: 1000 }]; saved.jobs = [];
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  assert.match(ui.get('partner-activity-claude').textContent, /等你处理账号.*这位伙伴的账号拒绝了调用，需要你处理它的账号；其余伙伴继续。.*Codex 正在接着做/);
+  assert.doesNotMatch(ui.get('partner-activity-claude').textContent, /额度|本轮暂不参与/);
+});
+
+test('a room stopped on one account refusal names whose account, not an unconfirmed result', async () => {
+  // Catches the top card reading "结果待确认" or "协作因异常停止" when the room waits on one partner's account.
+  const saved = restartSnapshot(); saved.objective.stop_reason = 'native_provider_error';
+  saved.objective.execution_policy = { ...saved.current_run.execution_policy };
+  saved.stop_kind = null; saved.account_refused_by = saved.members[0].id;
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, continuousObjectiveSupport: true });
+  await settle();
+  assert.equal(ui.get('now-title').textContent, `${saved.members[0].name} 的账号拒绝了调用`);
+  assert.match(ui.get('now-label').textContent, /等你处理账号/);
+  assert.match(ui.get('now-text').textContent, /登录失效、密钥被拒或订阅没有权限，房间里没有别的伙伴能接着做。处理好它的账号后，说一声或点“继续”，豆窝会再试它一次。/);
+  assert.doesNotMatch(ui.get('now-card').textContent, /结果待确认|马上自动继续|不用你操作/);
 });
 
 test('a task the host moved before work began is named in the chat in both languages', async () => {
@@ -12156,6 +12180,122 @@ test('an older service, or a goal that has already stopped to ask, shows no answ
   const ui = await browser({ rooms: [asking.room], saved: asking, executionPolicySupport: true, taskWithdrawalSupport: true, taskAnswerSupport: true });
   await ui.click('tab-progress');
   assert.deepEqual(answerControls(ui), []);
+});
+
+const decisionQuestion = '新导出格式现在就换，还是先保留旧格式？';
+const decisionBackground = '夜间导入脚本按旧列名读取 orders.csv。\n换成新格式要先改导入脚本里的列映射，再补一次回填。\n这一步要动两个仓库，伙伴自己定不了。\n第四行背景：影响范围只有夜间任务。';
+function decisionFixture() {
+  const saved = waitingFixture();
+  saved.team.tasks[2] = { ...saved.team.tasks[2], blocked_reason: decisionBackground, block_ask: { question: decisionQuestion, options: [
+    { label: '先保留旧格式', effect: '下游不用改，新字段等下一轮再加。', recommended: true },
+    { label: '现在就换', effect: '今晚的导入会失败，要先改脚本。', recommended: false }] } };
+  return saved;
+}
+const optionButtons = (ui) => descendants(ui.get('progress-pane')).filter((node) => node.tagName === 'BUTTON' && node.dataset.answerOption);
+
+test('a task that asks with options shows the short question and one-click options that answer that task', async () => {
+  // Catches the partner's whole background shown as the question, options rendered as a letter list to type
+  // back, the recommended mark on the wrong option or missing, and a click sending anything but that option.
+  const saved = decisionFixture();
+  const sent = [];
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, taskWithdrawalSupport: true, taskAnswerSupport: true,
+    taskAnswerOptionsSupport: true, route(request) {
+      if (!request.path.endsWith('/answer-task')) return undefined;
+      sent.push(request.body); return saved;
+    } });
+  await ui.click('tab-progress');
+  const row = descendants(ui.get('progress-pane')).find((node) => node.tagName === 'LI' && /补测试/.test(node.textContent));
+  const question = descendants(row).find((node) => node.className === 'fold-body' && node.parentNode.className.includes('task-ask'));
+  assert.equal(question.textContent, '新导出格式现在就换，还是先保留旧格式？', 'the card leads with the short question, whole');
+  assert.equal(question.parentNode.className.includes('folded'), false, 'a short question is never folded');
+  const details = descendants(row).find((node) => node.tagName === 'DETAILS');
+  assert.notEqual(details.open, true, 'the background starts folded');
+  assert.equal(details.textContent.includes('夜间导入脚本按旧列名读取 orders.csv。'), true, 'the background is kept under the fold');
+  const options = optionButtons(ui);
+  assert.deepEqual(options.map((node) => node.dataset.answerOption), ['先保留旧格式', '现在就换']);
+  assert.equal(options[0].textContent, '先保留旧格式推荐下游不用改，新字段等下一轮再加。');
+  assert.equal(options[1].textContent, '现在就换今晚的导入会失败，要先改脚本。');
+  assert.equal(options[0].className.includes('recommended'), true); assert.equal(options[1].className.includes('recommended'), false);
+  const input = descendants(row).find((node) => node.tagName === 'INPUT' && node.dataset.answerTaskInput === 'T3');
+  assert.equal(input.placeholder, '想补充的话（可不填），或不选上面的，直接写你的决定', 'the input box stays for the user\'s own answer');
+
+  options[1].fire('click'); await settle();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(Object.keys(sent[0]).sort(), ['option', 'request_id', 'run_id', 'task_id', 'text']);
+  assert.deepEqual([sent[0].task_id, sent[0].option, sent[0].text], ['T3', '现在就换', '']);
+
+  const again = descendants(ui.get('progress-pane')).find((node) => node.tagName === 'INPUT' && node.dataset.answerTaskInput === 'T3');
+  again.value = '先在测试库试一次'; again.fire('input');
+  optionButtons(ui)[0].fire('click'); await settle();
+  assert.deepEqual([sent[1].task_id, sent[1].option, sent[1].text], ['T3', '先保留旧格式', '先在测试库试一次'], 'the words typed so far go with the option');
+  assert.notEqual(sent[1].request_id, sent[0].request_id);
+});
+
+test('an option refused because the question changed says so, and an older service gets the option as the user\'s words', async () => {
+  // Catches a stale option failing with a bare error code, and a click that an older service would refuse for its unknown field.
+  const saved = decisionFixture();
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, taskWithdrawalSupport: true, taskAnswerSupport: true,
+    taskAnswerOptionsSupport: true, route(request) {
+      if (request.path.endsWith('/answer-task')) return { error: 'task_answer_option_changed' };
+    } });
+  await ui.click('tab-progress');
+  optionButtons(ui)[0].fire('click'); await settle();
+  assert.match(ui.get('progress-pane').textContent, /伙伴刚换了问题或选项，看看最新的再选。/);
+
+  const sent = [];
+  const old = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, taskWithdrawalSupport: true, taskAnswerSupport: true, route(request) {
+    if (!request.path.endsWith('/answer-task')) return undefined;
+    sent.push(request.body); return saved;
+  } });
+  await old.click('tab-progress');
+  optionButtons(old)[1].fire('click'); await settle();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(Object.keys(sent[0]).sort(), ['request_id', 'run_id', 'task_id', 'text']);
+  assert.equal(sent[0].text, '现在就换');
+});
+
+test('a long question in the older shape shows its first lines and opens in place, never cut off', async () => {
+  // Catches the real card that ended in "……" with no way to read the rest: the partner's own long question was cut at 240
+  // characters, and a permission request at 900.
+  const saved = waitingFixture();
+  const long = ['先说明背景：这一轮要把导出从旧格式换成新格式。', '旧格式的夜间导入还在用，换了之后要改列映射。',
+    '新格式多了三个字段，下游报表暂时不读它们。', '如果现在不换，下一轮还要再改一次。', '请决定：现在换，还是先保留旧格式到下一轮？'].join('\n').repeat(3);
+  saved.team.tasks[2] = { ...saved.team.tasks[2], blocked_reason: long };
+  saved.team.tasks[1] = { ...saved.team.tasks[1], blocked_reason: '需要访问外部服务。'.repeat(120) };
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, taskWithdrawalSupport: true, taskAnswerSupport: true });
+  await ui.click('tab-progress');
+  const folds = () => descendants(ui.get('progress-pane')).filter((node) => node.className?.startsWith?.('fold-text'));
+  const asked = () => folds().find((node) => node.textContent.includes('先说明背景'));
+  assert.equal(asked().className.includes('folded'), true, 'long text starts folded to its first lines');
+  assert.equal(descendants(asked()).find((node) => node.className === 'fold-body').textContent, long, 'the whole text is there, not cut');
+  assert.equal(ui.get('progress-pane').textContent.includes('…'), false, 'nothing ends in an ellipsis');
+  const permission = folds().find((node) => node.textContent.includes('伙伴的原话'));
+  assert.equal(descendants(permission).find((node) => node.className === 'fold-body').textContent, `伙伴的原话：${'需要访问外部服务。'.repeat(120)}`);
+  const toggle = descendants(asked()).find((node) => node.tagName === 'BUTTON');
+  assert.equal(toggle.textContent, '展开全文'); assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  toggle.fire('click');
+  assert.equal(asked().className.includes('folded'), false);
+  assert.equal(toggle.textContent, '收起'); assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  saved.collaboration.summary = '一项真实分工更新'; await ui.poll();
+  assert.equal(asked().className.includes('folded'), false, 'what the user opened stays open when the board is drawn again');
+  const short = folds().find((node) => node.textContent.includes('写说明') || node.textContent.includes('用 A 方案'));
+  assert.equal(short === undefined || !short.className.includes('folded'), true);
+});
+
+test('a goal that stops to ask with options shows the question whole and options that fill the composer', async () => {
+  // Catches checkpoint options left out of the now card, the question cut short there, and an option sent without the user confirming.
+  const saved = objectiveSnapshot({ status: 'needs_user', decision: 'needs_user', scope: 'current_goal' });
+  saved.objective.can_answer = true; saved.objective.next_step.question = decisionQuestion;
+  saved.objective.next_step.options = [{ label: '先保留旧格式', effect: '下游不用改。', recommended: true }, { label: '现在就换', effect: '要先改导入脚本。', recommended: false }];
+  saved.room.status = 'needs_user'; saved.current_run.status = 'stopped'; saved.current_run.can_continue = true;
+  saved.collaboration.outcome.state = 'stopped';
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  const detail = ui.get('now-detail');
+  assert.equal(descendants(detail).find((node) => node.className === 'fold-body').textContent, decisionQuestion);
+  const buttons = descendants(detail).filter((node) => node.tagName === 'BUTTON' && node.className.includes('decision-option'));
+  assert.deepEqual(buttons.map((node) => node.textContent), ['先保留旧格式推荐下游不用改。', '现在就换要先改导入脚本。']);
+  buttons[1].fire('click'); await settle();
+  assert.equal(ui.get('message').value, '现在就换'); assert.equal(ui.posts().length, 0, 'the option only fills the composer');
 });
 
 test('a reply sent back for correction is a quiet line in the discussion, not a notice to check the round', async () => {
