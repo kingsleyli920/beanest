@@ -2421,11 +2421,64 @@ class TeamStore:
     @staticmethod
     def private_tidy_batches(db, room_id, provider=None):
         """Every batch of stranded private files the host handed to a partner, oldest first:
-        [{task_id, provider, run_id, paths, ...}] (see schedule_private_tidy)."""
+        [{task_id, provider, run_id, paths, ...}] (see schedule_private_tidy). With provider,
+        those handed to that identity and those taken from its copy (source)."""
         rows = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')="
-                          "'private_tidy_scheduled'" + (" AND json_extract(value_json,'$.provider')=?" if provider else "")
-                          + " ORDER BY seq", (room_id, provider) if provider else (room_id,)).fetchall()
+                          "'private_tidy_scheduled'" + (" AND (json_extract(value_json,'$.provider')=? "
+                                                        "OR json_extract(value_json,'$.source')=?)" if provider else "")
+                          + " ORDER BY seq", (room_id, provider, provider) if provider else (room_id,)).fetchall()
         return [json.loads(row[0]) for row in rows]
+
+    @staticmethod
+    def private_tidy_carry(db, room_id, task_id):
+        """What a tidy task takes in from another identity's copy: {source, files}, or None for one
+        about its partner's own copy (see schedule_private_tidy)."""
+        row = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')="
+                         "'private_tidy_scheduled' AND json_extract(value_json,'$.task_id')=? LIMIT 1",
+                         (room_id, task_id)).fetchone()
+        batch = json.loads(row[0]) if row else {}
+        return {"source": batch["source"], "files": batch["files"]} if batch.get("source") else None
+
+    @staticmethod
+    def private_tidy_carried(db, room_id, task_id, project=None):
+        """{path: sha256} of what the host brought into a tidy task's copy so far (record_private_tidy_carried),
+        into that private project only when one is given."""
+        return {file["path"]: file["sha256"] for row in db.execute(
+            "SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='private_tidy_carried' "
+            "AND json_extract(value_json,'$.task_id')=? ORDER BY seq", (room_id, task_id))
+            for event in [json.loads(row[0])] if project is None or event.get("project") == project
+            for file in event["files"]}
+
+    @staticmethod
+    def pending_tidy_releases(db, room_id, provider):
+        """What the host carried out of this identity's copy and has not yet put back there:
+        [{seq, task_id, files: [{path, sha256}]}] (see RoomService._release_carried_private)."""
+        through = db.execute("SELECT MAX(json_extract(value_json,'$.through')) FROM events WHERE room_id=? "
+                             "AND json_extract(value_json,'$.kind')='private_tidy_released' "
+                             "AND json_extract(value_json,'$.provider')=?", (room_id, provider)).fetchone()[0] or 0
+        return [{"seq": row[0], **{key: value for key, value in json.loads(row[1]).items() if key in {"task_id", "files"}}}
+                for row in db.execute(
+                    "SELECT seq,value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='private_tidy_carried' "
+                    "AND json_extract(value_json,'$.source')=? AND seq>? ORDER BY seq", (room_id, provider, through))]
+
+    def taken_task_paths(self, db, room_id, provider):
+        """The write paths (files or folders) of this round's tasks taken from this identity:
+        handed over or back to the pool from it, or worked on by it and now another's. What
+        its copy holds there is a cut-off call's half-done edit to work someone else does now."""
+        team = self.team(db, room_id)
+        if team is None:
+            return set()
+        run_id = team["current_run_id"]
+        taken = {row[0] for row in db.execute(
+            "SELECT json_extract(value_json,'$.task_id') FROM events WHERE room_id=? AND json_extract(value_json,'$.run_id')=? "
+            "AND json_extract(value_json,'$.kind') IN ('task_taken_over','task_returned_to_pool') "
+            "AND json_extract(value_json,'$.previous_owner')=?", (room_id, run_id, provider))}
+        taken.update(row[0] for row in db.execute(
+            "SELECT DISTINCT tj.task_id FROM team_jobs tj JOIN jobs j ON j.id=tj.job_id WHERE tj.room_id=? AND tj.run_id=? "
+            "AND tj.phase='work' AND j.provider=?", (room_id, run_id, provider)))
+        return {path for task in db.execute("SELECT id,owner,write_paths_json FROM shared_tasks WHERE room_id=? AND run_id=?",
+                                            (room_id, run_id))
+                if task["id"] in taken and task["owner"] != provider for path in json.loads(task["write_paths_json"])}
 
     @staticmethod
     def is_private_tidy(db, room_id, task_id):
@@ -2475,34 +2528,100 @@ class TeamStore:
         if not any(row[0] not in tidy for row in db.execute(
                 "SELECT id FROM shared_tasks WHERE room_id=? AND run_id=?", (room_id, team["current_run_id"]))):
             return False
-        partner = partner_of(provider)
-        if is_lane(provider):
-            sessions = self._parallel_room(db, room_id, [partner])
-            if partner not in sessions or parallel_sessions.lane_number(provider) > sessions[partner][0]:
-                return False
-        elif partner in self._held_back(db, room_id, strict=True):
+        if not self._tidy_callable(db, room_id, provider):
+            return False
+        if not is_lane(provider) and partner_of(provider) in self._held_back(db, room_id, strict=True):
             return False
         return paths is None or bool(paths) and not self._private_tidy_covered(db, room_id, provider, paths)
 
-    def _private_tidy_covered(self, db, room_id, provider, paths):
-        """Whether these files were handed to this identity already: each is in a batch whose
-        task is still on this board and was not delivered. Past TASK_AUTO_ATTEMPTS batches
-        in one round every file counts as handed over, so the host never keeps adding tasks."""
+    def _tidy_callable(self, db, room_id, provider):
+        """Whether this identity may be called in this round: its session usable (not out of
+        quota, not refused by its account, its identity known) and, for a parallel session,
+        its partner may run that many sessions now."""
+        if not self.objectives.session_available(db, room_id, provider):
+            return False
+        if is_lane(provider):
+            partner = partner_of(provider)
+            sessions = self._parallel_room(db, room_id, [partner])
+            return partner in sessions and parallel_sessions.lane_number(provider) <= sessions[partner][0]
+        return True
+
+    def _private_tidy_handed(self, db, room_id, provider, excluding_task=None):
+        """(how many batches of this identity's files were handed out in this round, the paths
+        of every batch handed to it or taken from its copy whose task is still on this board
+        and was not delivered, other than excluding_task's)."""
         team = self.team(db, room_id)
         batches = [batch for batch in self.private_tidy_batches(db, room_id, provider)
                    if batch.get("run_id") == team["current_run_id"]]
-        if len(batches) >= TASK_AUTO_ATTEMPTS:
-            return True
         rows = {row["id"]: row for row in db.execute("SELECT id,status FROM shared_tasks WHERE room_id=? AND run_id=?",
                                                        (room_id, team["current_run_id"]))}
         covered = set()
         for batch in batches:
             task = rows.get(batch["task_id"])
-            if task is not None and task["status"] not in {"accepted", "self_checked"}:
+            if task is not None and task["status"] not in {"accepted", "self_checked"} and task["id"] != excluding_task:
                 covered.update(batch["paths"])
-        return set(paths) <= covered
+        return sum(batch.get("source", batch["provider"]) == provider for batch in batches), covered
 
-    def schedule_private_tidy(self, db, room_id, provider, paths):
+    def _private_tidy_covered(self, db, room_id, provider, paths):
+        """Whether these files were handed to this identity already: each is in a batch whose
+        task is still on this board and was not delivered. Past TASK_AUTO_ATTEMPTS batches
+        in one round every file counts as handed over, so the host never keeps adding tasks."""
+        count, covered = self._private_tidy_handed(db, room_id, provider)
+        return count >= TASK_AUTO_ATTEMPTS or set(paths) <= covered
+
+    def private_tidy_held(self, db, room_id, provider, excluding_task=None):
+        """Casefolded paths in this identity's private copy that a tidy task already has, so they
+        are no stray file of it: those of a batch handed to it or taken from it whose task is
+        still open on this board (other than excluding_task), and those the host carried out of
+        it and has not put back yet (pending_tidy_releases)."""
+        if self.team(db, room_id) is None:
+            return set()
+        _, held = self._private_tidy_handed(db, room_id, provider, excluding_task)
+        held.update(file["path"] for entry in self.pending_tidy_releases(db, room_id, provider) for file in entry["files"])
+        return {path.casefold() for path in held}
+
+    def departed_tidy_sources(self, db, room_id, receiver):
+        """The identities whose files outside every task this free session may be handed now, best first.
+
+        An identity that cannot be called in this round (out of quota, refused by
+        its account, a parallel session beyond what its partner may run now, its
+        session unknown) never gets a tidy task of its own, so what its calls left
+        in its private copy would stay there with nobody to sort it out. Another
+        session of the same partner takes it first; any other partner only while
+        none of those may be handed a tidy task, and only one the board would give
+        pool work to. Only while the board would have its result reviewed by another
+        session (_review_choices: another partner, else a spare session of its own
+        partner): another session's files are never published on the receiver's own
+        check. An identity with a call queued or running is in use, not gone.
+        """
+        if not self.private_tidy_due(db, room_id, receiver):
+            return []
+        members = self.store.member_ids_in_transaction(db, room_id)
+        callable_ = {member: self._tidy_callable(db, room_id, member) for member in members}
+        sources = [member for member in members
+                   if member != receiver and not callable_[member] and not self._busy(db, room_id, member)]
+        if not sources:
+            return []
+        available = self.objectives.available_members(db, room_id)
+        reviewers, kind = self._review_choices(db, room_id, {"owner": receiver, "dependencies_json": "[]"}, available, probe=True)
+        if kind == "self_check" or not set(reviewers) - {receiver}:
+            return []
+        held, takes, found = self._held_back(db, room_id, strict=True), None, []
+        for source in sources:
+            partner = partner_of(source)
+            if partner_of(receiver) != partner:
+                if any(callable_[member] and (is_lane(member) or partner not in held)
+                       for member in members if partner_of(member) == partner):
+                    continue
+                if takes is None:
+                    able, _ = self._pool_takers(db, room_id, available)
+                    takes = able({"capability": "text", "write_paths_json": "[]"}, partner_of(receiver))
+                if not takes:
+                    continue
+            found.append(source)
+        return sorted(found, key=lambda source: partner_of(source) != partner_of(receiver))
+
+    def schedule_private_tidy(self, db, room_id, provider, paths, *, source=None, files=None):
         """Give one partner a task to sort out the files its private copy holds outside every task.
 
         paths are what the host just found there (RoomService._stranded_private_changes).
@@ -2516,9 +2635,26 @@ class TeamStore:
         remaining files too), nor after the user withdrew it. A batch whose task
         was delivered covers nothing: whatever is found after it, a later stop
         left. Returns the task id, or None.
+
+        With source, the files are another identity's that cannot be called in
+        this round (departed_tidy_sources), and files [{path, previous_sha256,
+        sha256}] are what its copy holds of each: the task's call begins with them
+        brought into this partner's own copy (RoomService._carry_departed_files),
+        and they count among that identity's batches, so the same files are not
+        handed out twice, to anyone, and its TASK_AUTO_ATTEMPTS cap holds.
         """
-        if not self.private_tidy_due(db, room_id, provider, paths):
-            return None
+        if source is None:
+            if not self.private_tidy_due(db, room_id, provider, paths):
+                return None
+        else:
+            if source not in self.departed_tidy_sources(db, room_id, provider):
+                return None
+            count, _ = self._private_tidy_handed(db, room_id, source)
+            held = self.private_tidy_held(db, room_id, source)
+            files = [file for file in files if file["path"].casefold() not in held]
+            if count >= TASK_AUTO_ATTEMPTS or not files:
+                return None
+            paths = [file["path"] for file in files]
         team = self.team(db, room_id)
         task_id = "R" + uuid4().hex[:15]
         if team["phase"] == "ready_for_user":
@@ -2528,7 +2664,8 @@ class TeamStore:
                    (room_id, team["current_run_id"], task_id, PRIVATE_TIDY_TITLE, _PRIVATE_TIDY_DESCRIPTION,
                     _PRIVATE_TIDY_ACCEPTANCE, "[]", "[]", "text", "assigned", provider))
         self.store._event(db, room_id, "private_tidy_scheduled", sender="system", provider=provider, task_id=task_id,
-                          run_id=team["current_run_id"], count=len(paths), paths=sorted(paths))
+                          run_id=team["current_run_id"], count=len(paths), paths=sorted(paths),
+                          **({"source": source, "files": sorted(files, key=lambda file: file["path"])} if source else {}))
         self.reconcile(db, room_id)
         return task_id
 
@@ -4135,18 +4272,7 @@ class TeamStore:
                           "AND tj.run_id=(SELECT current_run_id FROM teams WHERE room_id=tj.room_id) AND tj.task_id=? AND j.status IN ('queued','working')", (room_id, task["id"])).fetchone():
                 continue
             if task["status"] == "review":
-                # Another partner reviews when there is one. With nobody else, another session of the
-                # same partner reads the result fresh; only when it cannot open one does the session
-                # that made the result check it itself. A review never waits for a partner that is not here.
-                choices = roles.prefer([provider for provider in members if provider != partner_of(task["owner"])], "review",
-                                       self._abilities(db, room_id))
-                review_kind = "independent_review"
-                if not choices:
-                    clone = self._clone_reviewer(db, room_id, task)
-                    if clone is not None:
-                        choices, review_kind = [clone], "clone_review"
-                    elif self.objectives.session_available(db, room_id, task["owner"]):
-                        choices, review_kind = [task["owner"]], "self_check"
+                choices, review_kind = self._review_choices(db, room_id, task, members)
                 self_check = review_kind != "independent_review"
                 order = self._fair_order(db, room_id, choices)
                 # A partner whose private copy keeps a held-back task's edits to a file this result
@@ -4384,8 +4510,10 @@ class TeamStore:
                 room[member] = (limit, busy.get(member, 0))
         return room
 
-    def _lane_for(self, db, room_id, partner, task, by_id, limit):
-        """A session of this partner that is free to take the task: one it already has, else a new one."""
+    def _lane_for(self, db, room_id, partner, task, by_id, limit, *, create=True):
+        """A session of this partner that is free to take the task: one it already has, else a new one.
+
+        create=False only says which new one it would be, without adding it to the room."""
         existing = [row[0] for row in db.execute("SELECT provider FROM members WHERE room_id=? ORDER BY rowid", (room_id,))
                     if is_lane(row[0]) and partner_of(row[0]) == partner]
         free = [lane for lane in existing if self.objectives.session_available(db, room_id, lane)
@@ -4399,17 +4527,38 @@ class TeamStore:
             lane = parallel_sessions.lane_id(partner, number)
             if lane in existing:
                 continue
-            row = db.execute("SELECT name,adapter,bean_style FROM members WHERE room_id=? AND provider=?", (room_id, partner)).fetchone()
-            db.execute("INSERT INTO members(room_id,provider,name,status,adapter,bean_style) VALUES (?,?,?,'idle',?,?)",
-                       (room_id, lane, row["name"], row["adapter"], row["bean_style"]))
+            if create:
+                row = db.execute("SELECT name,adapter,bean_style FROM members WHERE room_id=? AND provider=?", (room_id, partner)).fetchone()
+                db.execute("INSERT INTO members(room_id,provider,name,status,adapter,bean_style) VALUES (?,?,?,'idle',?,?)",
+                           (room_id, lane, row["name"], row["adapter"], row["bean_style"]))
             return lane, False
         return None, False
 
-    def _clone_reviewer(self, db, room_id, task):
+    def _review_choices(self, db, room_id, task, members, *, probe=False):
+        """(who may review this task's result, best first; its review_kind), as the board picks them.
+
+        Another partner reviews when there is one. With nobody else, another session of the
+        same partner reads the result fresh; only when it cannot open one does the session
+        that made the result check it itself. A review never waits for a partner that is not
+        here. probe: only ask, as for a result not made yet, without opening a session.
+        """
+        choices = roles.prefer([provider for provider in members if provider != partner_of(task["owner"])], "review",
+                               self._abilities(db, room_id))
+        if choices:
+            return choices, "independent_review"
+        clone = self._clone_reviewer(db, room_id, task, probe=probe)
+        if clone is not None:
+            return [clone], "clone_review"
+        if self.objectives.session_available(db, room_id, task["owner"]):
+            return [task["owner"]], "self_check"
+        return [], "independent_review"
+
+    def _clone_reviewer(self, db, room_id, task, *, probe=False):
         """A free session of the partner that made the result, other than the one that made it.
 
         An existing one first; else a new one when the partner may run one more session
-        (its limit, its quota, its share). None when it cannot."""
+        (its limit, its quota, its share). None when it cannot. probe: name the new one
+        without adding it to the room."""
         partner = partner_of(task["owner"])
         sessions = [partner] + [row[0] for row in db.execute("SELECT provider FROM members WHERE room_id=? ORDER BY rowid", (room_id,))
                                 if is_lane(row[0]) and partner_of(row[0]) == partner]
@@ -4420,7 +4569,7 @@ class TeamStore:
         room = self._parallel_room(db, room_id, [partner])
         if partner not in room:
             return None
-        lane, _ = self._lane_for(db, room_id, partner, task, {}, room[partner][0])
+        lane, _ = self._lane_for(db, room_id, partner, task, {}, room[partner][0], create=not probe)
         return lane if lane != task["owner"] else None
 
     def _review_in_parallel(self, db, room_id, task, reviewers):

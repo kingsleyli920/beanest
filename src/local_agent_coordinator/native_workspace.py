@@ -574,6 +574,60 @@ def prepare_retained_workspace(destination, canonical_export, canonical_manifest
         raise
 
 
+def carry_changes(workspace, manifest, source_private, source_manifest, files, cancelled=None):
+    """Bring another private tree's unpublished changes into this one, in place.
+
+    files are [{path, previous_sha256, sha256}], sha256 None for a deletion. As
+    prepare_retained_workspace does against a fresh shared copy, each file is
+    carried only onto the published version it was changed from: both trees'
+    baselines must hold previous_sha256, and this tree must still hold exactly
+    that (no change, no conflict, no other file under the same name ignoring
+    case), so nothing newer is overwritten. The source must still hold sha256,
+    or still lack a deleted file; the bytes are verified as they are copied.
+    A file that does not meet this stays where it is; the source tree is never
+    changed. Returns the files this tree now holds as the source does.
+    """
+    root, source = _directory(workspace), _directory(source_private)
+    mine, theirs = _entries(manifest), _entries(source_manifest)
+    named = {name.casefold(): name for name in mine}
+    unsettled = {item.get("path") for listed in (manifest, source_manifest) for item in listed.get("conflicts", [])}
+    carried = []
+    for item in files:
+        _cancelled(cancelled)
+        try:
+            name, sha, previous = _path(item.get("path")), item.get("sha256"), item.get("previous_sha256")
+            if (sha == previous or named.get(name.casefold(), name) != name or name in unsettled
+                    or (mine.get(name) or {}).get("sha256") != previous or (theirs.get(name) or {}).get("sha256") != previous):
+                continue
+            target, origin = _file(root, name), _file(source, name)
+            if origin.exists() or origin.is_symlink():
+                if sha is None or not stat.S_ISREG(os.lstat(origin).st_mode) or _file_digest(origin) != sha:
+                    continue  # The source changed it again: it stays the source's.
+            elif sha is not None:
+                continue
+            if target.exists() or target.is_symlink():
+                if not stat.S_ISREG(os.lstat(target).st_mode):
+                    continue
+                here = _file_digest(target)
+            else:
+                here = None
+            if here != sha:  # Not carried already (an earlier call of the same task did).
+                if here != previous:
+                    continue
+                if sha is None:
+                    target.unlink()
+                else:
+                    _copy_verified(source, root, {"path": name, "sha256": sha, "bytes": origin.stat().st_size,
+                                                  "executable": bool(origin.stat().st_mode & 0o111)}, cancelled)
+            carried.append({"path": name, "sha256": sha})
+        except NativeWorkspaceError as error:
+            if error.code == "native_preparation_cancelled":
+                raise
+        except OSError:
+            continue
+    return carried
+
+
 def collect_changes(workspace, baseline_manifest, allowed_paths, *, resolved_conflicts=()):
     """Read every change to authorized paths; final owner/grant/CAS checks are external.
 

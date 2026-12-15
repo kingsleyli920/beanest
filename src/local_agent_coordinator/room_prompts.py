@@ -116,6 +116,15 @@ PRIVATE_TIDY_INSTRUCTION = (
     "deleted file). Change nothing else. Done means no file of the list is left undecided; complete this task with a "
     "result that says what you kept and for which work, and what you removed. ")
 
+# Added when those files were left by an identity that cannot be called in this round (RoomService._carry_departed_files).
+PRIVATE_TIDY_CARRIED_INSTRUCTION = (
+    "context.private_tidy.left_by counts the files of the list you did not write: another partner's session "
+    "(left_by.session, of partner left_by.partner) left them in its own private project, and it is no longer in this "
+    "round (out of quota, turned away by its account, or a session its partner may no longer run), so its calls cannot "
+    "sort them out. The host copied them into your private project, at the same paths, before this call began; the "
+    "list file marks each with \"left by\" and that session. They are yours to decide now, by the same rule: keep what "
+    "is part of work for this goal, remove the rest. ")
+
 
 ALLOCATE_INSTRUCTION = (
     "How this round's work is split among the members is the partners' own decision; it needs no confirmation from the user. "
@@ -1385,7 +1394,7 @@ class RoomPromptMixin:
         tidy_instruction = ""
         if job.get("private_tidy") is not None and job["team"]["job_phase"] == "work":
             context["private_tidy"] = job["private_tidy"]
-            tidy_instruction = PRIVATE_TIDY_INSTRUCTION
+            tidy_instruction = PRIVATE_TIDY_INSTRUCTION + (PRIVATE_TIDY_CARRIED_INSTRUCTION if job["private_tidy"].get("left_by") else "")
         rules = _Rules(partner_instruction + inspection_instruction + discussion_instruction + tidy_instruction)
         rules += (
             _DIRECTED_CONTEXT_INSTRUCTION +
