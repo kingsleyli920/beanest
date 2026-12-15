@@ -2570,9 +2570,10 @@ class TeamStore:
         in its private copy would stay there with nobody to sort it out. Another
         session of the same partner takes it first; any other partner only while
         none of those may be handed a tidy task, and only one the board would give
-        pool work to. Only while another partner is here to review what it keeps:
-        another session's files are never published on the receiver's own check
-        alone. An identity with a call queued or running is in use, not gone.
+        pool work to. Only while the board would have its result reviewed by another
+        session (_review_choices: another partner, else a spare session of its own
+        partner): another session's files are never published on the receiver's own
+        check. An identity with a call queued or running is in use, not gone.
         """
         if not self.private_tidy_due(db, room_id, receiver):
             return []
@@ -2583,7 +2584,8 @@ class TeamStore:
         if not sources:
             return []
         available = self.objectives.available_members(db, room_id)
-        if not any(partner_of(member) != partner_of(receiver) for member in available):
+        reviewers, kind = self._review_choices(db, room_id, {"owner": receiver, "dependencies_json": "[]"}, available, probe=True)
+        if kind == "self_check" or not set(reviewers) - {receiver}:
             return []
         held, takes, found = self._held_back(db, room_id, strict=True), None, []
         for source in sources:
@@ -4251,18 +4253,7 @@ class TeamStore:
                           "AND tj.run_id=(SELECT current_run_id FROM teams WHERE room_id=tj.room_id) AND tj.task_id=? AND j.status IN ('queued','working')", (room_id, task["id"])).fetchone():
                 continue
             if task["status"] == "review":
-                # Another partner reviews when there is one. With nobody else, another session of the
-                # same partner reads the result fresh; only when it cannot open one does the session
-                # that made the result check it itself. A review never waits for a partner that is not here.
-                choices = roles.prefer([provider for provider in members if provider != partner_of(task["owner"])], "review",
-                                       self._abilities(db, room_id))
-                review_kind = "independent_review"
-                if not choices:
-                    clone = self._clone_reviewer(db, room_id, task)
-                    if clone is not None:
-                        choices, review_kind = [clone], "clone_review"
-                    elif self.objectives.session_available(db, room_id, task["owner"]):
-                        choices, review_kind = [task["owner"]], "self_check"
+                choices, review_kind = self._review_choices(db, room_id, task, members)
                 self_check = review_kind != "independent_review"
                 order = self._fair_order(db, room_id, choices)
                 # A partner whose private copy keeps a held-back task's edits to a file this result
@@ -4500,8 +4491,10 @@ class TeamStore:
                 room[member] = (limit, busy.get(member, 0))
         return room
 
-    def _lane_for(self, db, room_id, partner, task, by_id, limit):
-        """A session of this partner that is free to take the task: one it already has, else a new one."""
+    def _lane_for(self, db, room_id, partner, task, by_id, limit, *, create=True):
+        """A session of this partner that is free to take the task: one it already has, else a new one.
+
+        create=False only says which new one it would be, without adding it to the room."""
         existing = [row[0] for row in db.execute("SELECT provider FROM members WHERE room_id=? ORDER BY rowid", (room_id,))
                     if is_lane(row[0]) and partner_of(row[0]) == partner]
         free = [lane for lane in existing if self.objectives.session_available(db, room_id, lane)
@@ -4515,17 +4508,38 @@ class TeamStore:
             lane = parallel_sessions.lane_id(partner, number)
             if lane in existing:
                 continue
-            row = db.execute("SELECT name,adapter,bean_style FROM members WHERE room_id=? AND provider=?", (room_id, partner)).fetchone()
-            db.execute("INSERT INTO members(room_id,provider,name,status,adapter,bean_style) VALUES (?,?,?,'idle',?,?)",
-                       (room_id, lane, row["name"], row["adapter"], row["bean_style"]))
+            if create:
+                row = db.execute("SELECT name,adapter,bean_style FROM members WHERE room_id=? AND provider=?", (room_id, partner)).fetchone()
+                db.execute("INSERT INTO members(room_id,provider,name,status,adapter,bean_style) VALUES (?,?,?,'idle',?,?)",
+                           (room_id, lane, row["name"], row["adapter"], row["bean_style"]))
             return lane, False
         return None, False
 
-    def _clone_reviewer(self, db, room_id, task):
+    def _review_choices(self, db, room_id, task, members, *, probe=False):
+        """(who may review this task's result, best first; its review_kind), as the board picks them.
+
+        Another partner reviews when there is one. With nobody else, another session of the
+        same partner reads the result fresh; only when it cannot open one does the session
+        that made the result check it itself. A review never waits for a partner that is not
+        here. probe: only ask, as for a result not made yet, without opening a session.
+        """
+        choices = roles.prefer([provider for provider in members if provider != partner_of(task["owner"])], "review",
+                               self._abilities(db, room_id))
+        if choices:
+            return choices, "independent_review"
+        clone = self._clone_reviewer(db, room_id, task, probe=probe)
+        if clone is not None:
+            return [clone], "clone_review"
+        if self.objectives.session_available(db, room_id, task["owner"]):
+            return [task["owner"]], "self_check"
+        return [], "independent_review"
+
+    def _clone_reviewer(self, db, room_id, task, *, probe=False):
         """A free session of the partner that made the result, other than the one that made it.
 
         An existing one first; else a new one when the partner may run one more session
-        (its limit, its quota, its share). None when it cannot."""
+        (its limit, its quota, its share). None when it cannot. probe: name the new one
+        without adding it to the room."""
         partner = partner_of(task["owner"])
         sessions = [partner] + [row[0] for row in db.execute("SELECT provider FROM members WHERE room_id=? ORDER BY rowid", (room_id,))
                                 if is_lane(row[0]) and partner_of(row[0]) == partner]
@@ -4536,7 +4550,7 @@ class TeamStore:
         room = self._parallel_room(db, room_id, [partner])
         if partner not in room:
             return None
-        lane, _ = self._lane_for(db, room_id, partner, task, {}, room[partner][0])
+        lane, _ = self._lane_for(db, room_id, partner, task, {}, room[partner][0], create=not probe)
         return lane if lane != task["owner"] else None
 
     def _review_in_parallel(self, db, room_id, task, reviewers):

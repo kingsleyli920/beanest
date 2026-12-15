@@ -101,6 +101,20 @@ class Tidying:
         target = Path(self.service.store.native_workspace(room_id, provider)["project"]) / path
         return target.read_bytes() if target.exists() else None
 
+    def retire_at_work(self, member):
+        """`member` finds its quota gone when its first work call is about to start; returns
+        the set of partners out of quota, which a case empties to let it back."""
+        out = {member}
+
+        async def guard(members):
+            if out & set(members) and self.room_id is not None and (await self.state())["team"]["phase"] == "working":
+                raise RoomError("agent_quota_exhausted")
+        self.service._guard_availability = guard
+        return out
+
+    async def until_handed_over(self):
+        return bool(self.scheduled(await self.state()))
+
 
 class UnconfirmedStopLeftovers(Tidying, kept.KeptSceneRecoveryTests):
     # Only the case below; the kept-scene cases run in their own module.
@@ -459,17 +473,6 @@ class StrandedPrivateFiles(Tidying, conflicts.PublishConflictHoldsTask):
         short = {"id": "objective", "continuation": {"previous_stop": {"unowned_private_changes": [{"provider": "codex", "paths": ["a.txt"]}]}}}
         self.assertIs(room_prompts._bounded_objective(short), short)
 
-    def retire_at_work(self, member):
-        """`member` finds its quota gone when its first work call is about to start; returns
-        the set of partners out of quota, which a case empties to let it back."""
-        out = {member}
-
-        async def guard(members):
-            if out & set(members) and self.room_id is not None and (await self.state())["team"]["phase"] == "working":
-                raise RoomError("agent_quota_exhausted")
-        self.service._guard_availability = guard
-        return out
-
     async def test_a_partner_out_of_quota_is_not_handed_its_files(self):
         # Codex plans, then finds its quota gone when its first work call is about to start. Catches a
         # tidy task handed to a partner nobody may call: it would wait on that partner and keep the goal
@@ -491,9 +494,6 @@ class StrandedPrivateFiles(Tidying, conflicts.PublishConflictHoldsTask):
         self.assertEqual(self.shared("tools/probe.py"), [])
         self.assertEqual(self.service._stranded_private_changes(self.room_id, "codex"),
                          ["drafts/outline.md", "drafts/todo.txt", "tools/probe.py"])
-
-    async def until_handed_over(self):
-        return bool(self.scheduled(await self.state()))
 
     async def test_files_a_partner_out_of_quota_left_go_to_another_partners_copy_and_what_it_keeps_is_reviewed(self):
         # The reported dead end: codex's sessions ran out of quota with files their cut-off calls had left in
@@ -766,6 +766,34 @@ class ParallelSessionLeftovers(Tidying, parallel.ParallelSessions):
         self.assertEqual(self.service._project(self.room_id).files_for_paths(["review-notes.txt"])[0]["content"],
                          "What the review checked.\n")
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
+
+    async def test_with_one_partner_left_its_other_session_reviews_what_one_session_keeps_of_the_departed_files(self):
+        # The room this was reported from: codex runs out of quota, and claude, the one partner left, runs two
+        # sessions, so every result there is reviewed by claude's other session. Catches codex's files waiting
+        # for good because no other partner is here to review, and the session that takes them reviewing its
+        # own result: the other session reviews it, what it keeps is published, what it removes is not.
+        self.limits = {"claude": 2, "codex": 2}
+        self.plan = [plan("T1"), plan("T2")]
+        self.leave_in_plan("codex", {"drafts/outline.md": "An outline an earlier call wrote.\n",
+                                     "tools/probe.py": "print('probe')\n"})
+        self.tidy_by(lambda cwd, context: (cwd / "drafts/outline.md").unlink())
+        self.retire_at_work("codex")
+        await self.create(["claude", "codex"])
+        await self.settle()
+        state = await self.state()
+        self.assertEqual(state["objective"]["status"], "complete", state["team"])
+        self.assertEqual(state["objective"]["retired_partners"]["codex"]["reason"], "agent_quota_exhausted")
+        self.assertEqual([(event["provider"], event["source"], event["paths"]) for event in kinds(state, "private_tidy_scheduled")],
+                         [("claude", "codex", ["drafts/outline.md", "tools/probe.py"])])
+        self.assertEqual([(task["owner"], task["reviewer"], task["review_kind"], task["status"], task["write_paths"])
+                          for task in self.tidy_tasks(state)],
+                         [("claude", "claude~x2", "clone_review", "accepted", ["tools/probe.py"])])
+        self.assertEqual([call["member"] for call in self.tidy_calls], ["claude"])
+        project = self.service._project(self.room_id)
+        self.assertEqual(project.metadata_for_paths(["drafts/outline.md"]), [])
+        self.assertEqual([(file["path"], file["content"], file["owner"]) for file in project.files_for_paths(["tools/probe.py"])],
+                         [("tools/probe.py", "print('probe')\n", "claude")])
+        self.assertEqual(self.service._stranded_private_changes(self.room_id, "codex"), [])
 
     async def test_a_session_its_partner_may_no_longer_run_has_its_note_sorted_out_by_that_partner_once(self):
         # Codex's second session reviews T1 and leaves a note in its own copy; codex may then run one session
