@@ -735,6 +735,60 @@ class RefusedAccountLeftovers(Tidying, refusal.AccountRefusal):
                          [("Ember's draft.\n", receiver)])
 
 
+    async def test_a_half_done_edit_to_a_task_taken_from_a_refused_partner_stays_put_and_only_its_stray_is_handed_over(self):
+        # Ember's planning call leaves a draft outside every task; its work call on its folder task starts a
+        # file in that folder, then its account turns the call away (403) and the task goes to another partner,
+        # who redoes it from the shared copy. Catches the half-done file being carried to a partner still
+        # working as if it were a stray, where it could be kept and published over the redone work; only the
+        # draft is handed over.
+        self.plan = [plan("T1", paths=["pkg1"]), plan("T2", paths=["pkg2"]), plan("T3", paths=["pkg3"])]
+        self.refused = {"ember"}
+        self.leave_in_plan("ember", {"drafts/ember.md": "Ember's draft.\n"})
+        base = self.fake.handler
+
+        async def handler(agent, context, cwd):
+            # A folder task: the work goes into a file of that folder.
+            if context["job"]["job_phase"] == "work" and context["task"]["title"] != PRIVATE_TIDY_TITLE:
+                for folder in context["task"]["write_paths"]:
+                    (cwd / folder).mkdir(parents=True, exist_ok=True)
+                    (cwd / folder / "main.py").write_text(f"# {context['task']['id']} by {context['self']}\n")
+                return native_reply(context, [{"type": "complete", "task_id": context["task"]["id"], "result": "Written."}])
+            result = base(agent, context, cwd)
+            return await result if inspect.isawaitable(result) else result
+        self.fake.handler = handler
+        self.tidy_by()
+        refuse = self.service.native_invoke
+
+        async def transport(agent, prompt, cwd, session_id=None, timeout=None, **options):
+            context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
+            if context["self"] == "ember" and context["job"]["job_phase"] == "work":
+                folder = context["task"]["write_paths"][0]
+                (cwd / folder).mkdir(parents=True, exist_ok=True)
+                (cwd / folder / "half.py").write_text("def half_done(:\n")
+            return await refuse(agent, prompt, cwd, session_id=session_id, timeout=timeout, **options)
+        self.service.native_invoke = transport
+        await self.create(["claude", "codex", "ember"])
+        await self.settle()
+        state = await self.state()
+        self.assertEqual(state["objective"]["status"], "complete", state["team"])
+        self.assertEqual(self.refusals, [("ember", "work", "T3")])
+        self.assertEqual([(event["task_id"], event["previous_owner"], event["owner"]) for event in kinds(state, "task_taken_over")],
+                         [("T3", "ember", "claude")])
+        self.assertEqual([(event["provider"], event["source"], event["paths"]) for event in kinds(state, "private_tidy_scheduled")],
+                         [("codex", "ember", ["drafts/ember.md"])])
+        self.assertEqual([call["member"] for call in self.tidy_calls], ["codex"])
+        self.assertEqual([(task["owner"], task["status"], task["write_paths"]) for task in self.tidy_tasks(state)],
+                         [("codex", "accepted", ["drafts/ember.md"])])
+        project = self.service._project(self.room_id)
+        self.assertEqual([(file["path"], file["content"], file["owner"]) for file in project.files_for_paths(["drafts/ember.md", "pkg3/main.py"])],
+                         [("drafts/ember.md", "Ember's draft.\n", "codex"), ("pkg3/main.py", "# T3 by claude\n", "claude")])
+        self.assertEqual(project.metadata_for_paths(["pkg3/half.py"]), [])
+        self.assertEqual((self.private(self.room_id, "codex", "pkg3/half.py"), self.private(self.room_id, "claude", "pkg3/half.py"),
+                          self.private(self.room_id, "ember", "pkg3/half.py")), (None, None, b"def half_done(:\n"))
+        # Still in ember's copy, outside every task of its own, and handed to nobody.
+        self.assertEqual(self.service._stranded_private_changes(self.room_id, "ember"), ["pkg3/half.py"])
+
+
 class ParallelSessionLeftovers(Tidying, parallel.ParallelSessions):
     locals().update({name: None for name in dir(parallel.ParallelSessions) if name.startswith("test_")})
 

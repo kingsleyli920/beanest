@@ -7750,7 +7750,9 @@ class RoomService(RoomPromptMixin):
         receiver's must still hold it unchanged: a file the shared copy changed since
         source last saw it would bring an older version back over a newer one, and one
         the receiver holds for a task of its own belongs to that task. Those stay where
-        they are (source sorts them out itself, should it be called again)."""
+        they are (source sorts them out itself, should it be called again). So does
+        anything under a task taken from source in this round (TeamStore.taken_task_paths):
+        that is a failed call's half-done edit to work another session now redoes, not a stray."""
         try:
             theirs, ours = self.store.native_workspace(room_id, source), self.store.native_workspace(room_id, receiver)
             if theirs is None or ours is None or theirs.get("partial_archive") or ours.get("partial_archive"):
@@ -7760,11 +7762,13 @@ class RoomService(RoomPromptMixin):
             named = {path.casefold(): path for path in base}
             unsettled = {item["path"].casefold() for state in (theirs, ours) for item in state.get("conflicts", [])}
             kept = self._kept_for_tasks(room_id, receiver)
+            taken = {path.casefold().rstrip("/") for path in self.store.taken_task_paths(room_id, source)}
             files = []
             for path in stranded:
                 folded = path.casefold()
                 if (folded in kept or folded in unsettled or named.get(folded, path) != path
-                        or before.get(path) != base.get(path)):
+                        or before.get(path) != base.get(path)
+                        or any(folded == root or folded.startswith(root + "/") for root in taken)):
                     continue
                 sha = self._private_digest(theirs, path)
                 if sha != before.get(path):

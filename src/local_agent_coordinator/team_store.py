@@ -2461,6 +2461,25 @@ class TeamStore:
                     "SELECT seq,value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='private_tidy_carried' "
                     "AND json_extract(value_json,'$.source')=? AND seq>? ORDER BY seq", (room_id, provider, through))]
 
+    def taken_task_paths(self, db, room_id, provider):
+        """The write paths (files or folders) of this round's tasks taken from this identity:
+        handed over or back to the pool from it, or worked on by it and now another's. What
+        its copy holds there is a cut-off call's half-done edit to work someone else does now."""
+        team = self.team(db, room_id)
+        if team is None:
+            return set()
+        run_id = team["current_run_id"]
+        taken = {row[0] for row in db.execute(
+            "SELECT json_extract(value_json,'$.task_id') FROM events WHERE room_id=? AND json_extract(value_json,'$.run_id')=? "
+            "AND json_extract(value_json,'$.kind') IN ('task_taken_over','task_returned_to_pool') "
+            "AND json_extract(value_json,'$.previous_owner')=?", (room_id, run_id, provider))}
+        taken.update(row[0] for row in db.execute(
+            "SELECT DISTINCT tj.task_id FROM team_jobs tj JOIN jobs j ON j.id=tj.job_id WHERE tj.room_id=? AND tj.run_id=? "
+            "AND tj.phase='work' AND j.provider=?", (room_id, run_id, provider)))
+        return {path for task in db.execute("SELECT id,owner,write_paths_json FROM shared_tasks WHERE room_id=? AND run_id=?",
+                                            (room_id, run_id))
+                if task["id"] in taken and task["owner"] != provider for path in json.loads(task["write_paths_json"])}
+
     @staticmethod
     def is_private_tidy(db, room_id, task_id):
         return task_id is not None and db.execute(

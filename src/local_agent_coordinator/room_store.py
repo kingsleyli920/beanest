@@ -6150,6 +6150,10 @@ class RoomStore:
         with self._connection() as db:
             return self._team.departed_tidy_sources(db, room_id, receiver)
 
+    def taken_task_paths(self, room_id, provider):
+        with self._connection() as db:
+            return self._team.taken_task_paths(db, room_id, provider)
+
     def private_tidy_held(self, room_id, provider, excluding_task=None):
         with self._connection() as db:
             return self._team.private_tidy_held(db, room_id, provider, excluding_task)
