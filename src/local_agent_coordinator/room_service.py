@@ -225,6 +225,12 @@ _DISPLAY_REUSE_MIN_COST = 0.15
 _LISTED_REUSE_MIN_COST = 0.02
 _DISPLAY_REUSE_MIN_SECONDS = 10
 _DISPLAY_REUSE_MAX_SECONDS = 30
+# Past its expiry, while nothing it can see has moved, a display read answers
+# with its last value and is computed again on a thread; for at most this long
+# past the expiry, after which a read computes it in place. Polled every 3 s,
+# the 10 s floor otherwise recomputed every long room on the shared loop at
+# every fourth poll (a 0.5-2.7 s stall every 12 s on a working service, 2026-12-14).
+_DISPLAY_STALE_SECONDS = 30
 # A display read that takes at least this long appends one line saying where its
 # time went to this file beside the room database, which is kept under this size.
 _SLOW_READ_SECONDS = 0.5
@@ -562,11 +568,13 @@ def _metadata_in_batches(project, paths):
 
 class _ReadTrace:
     """Where one display read spent its time: perf_counter laps summed per phase,
-    and a few sizes. Times and counts only, never a file, message or token."""
-    __slots__ = ("phases", "counts", "_last")
+    and a few sizes. Times and counts only, never a file, message or token.
+    notes: further fields of its log line, each made of times, counts and the
+    few fixed words of _display_note."""
+    __slots__ = ("phases", "counts", "notes", "_last")
 
     def __init__(self):
-        self.phases, self.counts = {}, {}
+        self.phases, self.counts, self.notes = {}, {}, {}
         self._last = time.perf_counter()
 
     def lap(self, phase):
@@ -583,6 +591,41 @@ class _ReadTrace:
 
 def _no_lap(_phase):
     pass
+
+
+def _display_note(how, trace=None):
+    """What one display read did, for its log line: "reused" or "stale" (its
+    last value, being computed again on a thread), or computed here and why:
+    "uncached" (never kept), "cheap" (last computed too fast to keep),
+    "cleared" (a request acted since), "failed" (its refresh on a thread
+    failed), "version" (something was recorded in the room), "expired" (past
+    even the stale bound). A computed row adds where its time went."""
+    if how in {"reused", "stale"}:
+        return {"read": how}
+    note = {"read": "computed", "why": how}
+    if trace is not None and trace.phases:
+        note["phases_ms"] = {phase: round(spent * 1000, 1) for phase, spent in trace.phases.items()}
+    return note
+
+
+_OBJECTIVE_DECIDES_OUTCOME = frozenset({"paused", "needs_user", "checkpoint"})
+
+
+def _outcome_reads_files(snapshot, active):
+    """Whether collaboration_view's outcome state can depend on the project's
+    files or on the objective's delivered files. The room list shows nothing
+    else of either, so a list row reads them only when this holds.
+
+    A paused, waiting or checkpointing objective sets the state by itself. A
+    running one never reaches the stale-delivery question or the delivery
+    check; only a finished round (ready_for_user, nothing active) reads the
+    files, to tell a stale delivery. Every other room reads them."""
+    status = (snapshot.get("objective") or {}).get("status")
+    if status in _OBJECTIVE_DECIDES_OUTCOME:
+        return False
+    if status == "running":
+        return (snapshot.get("team") or {}).get("phase") == "ready_for_user" and not active
+    return True
 
 
 def _append_bounded(path, data, limit):
@@ -705,6 +748,11 @@ class RoomService(RoomPromptMixin):
         self._action_audits = {}    # room -> the records that action's tree walk was made for
         self._action_projects = {}  # room -> (key, snapshot) of the project as that action last read it
         self._display_reads = {}
+        self._display_dropped = {}      # (read, room) -> why its kept value went (see _display_note)
+        self._display_refreshing = set()   # display reads being computed again on a thread
+        # Held only to test-and-set _display_reads entries, so a refresh ending
+        # on its thread cannot put back what a request has just dropped.
+        self._display_lock = threading.Lock()
         self._user_named = {}       # partner -> until when the user's own word outranks a quota block
         self._user_lifted = {}      # room -> partners whose quota hold the user's continue lifted
         self._signature_paths = {}
@@ -1792,7 +1840,14 @@ class RoomService(RoomPromptMixin):
             workspace["workspace_id"] = workspace["provider"]
         snapshot["member_invitation"] = self._member_invitation(snapshot)
         lap("store")
-        if snapshot["room"]["mode"] in PROJECT_MODES:
+        # A copy of the workers: a display read may run on a thread (see _display_read).
+        active = snapshot["room"]["id"] in self._captures or any(room == snapshot["room"]["id"] and not worker.done()
+                     for (room, _), worker in list(self._workers.items()))
+        execution = self._executions.get(snapshot["room"]["id"])
+        active = active or (execution is not None and not execution.done())
+        # A list row shows the outcome's state and nothing else of the files.
+        read_files = not list_view or _outcome_reads_files(snapshot, active)
+        if snapshot["room"]["mode"] in PROJECT_MODES and read_files:
             try:
                 workspace = self._project(snapshot["room"]["id"])
                 if (metadata_only or list_view) and isinstance(workspace, FolderWorkspace):
@@ -1848,13 +1903,9 @@ class RoomService(RoomPromptMixin):
             except (RoomError, ProjectWorkspaceError) as error:
                 snapshot["project"] = {"available": False, "error": error.code, "execution": "disabled"}
             lap("project")
-        active = snapshot["room"]["id"] in self._captures or any(room == snapshot["room"]["id"] and not worker.done()
-                     for (room, _), worker in self._workers.items())
-        execution = self._executions.get(snapshot["room"]["id"])
-        active = active or (execution is not None and not execution.done())
         if active:
             snapshot["room"].update(lifecycle_can_change=False, lifecycle_blocked_reason="room_lifecycle_busy")
-        if snapshot.get("objective"):
+        if snapshot.get("objective") and read_files:
             project = snapshot.get("project") or {}
             actual = {file["path"]: file for file in project.get("files", [])}
             deliveries = self.store.objective_deliveries(room_id)
@@ -4683,6 +4734,7 @@ class RoomService(RoomPromptMixin):
         started, trace = time.perf_counter(), _ReadTrace()
         result = self.store.list_rooms()
         trace.lap("store")
+        rows = trace.notes["rows"] = {}
         for room in result["rooms"]:
             operations = self.store.lifecycle_operations(room_id=room["id"])
             room["lifecycle_operation"] = operations[-1] if operations else None
@@ -4690,14 +4742,15 @@ class RoomService(RoomPromptMixin):
                 room.update(lifecycle_can_change=operations[-1]["status"] != "pending", lifecycle_blocked_reason=None)
                 room["work_activity"] = self._room_work_activity(self.store.snapshot(room["id"], events=False),
                                                                  self.store.job_roles(room["id"]))
+                trace.lap(room["id"][:8])
                 continue
             reason = self._room_lifecycle_reason(room["id"])
             room.update(lifecycle_can_change=reason is None, lifecycle_blocked_reason=reason)
-            def listed(room_id=room["id"], collaborates=bool(room.get("collaboration"))):
+            def listed(trace, room_id=room["id"], collaborates=bool(room.get("collaboration"))):
                 if not collaborates:
                     return {"work_activity": self._room_work_activity(self.store.snapshot(room_id, events=False),
                                                                       self.store.job_roles(room_id))}
-                snapshot = self._snapshot(room_id, list_view=True)
+                snapshot = self._snapshot(room_id, list_view=True, trace=trace)
                 fields = {"outcome_state": snapshot["collaboration"]["outcome"]["state"],
                           "stop_kind": self._listed_stop_kind(snapshot)}
                 if snapshot.get("objective"):
@@ -4709,9 +4762,12 @@ class RoomService(RoomPromptMixin):
                     fields["objective_goal"] = snapshot["objective"]["original_goal"]
                 fields["work_activity"] = snapshot["room"]["work_activity"]
                 return fields
-            room.update(self._display_read("listed", room["id"], listed,
-                                           min_cost=min(_LISTED_REUSE_MIN_COST, _DISPLAY_REUSE_MIN_COST))[0])
+            row = _ReadTrace()
+            fields, how = self._display_read("listed", room["id"], listed,
+                                             min_cost=min(_LISTED_REUSE_MIN_COST, _DISPLAY_REUSE_MIN_COST), trace=row)
+            room.update(fields)
             trace.lap(room["id"][:8])  # which room the list spent its time on
+            rows[room["id"][:8]] = _display_note(how, row)
         trace.counts["rooms"] = len(result["rooms"])
         self._note_slow_read("list", None, started, False, trace)
         result["lifecycle_operations"] = self.store.lifecycle_operations()
@@ -4769,15 +4825,23 @@ class RoomService(RoomPromptMixin):
 
     def display_changed(self, room_id=None):
         """Something acted on a room (or, with no room, on anything): the next
-        display read computes afresh."""
-        if room_id is None:
-            self._display_reads.clear()
-        else:
-            for key in [key for key in self._display_reads if key[1] == room_id]:
+        display read computes afresh. A refresh still running on a thread for
+        what was dropped is not kept when it ends (see _refresh_display_read)."""
+        with self._display_lock:
+            for key in [key for key in self._display_reads if room_id is None or key[1] == room_id]:
                 del self._display_reads[key]
+                self._display_dropped[key] = "cleared"
+            if len(self._display_dropped) > 256:
+                self._display_dropped.clear()
 
-    def _display_read(self, name, room_id, compute, *, min_cost=None):
+    @staticmethod
+    def _display_expiry(cost):
+        return min(_DISPLAY_REUSE_MAX_SECONDS, max(_DISPLAY_REUSE_MIN_SECONDS, 10 * cost))
+
+    def _display_read(self, name, room_id, compute, *, min_cost=None, trace=None):
         """A display read of a long room, reused while the room stands still.
+        compute(trace) computes it. Returns (value, how), how as _display_note
+        reads it.
 
         The window polls every few seconds, and a long room's state takes
         seconds to project on the one loop every request shares, so polling
@@ -4785,31 +4849,94 @@ class RoomService(RoomPromptMixin):
         only when it was slow to compute, nothing but a call's progress stream
         has been written to the room since, no request has acted on anything,
         and it is still young. What none of those can see (the clock, a
-        partner's availability, files a partner edits) shows when it expires.
-        Actions never read through here."""
+        partner's availability, files a partner edits) shows when it expires:
+        a read then answers with the last value, as _recovery_display does,
+        and the value is computed again on a thread, so the read after it
+        shows what that found. Something recorded in the room, or a request
+        that acted, is still read in place at once. Actions never read
+        through here."""
+        key = (name, room_id)
+        threshold = _DISPLAY_REUSE_MIN_COST if min_cost is None else min_cost
         version = self.store.structural_versions.get(room_id, 0)
-        cached = self._display_reads.get((name, room_id))
         now = time.monotonic()
-        if cached is not None and cached[0] == version and now < cached[1]:
-            return cached[2], True
+        refresh = None
+        with self._display_lock:
+            cached = self._display_reads.get(key)
+            if cached is None:
+                why = self._display_dropped.get(key, "uncached")
+            elif cached[0] != version:
+                why = "version"
+            elif now < cached[1]:
+                return cached[2], "reused"
+            elif now < cached[1] + _DISPLAY_STALE_SECONDS and not self._closed:
+                if key not in self._display_refreshing:
+                    self._display_refreshing.add(key)
+                    refresh = cached
+                why = None
+            else:
+                why = "expired"
+        if why is None:
+            if refresh is not None:
+                try:
+                    threading.Thread(target=self._refresh_display_read, daemon=True,
+                                     args=(key, compute, threshold, refresh)).start()
+                except RuntimeError:   # No thread to be had: compute it here.
+                    with self._display_lock:
+                        self._display_refreshing.discard(key)
+                    why = "expired"
+            if why is None:
+                return cached[2], "stale"
         started = time.perf_counter()
-        value = compute()
+        value = compute(trace if trace is not None else _ReadTrace())
         cost = time.perf_counter() - started
-        if cost >= (_DISPLAY_REUSE_MIN_COST if min_cost is None else min_cost):
-            if len(self._display_reads) >= 64:
-                self._display_reads.clear()
-            # Read the version again: computing may itself have recorded something.
-            self._display_reads[(name, room_id)] = (
-                self.store.structural_versions.get(room_id, 0),
-                time.monotonic() + min(_DISPLAY_REUSE_MAX_SECONDS, max(_DISPLAY_REUSE_MIN_SECONDS, 10 * cost)), value)
-        else:
-            self._display_reads.pop((name, room_id), None)
-        return value, False
+        with self._display_lock:
+            if cost >= threshold:
+                if len(self._display_reads) >= 64:
+                    self._display_reads.clear()
+                # Read the version again: computing may itself have recorded something.
+                self._display_reads[key] = (self.store.structural_versions.get(room_id, 0),
+                                            time.monotonic() + self._display_expiry(cost), value)
+                self._display_dropped.pop(key, None)
+            else:
+                self._display_reads.pop(key, None)
+                self._display_dropped[key] = "cheap"
+        return value, why
+
+    def _refresh_display_read(self, key, compute, threshold, replaced):
+        """One display read past its expiry, computed again on its own thread
+        while reads answer with its last value (see _display_read). What it
+        finds is kept only if nothing dropped or replaced that value meanwhile,
+        and is dated by the room's version from before it began: whatever was
+        recorded while it ran makes the next read compute in place."""
+        name, room_id = key
+        started, trace = time.perf_counter(), _ReadTrace()
+        try:
+            version = self.store.structural_versions.get(room_id, 0)
+            value = compute(trace)
+            cost = time.perf_counter() - started
+            with self._display_lock:
+                if self._display_reads.get(key) is replaced:
+                    if cost >= threshold:
+                        self._display_reads[key] = (version, time.monotonic() + self._display_expiry(cost), value)
+                    else:
+                        del self._display_reads[key]
+                        self._display_dropped[key] = "cheap"
+        except Exception:
+            # The room moved under it, or it failed some other way: drop what
+            # is shown, so the next read computes it in place.
+            with self._display_lock:
+                if self._display_reads.get(key) is replaced:
+                    del self._display_reads[key]
+                    self._display_dropped[key] = "failed"
+        finally:
+            with self._display_lock:
+                self._display_refreshing.discard(key)
+        self._note_slow_read(name + "_refresh", room_id, started, False, trace)
 
     async def read_room_state(self, room_id):
         self._available()
         started, trace = time.perf_counter(), _ReadTrace()
-        def compute():
+        def compute(trace):
             snapshot = self._snapshot(room_id, poll=True, metadata_only=True, trace=trace)
             trace.sizes(snapshot)
             # However long the room has run, its state is returned whole: a size
@@ -4817,13 +4944,15 @@ class RoomService(RoomPromptMixin):
             projected = room_projection.room_state(snapshot, self.store.job_roles(room_id), self._native_permission)
             trace.lap("projection")
             return projected
-        state, reused = self._display_read("state", room_id, compute)
+        state, how = self._display_read("state", room_id, compute, trace=trace)
+        reused = how in {"reused", "stale"}
         if reused:
             # The timeline is read separately and stays live: point the window
             # at the newest event so a call's progress keeps arriving.
             latest = self.store.latest_seq(room_id)
             if latest > state["through_seq"]:
                 state = {**state, "through_seq": latest}
+        trace.notes["display"] = _display_note(how)
         self._note_slow_read("state", room_id, started, reused, trace)
         return state
 
@@ -4831,13 +4960,16 @@ class RoomService(RoomPromptMixin):
         """A display read that took _SLOW_READ_SECONDS or more appends one line
         to slow-reads.jsonl beside the room database: when, which room, whether
         a cached answer was reused, the total and each phase in milliseconds,
-        and a few sizes. Nothing it fails to write can fail the read."""
+        a few sizes, and the trace's notes (for the list, what each row did).
+        A refresh on a thread (see _refresh_display_read) writes its own line,
+        read "listed_refresh" or "state_refresh"; it held up no request.
+        Nothing it fails to write can fail the read."""
         total = time.perf_counter() - started
         if total < _SLOW_READ_SECONDS:
             return
         try:
-            line = json.dumps({"at": round(time.time(), 3), "read": read, "room_id": room_id, "reused": reused,
-                               "total_ms": round(total * 1000, 1),
+            line = json.dumps({**trace.notes, "at": round(time.time(), 3), "read": read, "room_id": room_id,
+                               "reused": reused, "total_ms": round(total * 1000, 1),
                                "phases_ms": {phase: round(spent * 1000, 1) for phase, spent in trace.phases.items()},
                                "counts": trace.counts}, sort_keys=True, ensure_ascii=True)
             _append_bounded(self.store.path.parent / _SLOW_READ_LOG, (line + "\n").encode(), _SLOW_READ_LOG_BYTES)
