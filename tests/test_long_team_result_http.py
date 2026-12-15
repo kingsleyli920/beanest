@@ -96,11 +96,16 @@ class LongTeamResultHTTPTests(unittest.TestCase):
         stall, limit = scaled(stall), scaled(limit)
         start = changed = time.monotonic()
         seen = None
+        def idle():
+            return not any(room == room_id and not worker.done() for (room, _), worker in list(self.service._workers.items()))
+
         while True:
+            # Idle already when the read starts: a read that began while a worker was finishing
+            # its last step still describes the room as busy (its run "active").
+            was_idle = idle()
             code, value = self.request("GET", "/api/rooms/" + room_id)
             self.assertEqual(code, 200, value)
-            if (not any(job["status"] in {"queued", "working"} for job in value["jobs"])
-                    and not any(room == room_id and not worker.done() for (room, _), worker in list(self.service._workers.items()))):
+            if was_idle and not any(job["status"] in {"queued", "working"} for job in value["jobs"]) and idle():
                 return value
             now = time.monotonic()
             progress = (value["events"][-1]["seq"] if value["events"] else None,

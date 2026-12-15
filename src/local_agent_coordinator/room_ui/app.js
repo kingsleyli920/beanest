@@ -5831,7 +5831,10 @@ function renderPartnerActivity(snapshot) {
   $('partner-activity-note').textContent = state.connected ? '' : state.connectionChecked ? t("本地服务未连接，以下是上次读取到的状态。") : t("正在连接本地服务…");
 }
 
+// The host's own tasks carry fixed English titles (TeamStore.schedule_private_tidy); each reads in the page's language.
+const hostTaskTitles = { 'Sort out files your private copy holds outside every task': "整理工作副本里没归位的文件" };
 function taskDisplayTitle(title) {
+  if (typeof title === 'string' && Object.hasOwn(hostTaskTitles, title)) return t(hostTaskTitles[title]);
   return typeof title === 'string' ? title.replace(/^\s*\[(?:100|[1-9]?\d)%\]\s*/u, '').trim() || t("未命名任务") : t("子任务");
 }
 function teamMemberTask(snapshot, member) {
@@ -6568,9 +6571,12 @@ document.addEventListener('keydown', (event) => {
 });
 function renderNativeWorkspaceNotes(container, snapshot) {
   const workspaces = Array.isArray(snapshot.native_workspaces) ? snapshot.native_workspaces : [];
+  // Files outside every task in a copy whose partner already has a task to sort them out
+  // (the host's tidy task): told in one sentence, listed only on request.
+  const tidied = (workspace, item) => !!workspace.tidy && item.reason === 'native_path_not_owned';
   const issues = workspaces.flatMap((workspace) => [
     ...(Array.isArray(workspace.conflicts) ? workspace.conflicts.map((item) => ({ ...item, provider: workspace.provider, workspaceId: workspace.workspace_id, conflict: true })) : []),
-    ...(Array.isArray(workspace.blocked) ? workspace.blocked.map((item) => ({ ...item, provider: workspace.provider, workspaceId: workspace.workspace_id })) : []),
+    ...(Array.isArray(workspace.blocked) ? workspace.blocked.map((item) => ({ ...item, provider: workspace.provider, workspaceId: workspace.workspace_id, tidy: tidied(workspace, item) ? workspace.tidy : null })) : []),
   ]);
   if (!issues.length) return;
   const files = new Map();
@@ -6581,6 +6587,16 @@ function renderNativeWorkspaceNotes(container, snapshot) {
     if (!files.has(key)) files.set(key, { provider: item.provider, workspaceId: item.workspaceId, path: item.path, reports: [] });
     files.get(key).reports.push(item);
   }
+  // A file is handed over only when every report of it is: a conflict on the same file still asks for a look.
+  const handedOf = (file) => file.reports.every((item) => item.tidy) ? file.reports[0].tidy : null;
+  const pending = [...files.values()].filter((file) => !handedOf(file));
+  const handed = new Map();
+  for (const file of files.values()) {
+    if (!handedOf(file)) continue;
+    const identity = file.workspaceId || file.provider;
+    if (!handed.has(identity)) handed.set(identity, { provider: file.provider, tidy: handedOf(file), files: [] });
+    handed.get(identity).files.push(file);
+  }
   const roomId = snapshot.room.id;
   const evidence = issues.map((item) => [item.workspaceId || item.provider, item.path, item.reason, !!item.conflict, item.sha256 ?? null, item.canonical_sha256 ?? null,
     item.kind ?? null, item.baseline_sha256 ?? null, item.source_sha256 ?? null, item.candidate_sha256 ?? null])
@@ -6588,13 +6604,12 @@ function renderNativeWorkspaceNotes(container, snapshot) {
   const fingerprint = JSON.stringify(['native-workspace', evidence]);
   if (warningDismissals(roomId).values.has(fingerprint)) return;
   const wrapper = element('section', '', 'native-workspace-warning native-change-card');
-  wrapper.append(element('h3', t("有 {p0} 处工作副本改动待核对", { p0: files.size })), element('p', `${nativeChangeImpact(snapshot, [...files.values()])} ${t("工作副本尚未计入豆窝成果；主分支和 GitHub 状态见「交付」。")}`, 'detail-caption'));
+  if (pending.length) wrapper.append(element('h3', t("有 {p0} 处工作副本改动待核对", { p0: pending.length })), element('p', `${nativeChangeImpact(snapshot, pending)} ${t("工作副本尚未计入豆窝成果；主分支和 GitHub 状态见「交付」。")}`, 'detail-caption'));
   const reasons = { native_binary_not_imported: t("二进制改动尚未导入"), native_deletion_not_imported: t("删除操作尚未导入"),
     native_path_not_owned: t("超出本任务授权写入范围"), native_symlink_refused: t("符号链接未导入"), native_mode_change_not_imported: t("文件权限改动尚未导入"),
     native_change_too_large: t("改动超过本次导入范围"), native_merge_conflict: t("文件版本冲突"), native_unresolved_conflict: t("旧版本冲突尚未明确解决，改动未导入") };
-  const list = element('ul', '', 'native-change-files'); const additional = element('ul', '', 'native-change-files');
   let index = 0;
-  for (const file of files.values()) {
+  const fileRow = (file) => {
     const row = element('li', '', 'native-change-file'); const path = typeof file.path === 'string' ? file.path : t("文件路径未提供");
     row.append(element('strong', `${displayName(file.provider)} · ${path.split('/').at(-1)}`));
     const details = element('details', '', 'native-workspace-issues'); details.append(element('summary', t("技术细节")));
@@ -6611,11 +6626,25 @@ function renderNativeWorkspaceNotes(container, snapshot) {
     prepare.disabled = $('message').disabled || typeof file.path !== 'string'; prepare.addEventListener('click', () => prepareNativeChangeRequest(snapshot, file));
     actions.append(compare, prepare); row.append(actions);
     if (!file.workspaceId) row.append(element('p', t("暂时无法定位这份副本，不能查看差异。"), 'detail-caption'));
-    (index < 3 ? list : additional).append(row); index += 1;
+    index += 1;
+    return row;
+  };
+  if (pending.length) {
+    const list = element('ul', '', 'native-change-files'); const additional = element('ul', '', 'native-change-files');
+    pending.forEach((file, position) => (position < 3 ? list : additional).append(fileRow(file)));
+    wrapper.append(list);
+    if (pending.length > 3) {
+      const more = element('details', '', 'native-change-more'); more.append(element('summary', t("展开其余 {p0} 项", { p0: pending.length - 3 })), additional); wrapper.append(more);
+    }
   }
-  wrapper.append(list);
-  if (files.size > 3) {
-    const more = element('details', '', 'native-change-more'); more.append(element('summary', t("展开其余 {p0} 项", { p0: files.size - 3 })), additional); wrapper.append(more);
+  for (const group of handed.values()) {
+    const note = element('div', '', 'native-change-handed');
+    note.append(element('p', group.tidy.status === 'blocked'
+      ? t("{p0} 工作副本里有 {p1} 个文件还没归位。它整理这些文件的任务在等你处理。", { p0: displayName(group.provider), p1: group.files.length })
+      : t("{p0} 工作副本里有 {p1} 个文件还没归位，已交给它自己整理。", { p0: displayName(group.provider), p1: group.files.length })));
+    const list = element('ul', '', 'native-change-files'); group.files.forEach((file) => list.append(fileRow(file)));
+    const more = element('details', '', 'native-change-more native-change-handed-files'); more.append(element('summary', t("查看这些文件")), list);
+    note.append(more); wrapper.append(note);
   }
   const dismiss = warningDismissButton(roomId, fingerprint, () => { wrapper.hidden = true; }, 'dismiss-native-workspace-warning');
   dismiss.className = 'quiet-button'; dismiss.textContent = t("暂时忽略"); dismiss.setAttribute('aria-label', t("暂时忽略")); dismiss.title = t("暂时忽略");

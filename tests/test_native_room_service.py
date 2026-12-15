@@ -75,6 +75,15 @@ async def only_call_running(service, job_id):
     await poll_async(running, lambda value: not value)
 
 
+def tidied(snapshot, since=0):
+    """[(partner, files, task status, task paths)] for each task the host gave a partner, after event
+    since, to sort out the files its private copy held outside every task (TeamStore.schedule_private_tidy).
+    A file in it was found unpublished when the task was handed out, so no earlier step published it."""
+    tasks = {task["id"]: task for task in snapshot["team"]["tasks"]}
+    return [(event["provider"], event["paths"], tasks[event["task_id"]]["status"], sorted(tasks[event["task_id"]]["write_paths"]))
+            for event in snapshot["events"] if event["seq"] > since and event["kind"] == "private_tidy_scheduled"]
+
+
 def native_reply(context, commands=(), *, unchanged=(), resolved=()):
     _, fields = command_shape(team_phase=context["job"]["job_phase"], can_propose=context["self"] == context["team"]["plan_author"],
                               has_peers=len(context["members"]) > 1, native=True)
@@ -884,9 +893,11 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(told["unowned_private_changes"], stray)
         self.assertEqual([(call["provider"], call["error"], call["process_may_still_be_running"]) for call in told["ended_calls"]],
                          [("codex", "native_protocol_invalid", True)])
-        # The stray bytes are neither thrown away nor published; the call is not replayed.
+        # The restart neither throws the stray bytes away nor publishes them, and the call is not replayed:
+        # codex is given a task of its own for them, keeps them, and they are published through its review.
         self.assertEqual(private.read_text(), "UNKNOWN_PARTIAL = True\n")
-        self.assertEqual(self.service._project(room_id).files_for_paths(["main.py"])[0]["content"], "VALUE = 2\n")
+        self.assertEqual(tidied(after, since), [("codex", ["main.py"], "accepted", ["main.py"])])
+        self.assertEqual(self.service._project(room_id).files_for_paths(["main.py"])[0]["content"], "UNKNOWN_PARTIAL = True\n")
         self.assertNotIn(failed["id"], [call["context"]["job"]["id"] for call in self.fake.calls[count:]])
         self.assertNotEqual(after["current_run"]["id"], binding["run_id"])
 

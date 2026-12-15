@@ -17,7 +17,8 @@ from local_agent_coordinator.native_workspace import collect_changes
 from local_agent_coordinator import kimi_acp
 from test_kimi_native_setup import configuration
 from test_kimi_setup_http import SetupFixture
-from test_native_room_service import NativeTransport, native_reply, planned_owners
+from local_agent_coordinator.team_store import PRIVATE_TIDY_TITLE
+from test_native_room_service import NativeTransport, native_reply, planned_owners, tidied
 from test_team_store import proposal
 from fixtures.retired_nonwork_host import forced_readonly_recovery, reject_nonwork_hints, work_after_every_planner
 from wait_support import poll
@@ -301,7 +302,8 @@ class NativeNonworkHintsHTTPTests(unittest.TestCase):
                 self.work_started.set()
                 while not self.release_work.is_set():
                     await asyncio.sleep(.005)
-            (cwd / "result.md").write_text("Ordinary owned result.\n", encoding="utf-8")
+            if task["title"] != PRIVATE_TIDY_TITLE:  # The host's task for files outside every task keeps what is there.
+                (cwd / "result.md").write_text("Ordinary owned result.\n", encoding="utf-8")
             reply = native_reply(context, [{"type": "complete", "task_id": task["id"],
                                           "result": "The requested owned result is ready."}])
         elif phase == "review":
@@ -373,15 +375,20 @@ class NativeNonworkHintsHTTPTests(unittest.TestCase):
     def test_a_call_that_publishes_nothing_is_not_failed_for_a_free_file_it_left_changed(self):
         # Catches a coordinate call, and with it the team, failing because the
         # partner edited a file nobody holds in its private project. Nothing
-        # from that edit may reach the shared files.
+        # from that edit may reach the shared files with that call: the
+        # partner is given a task of its own for the file, keeps it here, and
+        # that task's review publishes it.
         self.hold_claude = False
         self.violation, self.hinted_jobs = "private_D", []
         self.create()
         final = self.wait(lambda value: value["objective"]["status"] == "complete")
         self.assertEqual(len(self.hinted_jobs), 1)
         self.assertFalse(any(job["error"] for job in final["jobs"]))
+        hinted = next(job for job in final["jobs"] if job["id"] == self.hinted_jobs[0])
+        self.assertEqual(tidied(final), [(hinted["provider"], [DOCS[0]], "accepted", [DOCS[0]])])
         for file in self.service._project(self.room_id).files_for_paths(list(DOCS)):
-            self.assertEqual(file["content"], "Existing canonical " + file["path"] + ".\n")
+            self.assertEqual(file["content"], "Unauthorized actual private edit.\n" if file["path"] == DOCS[0]
+                             else "Existing canonical " + file["path"] + ".\n")
 
     def test_nonwork_hints_cannot_hide_disk_json_or_resolution_changes(self):
         self.hold_claude = False
@@ -481,11 +488,14 @@ class NativeNonworkHintsHTTPTests(unittest.TestCase):
                          [(["invoke_interrupted", "team_scope_conflict"], [{"provider": "kimi", "paths": ["docs/one.md"]}], False)])
         self.assertFalse(any(call["context"].get("native_nonwork_inspection") for call in self.native.calls[calls:]))
         self.assertEqual(self.old_job_rows(ids), rows)
-        # The stray private bytes are kept where they were and never published.
+        # The stray private bytes are kept where they were, and the restart does not publish them: kimi is
+        # given a task of its own for them, keeps them here, and that task's review publishes them.
         self.assertEqual(private.read_text(), "A real unpublished private change.\n")
         self.assertNotEqual(previous, b"A real unpublished private change.\n")
+        self.assertEqual(tidied(final, abandoned[0]["seq"]), [("kimi", [DOCS[0]], "accepted", [DOCS[0]])])
         for file in self.service._project(self.room_id).files_for_paths(list(DOCS)):
-            self.assertEqual(file["content"], "Existing canonical " + file["path"] + ".\n")
+            self.assertEqual(file["content"], "A real unpublished private change.\n" if file["path"] == DOCS[0]
+                             else "Existing canonical " + file["path"] + ".\n")
 
     def test_recovery_uses_fresh_normal_coordination_at_the_original_full_access(self):
         stopped = self.bootstrap_legacy_stopped()

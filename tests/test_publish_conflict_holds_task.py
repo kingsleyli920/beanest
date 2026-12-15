@@ -19,6 +19,7 @@ import stat
 
 from local_agent_coordinator.project_workspace import ProjectWorkspaceError
 from local_agent_coordinator.room_service import RoomError
+from local_agent_coordinator.team_store import PRIVATE_TIDY_TITLE
 import test_confined_call_failure as confined
 import test_task_pool as pool
 
@@ -332,17 +333,22 @@ class PublishConflictHoldsTask(confined.ConfinedCallFailure):
         await self.create(["claude", "codex", "third"])
         await self.settle()
         state = await self.state()
-        self.assertEqual(self.workers(), {"T1": "claude", "T2": "codex", "T3": "third"})
+        tidy = [task for task in state["team"]["tasks"] if task["title"] == PRIVATE_TIDY_TITLE]
+        self.assertEqual(self.workers(), {"T1": "claude", "T2": "codex", "T3": "third", tidy[0]["id"]: "codex"})
         self.assert_nobody_cut_off(state)
         self.assertEqual(t2_calls, ["Left by an earlier call.\n", "Left by an earlier call.\n"])
         self.assertEqual(len(self.kinds(state, "format_correction_queued")), 1)
         self.assertNotIn("native_side_effects_unconfirmed", [job["error"] for job in state["jobs"]])
         self.assertEqual(self.work_jobs(state, "T3"), [("completed", None)], "the call running beside it finished")
-        self.assertEqual({task["id"]: task["status"] for task in state["team"]["tasks"]},
-                         {"T1": "accepted", "T2": "accepted", "T3": "accepted"})
+        self.assertEqual({task["id"]: (task["status"], task["write_paths"]) for task in state["team"]["tasks"]},
+                         {"T1": ("accepted", ["T1.py"]), "T2": ("accepted", ["T2.py"]), "T3": ("accepted", ["T3.py"]),
+                          tidy[0]["id"]: ("accepted", ["drafts/left.txt"])})
         self.assertEqual(self.shared_text("T2.py"), "# T2 by codex\n")
-        # The left file is neither published nor dropped: it stays where it was, for its owner to settle.
-        self.assertEqual(self.shared("drafts/left.txt"), [])
+        # The left file is neither published with T2 nor dropped: its owner settles it in a task of its
+        # own for files outside every task, keeps it here, and that task's review publishes it.
+        self.assertEqual(tidy[0]["owner"], "codex")
+        self.assertEqual([(file["owner"], file["content"]) for file in self.service._project(self.room_id).files_for_paths(["drafts/left.txt"])],
+                         [("codex", "Left by an earlier call.\n")])
         private = self.service.store.native_workspace(self.room_id, "codex")
         self.assertEqual((Path(private["project"]) / "drafts" / "left.txt").read_text(), "Left by an earlier call.\n")
         self.assertEqual(state["objective"]["status"], "complete", state["team"])

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from local_agent_coordinator import acp_client, kimi_acp, native_adapters
 from test_kimi_fenced_http import FencedACPFixture
-from test_native_room_service import native_reply
+from test_native_room_service import native_reply, tidied
 from test_team_store import proposal
 
 
@@ -276,8 +276,12 @@ class KimiFenceRecoveryHTTPTests(unittest.TestCase):
                     self.assertEqual(final['objective']['status'], 'complete', final['team'])
                     drift = [{'provider': 'claude', 'paths': ['outside-allowed.txt']}] if mutation == 'peer_drift' else []
                     self.assertEqual(abandoned['unowned_private_changes'], drift)
-                    # A file no task owns is reported, never published by the restart.
-                    self.assertEqual([file['path'] for file in final['project']['files']], ['notes.md'])
+                    # A file no task owns is reported, never published by the restart: its partner is given a
+                    # task of its own for it, keeps it here, and it is published through that task's review.
+                    self.assertEqual(tidied(final, abandoned['seq']),
+                                     [('claude', ['outside-allowed.txt'], 'accepted', ['outside-allowed.txt'])] if mutation == 'peer_drift' else [])
+                    self.assertEqual([file['path'] for file in final['project']['files']],
+                                     ['notes.md', 'outside-allowed.txt'] if mutation == 'peer_drift' else ['notes.md'])
                     if mutation == 'peer_drift':
                         self.assertEqual((Path(peer['project']) / 'outside-allowed.txt').read_text(), 'Unexpected drift.\n')
                 finally:

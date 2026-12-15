@@ -12,7 +12,7 @@ from uuid import uuid4
 from local_agent_coordinator import adapters, native_adapters
 from local_agent_coordinator.room_store import RoomError
 from test_kimi_work_quota_http import WorkQuotaFixture
-from test_native_room_service import native_reply, planned_owners
+from test_native_room_service import native_reply, planned_owners, tidied
 from test_team_store import proposal
 
 
@@ -257,8 +257,13 @@ class QuotaSuccessorSubmissionHTTPTests(unittest.TestCase):
         project = fixture.service._project(fixture.room_id).snapshot()
         published = {item['path']: (item['sha256'], item['owner']) for item in project['files']}
         # The reviewer later did its own task; the file it wrote while
-        # reviewing must not ride along with that task either.
-        self.assertEqual(sorted(published), ['final.md', 'first.md', 'second.md'])
+        # reviewing must not ride along with that task either. It is the
+        # reviewer's to decide in a task of its own for files outside every
+        # task: the fixture's partner keeps it, and that task's review publishes it.
+        reviewer = next(call['agent'] for call in fixture.submissions if call['phase'] == 'review')
+        self.assertEqual(tidied(final), [(reviewer, ['README.md'], 'accepted', ['README.md'])])
+        self.assertEqual(sorted(published), ['README.md', 'final.md', 'first.md', 'second.md'])
+        self.assertEqual(published['README.md'], (hashlib.sha256(b'Fictional unauthorized review edit.\n').hexdigest(), reviewer))
         self.assertEqual({name: published[name] for name in fixture.review_canonical_files}, fixture.review_canonical_files)
         self.assertEqual((fixture.source / 'README.md').read_bytes(), fixture.original_readme)
         tasks = {item['id']: item for item in final['team']['tasks']}
