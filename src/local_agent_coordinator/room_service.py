@@ -4680,7 +4680,9 @@ class RoomService(RoomPromptMixin):
 
     async def list_rooms(self, *, compact=False):
         self._available()
+        started, trace = time.perf_counter(), _ReadTrace()
         result = self.store.list_rooms()
+        trace.lap("store")
         for room in result["rooms"]:
             operations = self.store.lifecycle_operations(room_id=room["id"])
             room["lifecycle_operation"] = operations[-1] if operations else None
@@ -4709,6 +4711,9 @@ class RoomService(RoomPromptMixin):
                 return fields
             room.update(self._display_read("listed", room["id"], listed,
                                            min_cost=min(_LISTED_REUSE_MIN_COST, _DISPLAY_REUSE_MIN_COST))[0])
+            trace.lap(room["id"][:8])  # which room the list spent its time on
+        trace.counts["rooms"] = len(result["rooms"])
+        self._note_slow_read("list", None, started, False, trace)
         result["lifecycle_operations"] = self.store.lifecycle_operations()
         return room_projection.compact_rooms(result) if compact else result
 
