@@ -69,7 +69,10 @@ class NativeRevisionAncestorHTTPTests(unittest.TestCase):
                 directory = self.root / 'native-receipts' / room
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
                 receipt = directory / (str(uuid4()) + '.jsonl')
-                receipt.write_text(json.dumps({'channel':'stdout','data':{'type':'thread.started','thread_id':call['session_id']}}) + '\n')
+                # The thread Codex reports: the resumed one, or a new one when this round's first call starts a
+                # new session (a partner that finished a task moves at a new round, TeamStore.rotate_at_milestone).
+                thread = call['session_id'] or str(uuid4())
+                receipt.write_text(json.dumps({'channel':'stdout','data':{'type':'thread.started','thread_id':thread}}) + '\n')
                 started.set()
                 try:
                     await asyncio.Event().wait()

@@ -1,27 +1,23 @@
-"""Partners whose schema has no handoff field (Codex, Kimi) also move to a fresh session.
+"""Partners whose schema has no handoff field (Codex, Kimi) move to a new session at the same milestones.
 
-Claude writes its own record (test_round_handoff). The others cannot, so the
-host writes one from the task board and moves them only between tasks or
-rounds, once the session has grown large. Real SQLite and private trees; only
-the native transport is synthetic, reporting sizes the way each tool does:
-Codex and Kimi say how large the context is after a call (read from their
-own session files), and Codex's token counts are running totals per session.
-The rooms here use Codex; Kimi takes the same path (any adapter but Claude),
-and its size reading is tested in test_session_context.
+Claude writes its own record (test_round_handoff, test_milestone_handoff). The
+others cannot, so the host writes one from the task board when the session
+moves: at the first call about a task it has not touched once it has finished
+one, and at its first call of a new round. No size is read. Real SQLite and
+private trees; only the native transport is synthetic. The rooms here use
+Codex; Kimi takes the same path (any adapter without the handoff field).
 """
 import asyncio
-import json
 import unittest
-from unittest.mock import patch
 from uuid import uuid4
 
-from local_agent_coordinator import round_handoff
 from tests import test_native_room_service as native
 from tests import test_round_handoff as handoff_tests
 
 GOAL = "Update the existing value and preserve notes."
-NOTE = ("The host wrote this record from the task board when it moved this partner to a new session; what the "
-        "earlier session read, ran or decided without putting it in a task result is not in it.")
+NOTE = ("The host wrote this record from the task board when this partner moved to a new session; what the "
+        "earlier session read, ran or decided without putting it in a task result is not in it, but is in that "
+        "session's own log where context.earlier_session_log names one.")
 
 
 class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
@@ -45,25 +41,13 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
         self.task_ids = ["T1", "T2"]
         self.handoff_on, self.handoff_value, self.reject_once, self.record_once = set(), None, set(), set()
         self.independent = False
-        # What a call says about its session afterwards: context_tokens as read from the tool's own session file.
-        self.report = lambda agent, phase, task_id: {"context_tokens": 20_000 if phase in {"plan", "coordinate"} else 160_000}
-        # Tokens one call reads and writes; reported as running totals per session, the way Codex does.
-        self.spent = None
-        totals = {}
+        # What a call says about its session afterwards: a small context, as read from the tool's own session
+        # file. No decision may read it.
         invoke = self.service.native_invoke
 
         async def reporting(agent, prompt, cwd, session_id=None, **options):
             result = await invoke(agent, prompt, cwd, session_id=session_id, **options)
-            context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
-            phase, task_id = context["job"]["job_phase"], (context.get("task") or {}).get("id")
-            result.update(self.report(agent, phase, task_id) or {})
-            if self.spent is not None:
-                read, written = self.spent(agent, phase, task_id)
-                before = totals.get(result["session_id"], (0, 0))
-                totals[result["session_id"]] = (before[0] + read, before[1] + written)
-                result["usage"] = {"input_tokens": totals[result["session_id"]][0],
-                                   "cached_input_tokens": totals[result["session_id"]][0] // 2,
-                                   "output_tokens": totals[result["session_id"]][1]}
+            result["context_tokens"] = 20_000
             return result
         self.service.native_invoke = reporting
 
@@ -88,10 +72,9 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
             "source_run_id": state["current_run"]["id"], "goal": GOAL,
             "done": ['T1 "Deliver T1" (self_checked): Updated the file.'],
             "decisions": [], "unverified": [NOTE], "key_files": ["T1.py"]})
-        self.assertIn("previous round or task left", second["prompt"])
+        self.assertIn("the record the earlier session left when it finished its last task or round", second["prompt"])
         recorded = self.events(state, "task_handoff_recorded")
-        self.assertEqual([(event["provider"], event["written_by"], event["context_tokens"]) for event in recorded],
-                         [("codex", "host", 160_000)])
+        self.assertEqual([(event["provider"], event["written_by"]) for event in recorded], [("codex", "host")])
         # Mid-task the session stays: the review of T2 resumes the session that did T2.
         review = self.calls("review", "T2", "codex")[0]
         self.assertIsNotNone(review["session_id"])
@@ -99,15 +82,6 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("round_handoff", review["context"])
         checkpoint = self.calls("checkpoint", agent="codex")[0]
         self.assertEqual(checkpoint["session_id"], review["session_id"], "a checkpoint never starts a new session")
-
-    async def test_threshold_is_the_exact_boundary(self):
-        # Catches an off-by-one in the size at which a session is replaced.
-        for tokens, expected in ((149_999, []), (150_000, [("codex", "task")])):
-            with self.subTest(tokens=tokens):
-                await native.NativeRoomServiceTests.asyncTearDown(self)
-                await self.asyncSetUp()
-                self.report = lambda agent, phase, task_id: {"context_tokens": 20_000 if phase == "plan" else tokens}
-                self.assertEqual(self.rotations(await self.run_room()), expected)
 
     async def test_rework_of_a_task_keeps_the_session_that_did_it(self):
         # Catches a correction being made by a session that no longer remembers the attempt it corrects.
@@ -119,9 +93,9 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rotations(state), [("codex", "task")])
         self.assertIsNone(self.calls("work", "T2", "codex")[0]["session_id"])
 
-    async def test_a_reviewer_moves_before_a_task_it_has_not_seen_and_claude_keeps_its_own_rule(self):
-        # Catches a reviewer's session growing with every review, and the host record replacing Claude's own.
-        self.report = lambda agent, phase, task_id: ({"context_tokens": 160_000} if agent == "codex" and phase == "review" else {})
+    async def test_a_reviewer_moves_before_a_task_it_has_not_seen(self):
+        # Catches a reviewer's session growing with every review, and Claude, which left no record here, being
+        # kept on its old session instead of getting one the host writes.
         state = await self.run_room(participants=("claude", "codex"))
         reviews = self.calls("review", agent="codex")
         self.assertEqual([call["context"]["task"]["id"] for call in reviews], ["T1", "T2"])
@@ -129,36 +103,10 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(reviews[1]["session_id"])
         self.assertEqual(reviews[1]["context"]["round_handoff"]["done"], ['T1 "Deliver T1" (accepted, reviewed): Updated the file.'])
         self.assertEqual(reviews[1]["context"]["round_handoff"]["key_files"], [])
-        self.assertEqual(self.rotations(state), [("codex", "task")])
-        self.assertTrue(all(call["session_id"] for call in self.calls("work", agent="claude")))
-
-    async def test_running_totals_are_read_as_what_each_call_added(self):
-        # Catches a session's running total being taken for its size: 300,000 read over three calls is not
-        # a 300,000-token context, while one call that read 160,000 is.
-        self.report = lambda agent, phase, task_id: {}
-        self.spent = lambda agent, phase, task_id: (100_000, 1_000)
-        state = await self.run_room()
-        self.assertEqual(self.rotations(state), [])
-        await native.NativeRoomServiceTests.asyncTearDown(self)
-        await self.asyncSetUp()
-        self.report = lambda agent, phase, task_id: {}
-        self.spent = lambda agent, phase, task_id: (20_000, 500) if phase == "plan" else (160_000, 1_000)
-        state = await self.run_room()
-        self.assertEqual(self.rotations(state), [("codex", "task")])
-
-    async def test_a_partner_that_reports_nothing_moves_after_many_calls(self):
-        # Catches a session that reports no size growing for ever.
-        self.report = lambda agent, phase, task_id: {}
-        with patch.object(round_handoff, "HOST_HANDOFF_ROTATION_CALLS", 3):
-            state = await self.run_room()
-        self.assertEqual(self.rotations(state), [("codex", "task")])
-        self.assertIsNone(self.calls("work", "T2", "codex")[0]["session_id"])
-        self.assertIsNone(self.events(state, "task_handoff_recorded")[0]["context_tokens"])
-        await native.NativeRoomServiceTests.asyncTearDown(self)
-        await self.asyncSetUp()
-        self.report = lambda agent, phase, task_id: {}
-        with patch.object(round_handoff, "HOST_HANDOFF_ROTATION_CALLS", 4):
-            self.assertEqual(self.rotations(await self.run_room()), [])
+        self.assertEqual(self.rotations(state), [("claude", "task"), ("codex", "task")])
+        claude_t2 = self.calls("work", "T2", "claude")[0]
+        self.assertIsNone(claude_t2["session_id"])
+        self.assertEqual(claude_t2["context"]["round_handoff"]["unverified"], [NOTE])
 
     async def test_planning_in_the_middle_of_a_round_keeps_the_session_that_made_the_plan(self):
         # Catches the session being replaced between the plan and a later planning call of the same round,
@@ -167,8 +115,6 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
         # TeamStore._coordinate; a coordination resumed after a recovery). The host's ask is queued here,
         # through the store, once Codex's plan has ended and while Claude works on T1.
         # With a partner, Codex plans, is asked to coordinate, then reviews.
-        sizes = {"plan": 160_000, "coordinate": 165_000}
-        self.report = lambda agent, phase, task_id: ({"context_tokens": sizes.get(phase, 20_000)} if agent == "codex" else {})
         original, asked = self.fake.handler, []
 
         async def handler(agent, context, cwd):
@@ -188,17 +134,17 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(plan["session_id"])
         self.assertIsNotNone(coordinate["session_id"])
         self.assertNotIn("round_handoff", coordinate["context"])
-        # The first task it then takes up is the boundary.
-        review = self.calls("review", "T1", "codex")[0]
-        self.assertIsNone(review["session_id"])
-        self.assertEqual(review["context"]["round_handoff"]["done"], [])
-        self.assertEqual(self.rotations(state), [("codex", "task")])
+        # Planning is no milestone: the first task it then takes up goes on in the same session, and the
+        # next one, after that review accepted T1, is the boundary.
+        review_t1, review_t2 = self.calls("review", "T1", "codex")[0], self.calls("review", "T2", "codex")[0]
+        self.assertEqual(review_t1["session_id"], coordinate["session_id"])
+        self.assertNotIn("round_handoff", review_t1["context"])
+        self.assertIsNone(review_t2["session_id"])
+        self.assertEqual(self.rotations(state), [("claude", "task"), ("codex", "task")])
 
     async def test_the_first_call_of_a_new_round_moves_too(self):
-        # Catches a large session carried into the next round, where none of its tasks are left.
+        # Catches a session carried into the next round, where none of its tasks are left.
         self.task_ids = ["T1"]
-        # codex reviews T1 last in the first round, which leaves its session large.
-        self.report = lambda agent, phase, task_id: {"context_tokens": 160_000} if (agent, phase) == ("codex", "review") else {}
         created = await self.create(["claude", "codex"])
         await self.settle()
         room_id = created["room"]["id"]
@@ -225,28 +171,13 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
         later = self.calls(agent="codex")[before:]
         moved = [call for call in later if call["session_id"] is None]
         self.assertEqual(len(moved), 1)
-        # Its first call that plans, works or reviews; a checkpoint judges what the old session remembers.
-        eligible = [call for call in later if call["context"]["job"]["job_phase"] in {"plan", "coordinate", "work", "review"}]
-        self.assertIs(moved[0], eligible[0], "the round's first codex call starts fresh")
+        # Its first call of the round, whatever it is about: the round itself is the boundary.
+        self.assertIs(moved[0], later[0], "the round's first codex call starts fresh")
         self.assertEqual(moved[0]["context"]["round_handoff"]["source_run_id"], first["current_run"]["id"])
         self.assertEqual(moved[0]["context"]["round_handoff"]["done"], ['T1 "Deliver T1" (accepted, reviewed): Updated the file.'])
-        self.assertEqual(self.rotations(final), [("codex", "round")])
-
-
-class Estimate(unittest.TestCase):
-    def test_what_each_tool_reports_becomes_one_size(self):
-        estimate = round_handoff.session_context_estimate
-        # Read from the tool's own session file: taken as it is.
-        self.assertEqual(estimate({"context_tokens": 43_200, "values": {"input_tokens": 9_000_000}}, None, cumulative=True), 43_200)
-        # Claude's own counts: the last request's context.
-        self.assertEqual(estimate({"values": {"input_tokens": 1, "cache_read_input_tokens": 2, "cache_creation_input_tokens": 3}}, None), 6)
-        # A running total: what the call added since the previous report in the same session.
-        self.assertEqual(estimate({"values": {"input_tokens": 300_000, "output_tokens": 3_000}},
-                                  {"values": {"input_tokens": 200_000, "output_tokens": 2_000}}, cumulative=True), 101_000)
-        self.assertIsNone(estimate({"values": {"input_tokens": 300_000, "output_tokens": 3_000}}, None, cumulative=True))
-        self.assertIsNone(estimate({"values": {"input_tokens": 100, "output_tokens": 3_000}},
-                                   {"values": {"input_tokens": 200, "output_tokens": 2_000}}, cumulative=True))
-        self.assertIsNone(estimate(None, None))
+        # Claude moves at the follow-up, and again when its assessment's continue opens the next stage; Codex's
+        # new session has finished nothing by then, so it goes on.
+        self.assertEqual(self.rotations(final), [("claude", "round"), ("codex", "round"), ("claude", "round")])
 
 
 if __name__ == "__main__":

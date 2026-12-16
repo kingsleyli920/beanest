@@ -672,7 +672,7 @@ def claude_quota_recovery_proof(cwd, session_id, *, claimed_at, finished_at, val
     from datetime import datetime
     import stat
     session_id = str(uuid.UUID(session_id))
-    path = adapters.native_home('claude', home) / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(cwd)) / (session_id + '.jsonl')
+    path = session_context.claude_session_file(adapters.native_home('claude', home), cwd, session_id)
     if any(part.is_symlink() for part in (path, *path.parents)):
         return None
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
@@ -801,14 +801,15 @@ def claude_quota_recovery_proof(cwd, session_id, *, claimed_at, finished_at, val
 
 def native_command(agent, session_id=None, *, permission='read_only',
                    schema_json=None, schema_path=None, runtime_settings=None, user_language=None,
-                   readable_directory=None):
+                   readable_directories=()):
     """Build argv from this installation's documented CLI flags; never a shell.
 
-    readable_directory: a directory outside cwd the call must be able to read,
-    the call's own (its context file). Codex reads anywhere under every sandbox
-    used here; Claude Code's file tools read outside the working directories only
-    in bypassPermissions and not under --restricted or the user's
-    blockReadsOutsideWorkingDirectories, so it is added as a working directory.
+    readable_directories: directories outside cwd the call must be able to read:
+    the call's own (its context file) and the folder of the earlier session's
+    log. Codex reads anywhere under every sandbox used here; Claude Code's file
+    tools read outside the working directories only in bypassPermissions and not
+    under --restricted or the user's blockReadsOutsideWorkingDirectories, so they
+    are added as working directories.
     """
     if permission not in _PERMISSIONS:
         raise ValueError('invalid native permission')
@@ -859,9 +860,9 @@ def native_command(agent, session_id=None, *, permission='read_only',
         command = [adapters.find_claude(), '--settings', _claude_settings(rule),
                    '-p', '--output-format', 'stream-json', '--verbose',
                    '--permission-prompts', 'none', '--append-system-prompt', rule]
-        if readable_directory is not None:
+        if readable_directories:
             # A flag always follows: --add-dir takes every value up to the next one.
-            command += ['--add-dir', str(readable_directory)]
+            command += ['--add-dir', *(str(directory) for directory in readable_directories)]
         if permission in {'plan', 'full_access'}:
             command += ['--permission-mode', 'plan' if permission == 'plan' else 'bypassPermissions',
                         '--disallowedTools=' + _CLAUDE_WAKEUP_TOOLS]
@@ -2362,7 +2363,7 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                         on_activity=None, receipt_dir: Path | None = None,
                         progress_file: Path | None = None, on_process=None,
                         user_language: str | None = None, durable: NativeCall | None = None,
-                        context_file: Path | None = None) -> dict:
+                        context_file: Path | None = None, earlier_session_log: Path | None = None) -> dict:
     """Run one cancellable native turn; no implicit time or turn-count budget.
 
     Cancellation raises CancelledError *after* owned cleanup. Other failures
@@ -2383,6 +2384,11 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
     context_file is the call's complete context, which the prompt names: its
     path goes into BEANEST_CONTEXT_FILE, and its directory is made readable
     (see native_command).
+
+    earlier_session_log is the log of the session a milestone ended, which the
+    prompt names too; for Claude Code its folder is made readable the same way.
+    Codex, Kimi and dsh are given only the path in the prompt, as for the
+    context file.
     """
     if agent == 'kimi':
         from .kimi_acp import invoke_native as invoke_kimi
@@ -2470,11 +2476,11 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                 file.write(schema_json)
             schema_path = str(path)
         # Claude Code refuses to start with a directory to add that is not there.
-        readable = (Path(context_file).parent if context_file is not None and agent == 'claude'
-                    and Path(context_file).parent.is_dir() else None)
+        readable = [Path(path).parent for path in (context_file, earlier_session_log)
+                    if path is not None and agent == 'claude' and Path(path).parent.is_dir()]
         command = native_command(agent, session_id, permission=permission, schema_json=schema_json,
                                  schema_path=schema_path, runtime_settings=runtime_settings,
-                                 user_language=user_language, readable_directory=readable)
+                                 user_language=user_language, readable_directories=list(dict.fromkeys(readable)))
         if receipt_dir is not None:
             directory = Path(receipt_dir)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)

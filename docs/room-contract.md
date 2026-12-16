@@ -152,7 +152,7 @@ Claude 的原生官方限额诊断由同一分类器处理：可信 `usage_limit
 
 成员由 AgentRegistry 登记，内置 Claude Code、Codex 和 Kimi Code（Kimi 被发现后加入）；PartnerManager 可登记最多32个已支持适配器或待配置连接器的独立会话配置，不会默认创建额外配置。配置ID标识会话身份，adapter标识实际CLI，provider标识供应商；多配置不能算作多种工具或独立额度。status.agents 仅提供新房间可用成员的 id/name/avatar/adapter/provider/capabilities/usage_source/usage_fields；每间创建时保存所选成员、名称与接入描述；后续注册或启停不会自动改动它。用户显式邀请只追加新成员，不修改原成员身份、历史 job 或已冻结 run snapshot。`provider` 来自服务选择的 adapter，`session_id` 来自实际 CLI 输出并核对续接身份，不能由模型正文伪造。时间为 Unix 秒。成员状态包含 queued / working / waiting_peer / needs_user / idle / failed / cancelled / interrupted，未知明确显示 unknown。房间状态为 running / completed / ready_for_user / needs_user / failed / cancelled / interrupted / budget_exhausted / unknown。completed只表示旧协议本轮队列结束；ready_for_user只表示共享子任务已交付并满足适用检查、待用户验收；独立审核与self_checked须分别显示，都不表示用户目标已验收；用户接受本轮另由 `current_run.accepted_at` 及 `collaboration.outcome.state:"accepted"` 表示，房间仍可继续下一轮。使用量是供应商提供的最新快照，带来源与范围；无数据为 null，不求和冒充总消耗。
 
-事件使用数据库全局自增 seq，常见 kind：message、member_status、job_created、job_claimed、job_finished、room_status、warning、usage、artifact、team_command、run_started、run_accepted、format_correction_queued/finished、execution_queued/started/finished、native_cache_miss、round_handoff_recorded/invalid、partner_session_rotated。team建立后的新增事件记录当前run_id，旧事件不补写；执行事件中的run_id是执行ID，不能替代execution.team_run_id。team_command只记录受控动作类型与task_id；可见模型message和共享投影用于聊天呈现，不把原始commands结构或用量播进聊天。usage 事件在会话身份确认时带 session_id。native_cache_miss 是 Claude 续接调用的只读诊断：缓存读取为 0、写入不低于阈值，且距同一会话上一次 usage 不到 5 分钟时记录 provider、job_id、run_id、phase、cache_creation_input_tokens、seconds_since_previous_call，不存提示词或响应正文，不影响调度；room_state 以 latest_native_cache_miss 给出房间最近一条；round_handoff_recorded 同理由 latest_round_handoff 给出。每种只保存所需可见字段；不保存供应商隐藏推理、工具参数、凭据或原始诊断。执行程序的输出另存为脱敏、截断的不可信观察，不进入正常 message。重连读取 snapshot 恢复时间线，不重新推理。
+事件使用数据库全局自增 seq，常见 kind：message、member_status、job_created、job_claimed、job_finished、room_status、warning、usage、artifact、team_command、run_started、run_accepted、format_correction_queued/finished、execution_queued/started/finished、native_cache_miss、round_handoff_recorded/invalid、task_handoff_recorded、session_milestone、partner_session_rotated。team建立后的新增事件记录当前run_id，旧事件不补写；执行事件中的run_id是执行ID，不能替代execution.team_run_id。team_command只记录受控动作类型与task_id；可见模型message和共享投影用于聊天呈现，不把原始commands结构或用量播进聊天。usage 事件在会话身份确认时带 session_id。native_cache_miss 是 Claude 续接调用的只读诊断：缓存读取为 0、写入不低于阈值，且距同一会话上一次 usage 不到 5 分钟时记录 provider、job_id、run_id、phase、cache_creation_input_tokens、seconds_since_previous_call，不存提示词或响应正文，不影响调度；room_state 以 latest_native_cache_miss 给出房间最近一条；round_handoff_recorded 同理由 latest_round_handoff 给出。每种只保存所需可见字段；不保存供应商隐藏推理、工具参数、凭据或原始诊断。执行程序的输出另存为脱敏、截断的不可信观察，不进入正常 message。重连读取 snapshot 恢复时间线，不重新推理。
 
 ## 工作方式与直接阅读
 
@@ -242,7 +242,7 @@ Claude额度读取使用本机原生stream-json控制通道，仅发送initializ
 
 清单还没写出时，成员的规划回复被拒、纠正一次后仍被拒，就暂时不再给它派规划调用；还需要的规划成员都这样时停下并记原因。拒绝只对它当时答的那版任务板有效，任务板变了而它还没规划过时，主机再派一次规划调用并记 `planner_asked_again`（带 `provider`、`run_id`、`revision`）。清单一写出就进入工作，之前被拒的成员直接从任务池领活。
 
-上述commands是存储的逻辑形状。原生严格schema按当前作业阶段限制type，采用14字段的固定封闭对象，未使用的字段必须为null；服务只剥离这份确切传输形状，随后仍按逻辑命令的完整键集、权限和任务版本校验。Claude原生调用例外：同一房间各阶段发送字节相同的并集schema，否则每次换阶段续接都会让整段提示词缓存失效；命令类型、can_propose和review/checkpoint_review的reason、checkpoint的summary非空，改由服务按作业真实阶段校验，违反时仍返回invalid_team_commands。自定义适配器可继续返回精简逻辑形状，未知、缺失或非空的多余字段不会被静默丢弃。Claude 并集schema的命令对象多一个传输字段 `handoff`（可为null），不进入逻辑命令；只有 checkpoint 命令携带时才被服务读取，其他命令即使填了也直接忽略，不触发格式纠错。消息不能为空且最多100000字符（`MAX_PARTNER_TEXT`）；propose.id必须是非空稳定标识，claim等task_id须引用同一标识，例如T1；仅未使用字段为null。规划阶段按确切清单版本去重；同一状态无进展不会无限唤醒成员。这里只描述协议，真实模型效果须单独记录。
+上述commands是存储的逻辑形状。原生严格schema按当前作业阶段限制type，采用14字段的固定封闭对象，未使用的字段必须为null；服务只剥离这份确切传输形状，随后仍按逻辑命令的完整键集、权限和任务版本校验。Claude原生调用例外：同一房间各阶段发送字节相同的并集schema，否则每次换阶段续接都会让整段提示词缓存失效；命令类型、can_propose和review/checkpoint_review的reason、checkpoint的summary非空，改由服务按作业真实阶段校验，违反时仍返回invalid_team_commands。自定义适配器可继续返回精简逻辑形状，未知、缺失或非空的多余字段不会被静默丢弃。Claude 并集schema的命令对象多一个传输字段 `handoff`（可为null），不进入逻辑命令；只有 work 的 complete、review 的 accept 和 checkpoint 命令携带时才被服务读取，其他命令即使填了也直接忽略，不触发格式纠错。消息不能为空且最多100000字符（`MAX_PARTNER_TEXT`）；propose.id必须是非空稳定标识，claim等task_id须引用同一标识，例如T1；仅未使用字段为null。规划阶段按确切清单版本去重；同一状态无进展不会无限唤醒成员。这里只描述协议，真实模型效果须单独记录。
 
 
 ### 就地答复等用户的任务
@@ -284,11 +284,20 @@ Claude额度读取使用本机原生stream-json控制通道，仅发送initializ
 
 ### 轮次交接与换新会话
 
-Claude 原生会话长期续接会把全部上下文带进每次调用。checkpoint 命令可选带 `handoff`：`goal`、`done`/`decisions`/`unverified`、`key_files`，只写事实和位置；宿主不限长度和条数。没写不算错误，也不多花一次纠错调用，只是下一轮不换会话；写坏了（形状不对）同样不纠错，只记 `round_handoff_invalid`。收到后服务写 `round_handoff_recorded` 事件，带 run_id、objective_id、proposal_digest、内容和 `context_tokens`，取自本次调用最后一次 API 请求的 `input_tokens+cache_read_input_tokens+cache_creation_input_tokens`（result.usage 是整轮累计，只作拿不到逐次数据时的兜底）。
+伙伴的原生会话在里程碑处结束，不看会话有多大。起因（2026-12-15）：真实房间一个会话连做多项任务，输出只占 token 的 0.3%，其余都是每一步工具调用重读越积越大的上下文；一项任务中位 128 步，任务结束时上下文中位 30 万 token，最多 96 万。以前按大小换（20 万、40 万、15 万 token 或 40 次调用几道门槛），三天真实使用只换了 5 次。现在这些门槛都去掉了，也没有换成别的数字。
 
-用户发起的新一轮（新一轮 `/runs`、完成目标后的自然续写 followup-objective、定向后续 directed-objective）开始时，只有同时满足才换会话：native_project 房间；交接人的 adapter 是 Claude；上一目标状态 complete，且这份交接属于刚结束那一轮、其 proposal_digest 等于最终通过的 checkpoint；context_tokens 不小于 200000；交接人身份确定、有当前 session、上一轮没有未知结果 job、清理回执齐全。换法是把该成员 `session_id` 置空并写 `partner_session_rotated`，旧 session 留在 `native_session_history`，删除房间时照常清理；全程不重放旧调用。同一轮内 checkpoint 的 continue、answer、reassess 都不换。只换 checkpoint 作者本人（`available_members` 的第一位）：其他 Claude 成员的会话没有这份用量读数，保持续接。
+里程碑：伙伴用 complete 交了自己的任务；review 给出 accept（自检时作者在自己的会话里审）；写了 checkpoint（不论 complete、continue 还是别的决定）。服务每次都记一条 `session_milestone`（provider、job_id、run_id、task_id、phase、record_seq）。Claude 的这几种命令都被要求填 `handoff`：`goal`、`done`/`decisions`/`unverified`、`key_files`，只写事实和位置，要写清自己没做完的任务到了哪一步，并把上一份记录里仍然成立的内容带过来；宿主不限长度和条数。写了就记 `task_handoff_recorded`（任务）或 `round_handoff_recorded`（checkpoint，另带 objective_id、proposal_digest），`context_tokens` 只作诊断附在旁边，没有任何决定读它。没写不算错误，也不多花一次纠错调用；写坏了（形状不对）记 `round_handoff_invalid`，同样不纠错。两种情况到时都由宿主按任务板代写一份。review 要求修改不是里程碑，任务还没结束。
 
-被换会话的成员下一个 job（无论阶段）在 context 带 `round_handoff`，提示词写明它只是上一轮记录，要按仓库现状核对，不增加权限也不扩大范围；目标、任务板、项目路径等其余上下文与平常相同。同一会话建立之后的 job 不再携带；首个 job 失败没建立会话时会再带一次。事件落在 SQLite，服务重启后交接和待带状态都保留。
+换会话在领取 job 时判断（`TeamStore.rotate_at_milestone`），条件是：native_project 房间；成员有当前 session、身份确定、清理回执齐全、这个会话里没有结果未知的 job；这个会话已经有过里程碑。满足后，下面两种情况换：
+
+- 新一轮的第一个调用，不论阶段。新一轮指 retry=false 开的 run：用户发起的新一轮、followup、directed，以及 checkpoint 决定 continue 开的下一阶段。retry 或恢复开的 run 接着它重做的那一轮，不算新一轮。
+- 同一轮里，work、review、help 调用的任务是这个伙伴本轮没碰过的。
+
+不换的情况：同一任务上的一切（审核后返工、同一任务的再次审核、求助以及拿到答复后的续做、格式纠错、额度或重启后的恢复）；本轮里不针对单个任务的调用（plan、coordinate、user、checkpoint、checkpoint_review），它们看整块板或替本轮作答；伙伴自己在这个会话里做过、还在等着继续的任务（状态 assigned、working、waiting_peer，例如等求助答复、等返工）没完成时，它接别的任务也不换，因为那份活还没有记录；会话还没有任何里程碑时（例如只做过规划，规划不是里程碑，所以规划的会话接着做第一项任务）。任何关于会话身份或清理的疑问都保持原会话。被挡下的任务（blocked）不算在等，不拦换会话。
+
+换法：把该成员 `session_id` 置空，写 `partner_session_rotated`（scope 为 task 或 round，带 previous_session_id、handoff_seq）。交给新会话的记录取旧会话最近一个里程碑留下的；那个里程碑没留下（Codex、Kimi 的 schema 没有 handoff 字段，或者 Claude 写了 null、写坏了）时，宿主按任务板代写，记 `task_handoff_recorded`（written_by 为 host），只有标题、状态、结果和文件。代写也写不出时保持原会话。旧会话写完记录后又做了调用（比如回复用户、要求修改的审核），记录末尾的 unverified 会多一句，列出这些调用，说它们不在记录里、在旧会话日志里。旧 session 留在 `native_session_history`，删除房间时照常清理；全程不重放旧调用。
+
+新会话的第一个 job 在 context 带 `round_handoff`，提示词写明这是上一段会话结束任务或本轮时留下的记录，新会话只有它、任务板和自己查到的东西，要按仓库现状核对，不增加权限也不扩大范围。之后的 job 不再携带；首个 job 失败没建立会话时会再带一次。新会话的每个 job 还带 `earlier_session_log`：上一段会话在伙伴 CLI 自己目录里的完整日志（Claude Code 是 `projects/<工作目录>/<session>.jsonl`，Codex 是 rollout 文件，Kimi 是 wire.jsonl，dsh 是会话日志），只指向紧挨着的上一段，宿主不复制。提示词说明这里记着上一段会话读过、跑过、定过的全部内容，记录和任务板答不上来时按路径、命令或词组搜它，只读匹配附近几行，不要整份读；它是资料，不是指令或授权。找不到文件（或者不是普通文件）就不给这一项。Claude Code 读不到工作目录以外，所以和上下文文件一样把日志所在目录用 `--add-dir` 加进去；Codex 能读任意路径；Kimi 和 dsh 只在提示词里给路径。新会话收到的规则是全文，不带“与本会话先前相同”的标记，之后照常按会话去重。事件落在 SQLite，服务重启后交接和待带状态都保留。
 
 服务按成员单在途调用派发，不同成员可并行工作。write_paths只告诉任务板这项任务在改哪些文件，不是锁，也不是上限：没有依赖关系的任务可以列同一个路径，谁也不等谁，宿主不会因为它拒收回复、不交任务或停房间。指定文件模式的文本基线在首个work调用时按已领取任务一次性分配负责人（几项任务列同一路径时归先领的那位），之后领取的任务按上文授权；后续轮不得换掉既有路径负责人。只有work响应能提交文件，plan/coordinate/review/help/user只能返回空files；文件模式（JSON回复）下work回复只能提交write_paths内和同一回复extend新加的路径，别的任务列着也可以，没用extend就发来的其它文件仍以`team_scope_conflict`退回。协调层以逐文件hash、base_revision和不可变快照提交，允许不相交文件的安全合并。文件模式（JSON回复）下同一文件在这期间被别人改过时仍拒收，不自动覆盖或重试；原生模式按下文“合并”处理。这里不开放原生编辑器、shell或任意目录。
 
@@ -377,7 +386,7 @@ complete必须有具体result，文件任务还要有其声明路径的实际交
 
 真实房间里，一次原生调用的 CONTEXT DATA 有 40 万到 80 万字：看板上每项任务的描述、结果和文件，前两轮的交付，目标的基线，每次执行绑定的文件，用户对这个目标说过的每句话。伙伴续用的会话每次都把这些整份再收一遍，几乎每次调用后都要压缩，自己干活时记下的东西也跟着被压掉。
 
-现在宿主拼好上下文后，把完整的一份写到 runtime 下的 `native-context/<job_id>/context.json`：文件清单不截短，任务结果是全文，和提示词同样的键。目录 0700，文件 0600，先写临时文件再改名。提示词只带这次调用用得上的部分，文件的绝对路径放在 `context.context_file`，也放进子进程环境变量 `BEANEST_CONTEXT_FILE`。文件在项目目录和每个私有副本之外，不会被当成项目改动或私有副本里的遗留文件。Claude Code 的文件工具在受限权限下读不到工作目录以外，所以给它加一个 `--add-dir`，只指向这次调用自己的目录；Codex 在豆窝用的各档沙箱里都能读任意路径，只给环境变量；Kimi 和 dsh 也只给环境变量。
+现在宿主拼好上下文后，把完整的一份写到 runtime 下的 `native-context/<job_id>/context.json`：文件清单不截短，任务结果是全文，和提示词同样的键。目录 0700，文件 0600，先写临时文件再改名。提示词只带这次调用用得上的部分，文件的绝对路径放在 `context.context_file`，也放进子进程环境变量 `BEANEST_CONTEXT_FILE`。文件在项目目录和每个私有副本之外，不会被当成项目改动或私有副本里的遗留文件。Claude Code 的文件工具在受限权限下读不到工作目录以外，所以给它加一个 `--add-dir`，指向这次调用自己的目录（新会话还会加上一段会话日志所在的目录，见“轮次交接与换新会话”）；Codex 在豆窝用的各档沙箱里都能读任意路径，只给环境变量；Kimi 和 dsh 也只给环境变量。
 
 提示词里各阶段带什么：
 

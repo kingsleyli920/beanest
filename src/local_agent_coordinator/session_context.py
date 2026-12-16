@@ -1,9 +1,10 @@
-"""How large a native session's context is, and whether a call compacted it.
+"""Where a partner CLI keeps a native session's own log, and what one call added to it.
 
 Read from the partner CLI's own session file, only what the call appended.
 A compaction replaces the session's history with a summary, so rules the host
-sent earlier in that session are no longer there word for word; the context
-size tells the host when a session has grown large enough to hand over.
+sent earlier in that session are no longer there word for word. When a
+session ends at a milestone, the next one is told where this file is, so what
+the earlier session read, ran and decided stays readable.
 
 Best effort and read-only: None means "not known", and callers then assume
 the worst (the session may have compacted, its size is unknown).
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -49,6 +51,11 @@ def appended_lines(path, before):
             offset = before[2]
         stream.seek(offset)
         return [raw for raw in stream if raw.endswith(b"\n")]
+
+
+def claude_session_file(home, cwd, session_id):
+    """The transcript Claude Code keeps for one session: projects/<cwd, each other character a dash>/<id>.jsonl."""
+    return Path(home) / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(cwd)) / (str(session_id) + ".jsonl")
 
 
 def codex_rollout(home, session_id):

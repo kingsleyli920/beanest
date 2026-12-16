@@ -1,30 +1,27 @@
-"""The short record one round leaves for a fresh native session.
+"""The short record a native session leaves at each milestone for the session after it.
 
-The model writes it, so it stays data: its shape is checked here and it never
-grants permission or scope. A long resumed session carries its whole context
-into every call, which is the cost this record exists to cut.
+A partner's session ends at its milestones, not at a size: when it finishes a
+task (its complete command, or a review command that accepts) or a round (a
+checkpoint), it leaves this record, and when it is next called about a
+different task or in a new round it starts a new session that gets the record
+and the path of the earlier session's own log (TeamStore.rotate_at_milestone).
+Nothing is lost by moving: what the record does not say stays readable in that
+log. The model writes the record, so it stays data: its shape is checked here
+and it never grants permission or scope.
 """
 from __future__ import annotations
 
-# Below this the resumed context is still cheap enough that keeping the model's
-# own memory is worth more than swapping it for a short written record.
-ROTATION_MIN_CONTEXT_TOKENS = 200_000
-# Between tasks of one round the session still holds decisions the board does
-# not, so it takes a larger context before a written record is the better deal.
-TASK_ROTATION_MIN_CONTEXT_TOKENS = 400_000
-# A task can grow a session past that limit, and with a peer reviewing there is
-# no later call by this partner to ask, so the record is requested well before.
-TASK_HANDOFF_REQUEST_MIN_CONTEXT_TOKENS = 200_000
-# A partner whose reply has no handoff field (only Claude's schema carries one)
-# gets a record the host writes from the task board instead, and moves to a new
-# session at a task or round boundary once its context reaches this. Codex's
-# window is 272k tokens and Kimi's 256k: this stays well below both, so the move
-# comes before the tool compacts the session on its own.
-HOST_HANDOFF_ROTATION_TOKENS = 150_000
-# For a partner that reports no size at all, this many calls in one session stand in for it.
-HOST_HANDOFF_ROTATION_CALLS = 40
-HOST_HANDOFF_NOTE = ("The host wrote this record from the task board when it moved this partner to a new session; "
-                     "what the earlier session read, ran or decided without putting it in a task result is not in it.")
+# A partner whose reply has no handoff field (only Claude's stable schema carries
+# one), or that left it null or malformed, gets a record the host writes from the task board.
+HOST_HANDOFF_NOTE = ("The host wrote this record from the task board when this partner moved to a new session; "
+                     "what the earlier session read, ran or decided without putting it in a task result is not in "
+                     "it, but is in that session's own log where context.earlier_session_log names one.")
+# Added to a partner's own record when its session went on working after writing it.
+AFTER_RECORD_NOTE = ("The earlier session wrote this record before these later calls, which it does not cover: {calls}. "
+                     "What they did is in that session's own log where context.earlier_session_log names one.")
+_CALL_NAMES = {"plan": "planning", "coordinate": "planning", "user": "a reply to the user", "work": "work on {task}",
+               "review": "a review of {task}", "help": "help with {task}", "checkpoint": "a checkpoint",
+               "checkpoint_review": "a checkpoint review"}
 
 # The partner decides how long its own record is: no length or count bound
 # drops it. The prompt asks for a short record; that is guidance, not a gate.
@@ -39,9 +36,9 @@ def handoff_schema() -> dict:
         properties[name] = {"type": "array", "items": {"type": "string", "minLength": 1}}
     return {"type": ["object", "null"], "properties": properties, "required": list(properties),
             "additionalProperties": False,
-            "description": ("Used by a checkpoint command, and by a complete or review command when "
-                            "context.handoff_requested is true; null otherwise. Short record for a later fresh "
-                            "session: facts and locations, not the story of how you worked.")}
+            "description": ("Used by a complete command, a review command with verdict accept and a checkpoint "
+                            "command; null on every other command. The record the next task's or round's new "
+                            "session starts from: facts and locations, not the story of how you worked.")}
 
 
 def _text(value):
@@ -70,9 +67,11 @@ def normalized_handoff(value) -> dict | None:
 def context_tokens(usage) -> int | None:
     """Tokens this call sent as context; None when the provider did not say.
 
-    A Claude result adds up every API request of the turn, so a call with
-    several tool rounds reads several times its real context. The last
-    request's own count is the context size; the total is only the fallback.
+    Kept beside a partner's record so a room shows how large sessions were when
+    they moved on; no decision reads it. A Claude result adds up every API
+    request of the turn, so a call with several tool rounds reads several
+    times its real context. The last request's own count is the context size;
+    the total is only the fallback.
     """
     if not isinstance(usage, dict):
         return None
@@ -83,37 +82,6 @@ def context_tokens(usage) -> int | None:
     return sum(parts) if all(type(part) is int for part in parts) else None
 
 
-def session_context_estimate(usage, previous=None, *, cumulative=False) -> int | None:
-    """Tokens a session carries into its next call, from its last call's usage; None when unknown.
-
-    In order: the size read from the tool's own session file (context_tokens);
-    Claude's per-request counts; else the call's input and output. A tool that
-    reports running totals per session (Codex) is read as what the last call
-    added since previous, the report before it in the same session. That sums
-    every model request of the call, so it errs large, never small.
-    """
-    if not isinstance(usage, dict):
-        return None
-    explicit = usage.get("context_tokens")
-    if type(explicit) is int and explicit >= 0:
-        return explicit
-    tokens = context_tokens(usage)
-    if tokens is not None:
-        return tokens
-    counts = _input_output(usage)
-    if counts is None:
-        return None
-    if cumulative:
-        before = _input_output(previous)
-        if before is None or any(now < then for now, then in zip(counts, before)):
-            return None
-        counts = [now - then for now, then in zip(counts, before)]
-    return sum(counts)
-
-
-def _input_output(usage):
-    values = usage.get("values") if isinstance(usage, dict) else None
-    if not isinstance(values, dict):
-        return None
-    counts = [values.get("input_tokens"), values.get("output_tokens", 0)]
-    return counts if all(type(count) is int and count >= 0 for count in counts) else None
+def call_names(calls):
+    """(phase, task id) pairs as the words AFTER_RECORD_NOTE lists them in."""
+    return ", ".join(_CALL_NAMES.get(phase, phase).format(task=task_id or "a task") for phase, task_id in calls)

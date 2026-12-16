@@ -242,6 +242,39 @@ class NativeHelpRepairHTTPTests(unittest.TestCase):
                     self.assertEqual(item[key], old_results[item["id"]][key])
         self.assertTrue(any(event["kind"] == "native_help_repair_retained" and not event["canonical_imported"] for event in final["events"]))
 
+    def test_a_help_call_that_opened_a_new_session_keeps_its_repairs(self):
+        # Catches the help repair refusing a help call that was its partner's first in a new session.
+        # Claude finished M1, so its help call on M3 starts one (TeamStore.rotate_at_milestone); the
+        # call's repairs were refused as changes it may not publish. Were the recovery to refuse it too
+        # (seen with a failed call's session left off the member), it is not offered: continuing starts
+        # nothing and the room waits on the user.
+        failed = self.create(legacy=True)
+        room = failed["room"]["id"]
+        self.assertEqual(failed["team"]["stop_reason"], "native_changes_not_imported", failed["team"])
+        help_job = next(job for job in failed["jobs"] if job["kind"] == "team_help")
+        self.assertEqual((help_job["provider"], help_job["status"], help_job["error"]),
+                         ("claude", "failed", "native_changes_not_imported"))
+        claims = [event for event in failed["events"] if event["kind"] == "job_claimed" and event["sender"] == "claude"]
+        claim = next(event for event in claims if event["job_id"] == help_job["id"])
+        moved = [event for event in failed["events"] if event["kind"] == "partner_session_rotated"
+                 and event["provider"] == "claude" and event["seq"] < claim["seq"]]
+        self.assertIsNone(claim["session_id"])
+        self.assertTrue(moved and [event for event in claims if event["seq"] < claim["seq"]][-1]["seq"] < moved[-1]["seq"],
+                        "the help call is the one that opened the new session")
+        self.assertEqual(moved[-1]["scope"], "task")
+        candidate = self.service.store.native_help_repair_candidate(room)
+        self.assertEqual((candidate or {}).get("job_id"), help_job["id"])
+        self.assertTrue(failed["current_run"]["can_recover_native"], failed["current_run"])
+        run = failed["current_run"]
+        code, value = self.request("POST", f"/api/rooms/{room}/messages", {"text": "继续", "target": "all", "request_id": str(uuid4()),
+            "intent": "continue", "binding": {"run_id": run["id"], "revision": run["revision"], "digest": run["digest"]}})
+        self.assertEqual(code, 200, value)
+        final = self.settled(room)
+        self.assert_repaired(final)
+        kinds = [event["kind"] for event in final["events"] if event["seq"] > failed["events"][-1]["seq"]]
+        self.assertEqual((kinds.count("native_help_repair_retained"), kinds.count("native_unconfirmed_calls_abandoned")), (1, 0))
+        self.assertEqual(set(self.inspections), {("claude", "src/a.txt"), ("codex", "src/b.txt")})
+
     def test_plain_help_text_does_not_schedule_or_authorize_path_repairs(self):
         self.repair_paths, self.text_help = None, True
         final = self.create()
