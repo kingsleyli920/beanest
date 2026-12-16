@@ -6,6 +6,7 @@ the store gone too. Where the volume clones (APFS), the tree's packs must lie on
 the same storage as the store's (F_LOG2PHYS_EXT); elsewhere they are copies.
 """
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from local_agent_coordinator import baseline_packs, file_clone, private_trees
+from local_agent_coordinator import baseline_packs, file_clone, native_workspace, private_trees
 from local_agent_coordinator.agent_registry import default_registry
 from local_agent_coordinator.native_workspace import NativeWorkspaceError, _git, prepare_workspace
 from local_agent_coordinator.room_purge import purge_room_files
@@ -227,9 +228,9 @@ class BaselineFromRoomPacksTests(StoreFixture):
         largest = max(packs(self.store), key=lambda stem: (self.store / (stem + ".pack")).stat().st_size)
         self.assertIn(blob_id(files["art/big.bin"]), pack_objects(self.store, largest))
 
-    def test_trees_prepared_at_once_compress_the_project_once(self):
-        # Catches the first trees of a room each compressing the whole project: the second must wait for
-        # the first one's packs and start from them.
+    def test_trees_prepared_at_once_compress_a_large_project_once(self):
+        # Catches the first trees of a room each compressing the whole of a large project: the second must
+        # wait for the first one's packs and start from them. (This project counts as large here.)
         files = self.project_files()
         store = baseline_packs.open_store(self.packs, "sha1")
         store.acquire(lambda: None)
@@ -240,19 +241,47 @@ class BaselineFromRoomPacksTests(StoreFixture):
             except BaseException as error:
                 errors.append(error)
         threads = [threading.Thread(target=prepare, args=(name, f"{name}.txt")) for name in ("one", "two")]
-        for thread in threads:
-            thread.start()
-        time.sleep(0.5)
-        self.assertFalse(any((self.root / "trees" / name / "project" / ".git" / "index").exists() for name in ("one", "two")))
-        store.release()
-        for thread in threads:
-            thread.join(60)
+        with patch.object(native_workspace, "_COMPRESS_ONCE", 1):
+            for thread in threads:
+                thread.start()
+            time.sleep(0.5)
+            self.assertFalse(any((self.root / "trees" / name / "project" / ".git" / "index").exists() for name in ("one", "two")))
+            store.release()
+            for thread in threads:
+                thread.join(60)
         self.assertEqual(errors, [])
         big = blob_id(files["art/big.bin"])
         self.assertEqual(len([stem for stem in packs(self.store) if big in pack_objects(self.store, stem)]), 1)
         for project, receipt in results.values():
             self.assertEqual(loose(project), [receipt["baseline_commit"]])
             self.assertEqual(git(project, "status", "--porcelain").stdout, "")
+
+    def test_only_a_large_projects_first_tree_keeps_the_others_waiting(self):
+        # Catches a small project's trees queueing behind the first one's whole git add (three partners
+        # starting at once each waited out the others), and a large project's first add no longer holding
+        # the others off.
+        real, held = native_workspace._git, []
+        def probe(root, *args, **options):
+            if "add" in args:
+                descriptor = os.open(self.packs / "lock", os.O_RDWR)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+                finally:
+                    os.close(descriptor)
+            return real(root, *args, **options)
+        files = self.project_files()
+        with patch.object(native_workspace, "_git", probe):
+            small, _ = self.tree(files, name="small")
+            shutil.rmtree(self.packs)
+            with patch.object(native_workspace, "_COMPRESS_ONCE", 1):
+                large, _ = self.tree(files, name="large")
+        self.assertEqual(held, [False, True])
+        for project in (small, large):
+            self.assertEqual(git(project, "status", "--porcelain").stdout, "")
+            self.assertEqual(git(project, "fsck", "--strict").returncode, 0)
 
     def test_a_preparation_waiting_for_the_store_can_be_cancelled(self):
         # Catches a stopping service or a withdrawn call left waiting on another tree's baseline.

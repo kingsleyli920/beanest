@@ -18,6 +18,10 @@ The store holds trees and blobs, never a commit: no tree shows another's
 baseline. It grows only by what changes. Once it holds more than MAX_PACKS
 packs, all but the largest are merged into one; once it holds more than twice
 what the newest baseline needs, plus SLACK, it is rewritten as exactly that.
+
+The first tree of a room writes every file straight into one pack. For a
+project of COMPRESS_ONCE bytes or more, trees prepared meanwhile wait for it
+instead of compressing the same files; smaller projects do not wait.
 """
 from __future__ import annotations
 
@@ -35,6 +39,7 @@ from . import file_clone
 ROOT = "native-baseline-packs"
 MAX_PACKS = 8
 SLACK = 64 * 1024 * 1024
+COMPRESS_ONCE = 64 * 1024 * 1024
 _HASH_BYTES = {"sha1": 20, "sha256": 32}
 # A pack counts only once its index is in place, so the index is written last and removed first.
 _PARTS = (".pack", ".rev", ".idx")
@@ -65,7 +70,7 @@ class Store:
                     break
                 except BlockingIOError:
                     cancelled()
-                    time.sleep(0.05)
+                    time.sleep(0.01)
             self.folder.mkdir(mode=0o700, exist_ok=True)
             if self.folder.is_symlink() or not self.folder.is_dir():
                 raise OSError(errno.ENOTDIR, "unsafe baseline pack folder", str(self.folder))
@@ -155,22 +160,27 @@ class Store:
             finally:
                 temporary.unlink(missing_ok=True)
 
-    def publish(self, git, objects, head):
-        """After the baseline commit: pack what the tree wrote loose and give the store the tree's packs.
+    def pack_new(self, git, objects, head):
+        """After the baseline commit: pack what the tree wrote loose, all but the commit.
 
         git(*arguments, input_bytes=None) runs git in the tree and raises when
-        git fails. The commit stays loose in the tree. Then, if the store is over
-        its bounds, the tree rewrites what it holds, and the store takes that in
-        place of the packs the tree held too; a pack another tree added
-        meanwhile stays. Whatever fails, the tree is left holding every object
-        it held, or every object its commit needs.
+        git fails. This touches only the tree, so it needs no lock.
         """
-        pack_folder = objects / "pack"
         loose = [oid for oid in _loose(objects, self.hash_bytes) if oid != head]
         if loose:
-            git("-c", "pack.compression=1", "pack-objects", "-q", "--window=0", str(pack_folder / "pack"),
+            git("-c", "pack.compression=1", "pack-objects", "-q", "--window=0", str(objects / "pack" / "pack"),
                 input_bytes="".join(oid + "\n" for oid in loose).encode("ascii"))
             git("prune-packed", "-q")
+
+    def publish(self, git, objects, head):
+        """After pack_new: give the store the tree's packs.
+
+        If the store is then over its bounds, the tree rewrites what it holds,
+        and the store takes that in place of the packs the tree held too; a pack
+        another tree added meanwhile stays. Whatever fails, the tree is left
+        holding every object it held, or every object its commit needs.
+        """
+        pack_folder = objects / "pack"
         mine = {name[:-4] for name in os.listdir(pack_folder) if name.endswith(".idx") and self._name.fullmatch(name[:-4])}
         for stem in sorted(mine):
             try:
@@ -179,8 +189,9 @@ class Store:
                 continue
         stored = self.packs()
         held = {stem: size for stem, size in stored.items() if stem in mine}
-        needed = int(git("rev-list", "--objects", "--disk-usage", "HEAD").strip())
-        if sum(stored.values()) > 2 * needed + SLACK:
+        total = sum(stored.values())
+        # Only a store past SLACK can be past its bound, so a small one is not measured.
+        if total > SLACK and total > 2 * int(git("rev-list", "--objects", "--disk-usage", "HEAD").strip()) + SLACK:
             # Mostly versions no baseline holds any more: keep exactly this baseline's objects.
             listed = git("rev-list", "--objects", "--no-object-names", "HEAD").split()
             kept = "pack-" + git("-c", "pack.compression=1", "pack-objects", "-q", "--window=0", str(pack_folder / "pack"),

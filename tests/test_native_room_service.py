@@ -1591,8 +1591,8 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         source = self.service.store.native_workspace(room_id, "claude")
         private = Path(source["project"]) / "main.py"
         prepare = native_workspace.prepare_retained_workspace
-        def changed_after_copy(*args):
-            result = prepare(*args)
+        def changed_after_copy(*args, **options):
+            result = prepare(*args, **options)
             private.write_text("CHANGED_DURING_PREPARATION = True\n")
             return result
         async def quota(members, policy):

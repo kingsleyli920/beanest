@@ -22,7 +22,7 @@ import time
 from uuid import uuid4
 
 from . import file_clone
-from .baseline_packs import open_store as _pack_store
+from .baseline_packs import COMPRESS_ONCE as _COMPRESS_ONCE, open_store as _pack_store
 from .folder_workspace import _excluded
 from .project_catalog import _SECRET, _open_absolute
 
@@ -568,13 +568,15 @@ def _baseline(project, size, packs, cancelled):
         except OSError:
             store.release()
             store, reused = None, []
-        if reused:
-            # The tree holds its own clones now: other trees of the room may use the store meanwhile.
+        if store is not None and (reused or size < _COMPRESS_ONCE):
+            # The tree holds its own clones now, or the project is small enough to compress
+            # more than once: other trees of the room may use the store meanwhile.
             store.release()
+        if reused:
             git("add", "--all", "--force", "--", ".")
         else:
-            # Nothing to start from: every file goes straight into one pack, compressed once,
-            # and other trees of the room wait for it rather than compress the same files.
+            # Nothing to start from: every file goes straight into one pack. A large project is
+            # compressed once: other trees of the room wait for it rather than compress the same files.
             git("-c", "core.bigFileThreshold=1", "-c", "pack.compression=1", "add", "--all", "--force", "--", ".")
         # Background maintenance would repack what the store shares into a pack of the tree's own.
         git("-c", "maintenance.auto=false", "-c", "gc.auto=0", *_BASELINE_IDENTITY,
@@ -582,6 +584,7 @@ def _baseline(project, size, packs, cancelled):
         head = git("rev-parse", "HEAD").strip()
         if store is not None:
             try:
+                store.pack_new(git, objects, head)
                 store.acquire(lambda: _cancelled(cancelled))
                 store.publish(git, objects, head)
             except (OSError, ValueError) as error:
