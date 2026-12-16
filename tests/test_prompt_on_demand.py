@@ -162,8 +162,11 @@ class OnDemandService(pool.PoolService):
         self.assertEqual(sorted(item["path"] for item in task["result_files"]), OWN_PATHS)
         self.assertIn(result_text("T13"), prompt)
         self.assertIn(result_text("T1"), prompt, "the task it depends on")
+        # A reviewer that finished tasks of its own starts this task in a new session, whose record (written
+        # from the board) names the tasks it did; nothing else in the prompt carries another task's result.
+        record = json.dumps(seen["context"].get("round_handoff") or {}, ensure_ascii=False)
         for task_id in OTHERS[1:]:
-            self.assertNotIn(f"RESULT-{task_id}-START", prompt)
+            self.assertEqual(prompt.count(f"RESULT-{task_id}-START"), record.count(f"RESULT-{task_id}-START"), task_id)
 
     async def test_the_context_file_holds_the_whole_board_and_belongs_to_the_call(self):
         # Catches information lost on the way to the file (another task's description or result, a whole

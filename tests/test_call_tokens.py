@@ -104,14 +104,15 @@ class CallTokens(unittest.IsolatedAsyncioTestCase):
         # Catches the next call's running total being dropped (counted as an average call) after a call
         # without usage, so a day of Codex work showed as a handful of calls' worth.
         self.spent = lambda phase, task_id: (10_000, 100)
-        self.silent = {("review", "T1")}
+        # The silent call and the next one share a session: T2 starts a new one once T1 is reviewed.
+        self.silent = {("work", "T1")}
         state = await self.run_room()
         reported = self.call_tokens(state)
-        # plan, work T1, (review T1 says nothing), work T2: the difference covers both calls.
+        # plan, (work T1 says nothing), review T1: the difference covers both calls; work T2 counts from zero.
         self.assertEqual(reported[:3], [
             {"input": 5_000, "output": 100, "cache_read": 5_000, "cache_write": 0},
-            {"input": 5_000, "output": 100, "cache_read": 5_000, "cache_write": 0},
-            {"input": 10_000, "output": 200, "cache_read": 10_000, "cache_write": 0}])
+            {"input": 10_000, "output": 200, "cache_read": 10_000, "cache_write": 0},
+            {"input": 5_000, "output": 100, "cache_read": 5_000, "cache_write": 0}])
         calls = len(self.calls(agent="codex"))
         total_read, total_written = 10_000 * calls, 100 * calls
         # Every token the session spent is counted once: input 1, output 5, cache read 0.1 per token.
@@ -123,8 +124,7 @@ class CallTokens(unittest.IsolatedAsyncioTestCase):
     async def test_a_new_session_counts_from_zero(self):
         # Catches the first call of a moved session being read against the old session's totals.
         self.spent = lambda phase, task_id: (60_000, 1_000)
-        # Codex's session is large after its first task, so T2 starts a new one (test_host_handoff_rotation).
-        self.extra = lambda agent, phase, task_id: {"context_tokens": 160_000 if task_id == "T1" else 20_000}
+        # T1 finished, so T2 starts a new session (test_host_handoff_rotation).
         state = await self.run_room()
         second = self.calls("work", "T2", "codex")[0]
         self.assertIsNone(second["session_id"])

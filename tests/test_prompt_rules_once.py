@@ -96,9 +96,12 @@ class RulesOnceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('the rules opening "' + CHECKPOINT_OPENING, rules(calls[("codex", "checkpoint_review")]))
         # Same scenario, characters of rule text before CONTEXT DATA. Before this change the resumed calls
         # carried the full rules: 23,913 (claude work), 22,079 (codex review); measured after it: 3,167
-        # (its first work call adds the progress and inbox rules), 1,333.
+        # (its first work call adds the progress and inbox rules), 1,333. Since a finished task ends the
+        # session, Claude's work and review calls also ask for the record (TASK_HANDOFF_INSTRUCTION, 1,083
+        # characters, in full once per session): claude work measured 4,387.
         sizes = {key: len(rules(calls[key])) for key in (("claude", "work"), ("codex", "review"))}
-        self.assertTrue(all(size < 3_500 for size in sizes.values()), sizes)
+        self.assertLess(sizes[("claude", "work")], 4_600, sizes)
+        self.assertLess(sizes[("codex", "review")], 3_500, sizes)
         self.assertGreater(len(rules(calls[("codex", "plan")])), 20_000)
         # Whole prompts, same scenario. Before: claude work 33,057 characters; the resumed calls with full
         # rules ran to about 33,000-35,000 characters each. Measured after: claude work about 11,400, the four

@@ -220,6 +220,39 @@ class NativeDiagnosticReviewHTTPTests(unittest.TestCase):
             "fresh_first_task": "T2", "fresh_first_permission": "full_access", "fresh_session": True,
             "final_objective_status": final["objective"]["status"], "old_rows_unchanged": True})
 
+    def test_a_review_that_opened_a_new_session_is_recovered_with_a_new_review(self):
+        # Catches the review recovery refusing a review that was its partner's first call in a new session.
+        # Codex finished T1, so its review of T2 starts one (TeamStore.rotate_at_milestone), and that
+        # review failed with the provider's unknown error. Were the recovery to refuse it (seen with a
+        # failed call's session left off the member), continuing abandons the call and restarts the
+        # room's recovery from the board instead of asking for one new review of the delivered T2.
+        failed = self.settled(self.create()["room"]["id"])
+        room = failed["room"]["id"]
+        review = next(job for job in failed["jobs"] if job["error"] == "unknown_provider_error")
+        claims = [event for event in failed["events"] if event["kind"] == "job_claimed" and event["sender"] == "codex"]
+        claim = next(event for event in claims if event["job_id"] == review["id"])
+        moved = [event for event in failed["events"] if event["kind"] == "partner_session_rotated"
+                 and event["provider"] == "codex" and event["seq"] < claim["seq"]]
+        self.assertEqual((review["provider"], claim["session_id"]), ("codex", None))
+        self.assertTrue(moved and [event for event in claims if event["seq"] < claim["seq"]][-1]["seq"] < moved[-1]["seq"],
+                        "the review is the call that opened the new session")
+        self.assertEqual(moved[-1]["scope"], "task")
+        candidate = self.service.store.native_review_recovery_candidate(room)
+        self.assertEqual((candidate or {}).get("job_id"), review["id"])
+        self.assertTrue(failed["current_run"]["can_recover_native"], failed["current_run"])
+        run = failed["current_run"]
+        self.review_release.set()
+        code, accepted = self.request("POST", f"/api/rooms/{room}/messages", {"text": "继续", "target": "all",
+            "request_id": str(uuid4()), "intent": "continue",
+            "binding": {"run_id": run["id"], "revision": run["revision"], "digest": run["digest"]}})
+        self.assertEqual(code, 200, {"error": accepted.get("error")})
+        final = self.settled(room)
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+        kinds = [event["kind"] for event in final["events"] if event["seq"] > failed["events"][-1]["seq"]]
+        self.assertEqual(kinds.count("native_unconfirmed_calls_abandoned"), 0)
+        # One new review of T2, and no work done again.
+        self.assertEqual(self.work_counts, {"T1": 1, "T2": 1, "T3": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

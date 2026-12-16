@@ -303,7 +303,7 @@ function progressText(event, jobs, archive = false) {
   // A partner whose reply has no handoff field moves sessions with a record the host wrote from the board.
   if (event.kind === 'task_handoff_recorded' && event.written_by === 'host') return t("豆窝按任务板替 {p0} 写好了交接", { p0: displayName(event.provider) });
   if (event.kind === 'task_handoff_recorded') return t("{p0} 写好了任务交接", { p0: displayName(event.sender) });
-  if (event.kind === 'partner_session_rotated') return t("{p0} 换了新会话，只带这份交接", { p0: displayName(event.provider) });
+  if (event.kind === 'partner_session_rotated') return t("{p0} 换了新会话，带着这份交接", { p0: displayName(event.provider) });
   if (event.kind === 'user_message_redelivered') return t("{p0} 上次没回完你的消息，已重新发给它。", { p0: displayName(event.recipient) });
   if (event.kind === 'native_readonly_discussion') return t("{p0} 正在只读讨论，已有改动保持。", { p0: displayName(event.sender) });
   if (event.kind === 'run_accepted') return t("你已接受本轮交付；这项记录不会启动模型。");

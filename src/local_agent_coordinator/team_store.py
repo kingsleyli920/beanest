@@ -39,8 +39,7 @@ from .native_outcome import (CALL_DIED, CONFINED_CALL_LIMIT, CONFINED_CALL_PHASE
 from . import parallel_sessions, roles, workload
 from .parallel_sessions import is_lane, partner_of
 from .native_workspace import MERGE_LABELS
-from .round_handoff import (ROTATION_MIN_CONTEXT_TOKENS, TASK_HANDOFF_REQUEST_MIN_CONTEXT_TOKENS, TASK_ROTATION_MIN_CONTEXT_TOKENS,
-                            context_tokens, normalized_handoff)
+from .round_handoff import HOST_HANDOFF_NOTE, context_tokens, normalized_handoff
 from .stop_policy import block_waits_for_user
 
 # How much merged text with conflict markers a reply room's task carries back to
@@ -515,8 +514,7 @@ class TeamStore:
 
     def start_next(self, db, room_id, text, target, run_id, revision, digest, *, retry, source="user", work_mode=None, runtime_settings=None,
                    execution_policy=None, objective_id=None, assessment=False, resume_blocked=False, verified_restart=False,
-                   fresh_native_recovery=False, initial_providers=None, fresh_providers=None, rotate_after_handoff=False,
-                   directed=False):
+                   fresh_native_recovery=False, initial_providers=None, fresh_providers=None, directed=False):
         team = self.team(db, room_id)
         if team is None or team["current_run_id"] != run_id:
             raise RoomError("team_run_conflict")
@@ -593,7 +591,10 @@ class TeamStore:
             if initial_providers is None or member["provider"] in initial_providers:
                 db.execute("UPDATE members SET status='idle',current_task=NULL WHERE room_id=? AND provider=?", (room_id, member["provider"]))
         new_id = self._create_run(db, room_id, len(runs)+1)
-        rotated = rotate_after_handoff and not retry and self._rotate_after_handoff(db, room_id, room, objective, run_id, new_id)
+        # A new round is a milestone: each partner's first call in it starts a new session (rotate_at_milestone).
+        # A retry or recovery continues the round it repeats, and keeps the sessions it does not replace above.
+        rotated = not retry and room["mode"] == "native_project" and any(
+            member["session_id"] and self._latest_milestone(db, room_id, member["provider"]) for member in members)
         if objective_id:
             # The same goal goes on, so the partners' split of the work goes on with it.
             db.execute("UPDATE team_runs SET allocation_json=(SELECT allocation_json FROM team_runs WHERE id=?) WHERE id=?",
@@ -3148,22 +3149,18 @@ class TeamStore:
                                   "write_paths": item["write_paths"]} for item in added])
 
     def _record_round_handoff(self, db, job, context, value, usage):
-        """Keep a Claude checkpoint's handoff. A bad one is noted, never corrected:
-        it only means the next round keeps the current session."""
-        room_id, provider = job["room_id"], job["provider"]
-        adapter = db.execute("SELECT adapter FROM members WHERE room_id=? AND provider=?", (room_id, provider)).fetchone()[0]
-        if value is None or adapter != "claude" or self.store._room(db, room_id)["mode"] != "native_project":
+        """A checkpoint ends its author's round: keep the record it left and mark the milestone.
+
+        A malformed record is noted, never corrected, and a missing one costs
+        nothing: either way the next round's new session gets a record the host
+        writes from the board instead (rotate_at_milestone)."""
+        if self.store._room(db, job["room_id"])["mode"] != "native_project":
             return
-        handoff = normalized_handoff(value)
-        if handoff is None:
-            self.store._event(db, room_id, "round_handoff_invalid", sender="system", provider=provider,
-                              job_id=job["id"], run_id=context["run_id"])
-            return
-        objective = self.objectives.current(db, room_id)
-        self.store._event(db, room_id, "round_handoff_recorded", sender=provider, provider=provider, job_id=job["id"],
-                          run_id=context["run_id"], objective_id=objective["id"],
-                          proposal_digest=json.loads(objective["checkpoint_json"])["proposal_digest"],
-                          handoff=handoff, context_tokens=context_tokens(usage))
+        objective = self.objectives.current(db, job["room_id"])
+        checkpoint = json.loads(objective["checkpoint_json"] or "{}") if objective is not None else {}
+        self._mark_milestone(db, job, context, value, usage, "round_handoff_recorded",
+                             objective_id=objective["id"] if objective is not None else None,
+                             proposal_digest=checkpoint.get("proposal_digest"))
 
     def record_load(self, db, job, context, usage, before):
         """Add one finished call to its round's ledger; failed calls cost quota too.
@@ -3334,167 +3331,175 @@ class TeamStore:
                  "percent": round(entry["points"] * 100 / total) if total else None}
                 for entry in sorted(phases.values(), key=lambda entry: -entry["points"])]
 
-    def _record_task_handoff(self, db, job, context, commands, usage):
-        """Keep the record a large Claude session left at the end of a task.
+    # A partner's session ends at its milestones, never at a size (round_handoff). Real rooms resumed one
+    # session across many tasks: output was 0.3% of the tokens, the rest the session's growing context
+    # re-read on each of a median 128 tool steps per task, and the context at a task's end was a median
+    # 300,000 tokens, up to 960,000. Size limits moved a session 5 times in three days of real use.
 
-        Asking is only a hint, so the size is judged again here on what the
-        call really sent. A rejected review leaves the task open and records nothing.
+    def _record_task_handoff(self, db, job, context, commands, usage):
+        """A call that finished a task for this partner: keep the record it left and mark the milestone.
+
+        Finished means its complete command, or a review command that accepts
+        (a self-check is reviewed in its author's own session). A review that
+        asks for changes leaves the task open and is no milestone. Whatever the
+        session's size, the record is kept; a null or malformed one means the
+        host writes the record when this partner next moves on.
         """
-        room_id, provider = job["room_id"], job["provider"]
-        values = [command["handoff"] for command in commands if command.get("handoff") is not None
-                  and (command["type"] == "complete" or command.get("verdict") == "accept")]
-        tokens = context_tokens(usage)
-        if (not values or self.store._room(db, room_id)["mode"] != "native_project"
-                or tokens is None or tokens < TASK_ROTATION_MIN_CONTEXT_TOKENS):
+        if context["task_id"] is None or self.store._room(db, job["room_id"])["mode"] != "native_project":
             return
-        handoff = normalized_handoff(values[-1])
-        if handoff is None:
+        ending = [command for command in commands if command.get("task_id") == context["task_id"] and (
+            context["job_phase"] == "work" and command["type"] == "complete"
+            or context["job_phase"] == "review" and command["type"] == "review" and command.get("verdict") == "accept")]
+        if ending:
+            self._mark_milestone(db, job, context, ending[-1].get("handoff"), usage, "task_handoff_recorded",
+                                 task_id=context["task_id"])
+
+    def _mark_milestone(self, db, job, context, value, usage, kind, **fields):
+        """Record a milestone of this partner's session, with the record its call left when that is well formed."""
+        room_id, provider = job["room_id"], job["provider"]
+        handoff = normalized_handoff(value) if value is not None else None
+        record_seq = None
+        if handoff is not None:
+            record_seq = self.store._event(db, room_id, kind, sender=provider, provider=provider, job_id=job["id"],
+                                           run_id=context["run_id"], handoff=handoff,
+                                           context_tokens=context_tokens(usage), **fields)
+        elif value is not None:
             self.store._event(db, room_id, "round_handoff_invalid", sender="system", provider=provider,
                               job_id=job["id"], run_id=context["run_id"])
-            return
-        self.store._event(db, room_id, "task_handoff_recorded", sender=provider, provider=provider, job_id=job["id"],
-                          run_id=context["run_id"], task_id=context["task_id"], handoff=handoff, context_tokens=tokens)
+        self.store._event(db, room_id, "session_milestone", sender="system", provider=provider, job_id=job["id"],
+                          run_id=context["run_id"], task_id=context["task_id"], phase=context["job_phase"],
+                          record_seq=record_seq)
 
-    def task_handoff_wanted(self, db, job, room, member):
-        """Whether this call should leave a record: its session is already large."""
-        context = self.job_context(db, job["id"])
-        if (context is None or context["job_phase"] not in {"work", "review"} or room["mode"] != "native_project"
-                or member["adapter"] != "claude" or not member["session_id"]):
-            return False
-        row = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='usage' "
-                         "AND json_extract(value_json,'$.sender')=? ORDER BY seq DESC LIMIT 1", (job["room_id"], job["provider"])).fetchone()
-        tokens = context_tokens(json.loads(row["value_json"]).get("usage")) if row else None
-        return tokens is not None and tokens >= TASK_HANDOFF_REQUEST_MIN_CONTEXT_TOKENS
+    # Calls about one task. Calls about none (plan, coordinate, user, checkpoint, checkpoint_review) reason
+    # over the whole board or answer for the round, and are no boundary inside a round.
+    _ONE_TASK_PHASES = frozenset({"work", "review", "help"})
 
-    def rotate_between_tasks(self, db, job):
-        """Start this work call on a fresh session when the last task left a record.
+    def rotate_at_milestone(self, db, job):
+        """Start this call on a new session when the partner's session has reached a milestone and moves past it.
 
-        Only the start of a different task qualifies: rework needs the memory
-        of the attempt it corrects, and a review or checkpoint judges work the
-        session itself remembers. Any doubt keeps the session.
+        The trigger is the milestone, never a size: once the session has finished
+        a task (or written a checkpoint), it moves at the partner's first call in
+        a new round, or at a call about a task it has not touched in this round
+        (work, review or help). A run that a retry or recovery started continues
+        the round it repeats. A session that has finished nothing goes on: there
+        is nothing summed up to hand over (planning is no milestone, so the plan's
+        session does the first task). The session also stays for everything
+        about a task it touched: rework after a review, another review, help
+        and the resume after it, a correction, a retry or recovery. And it stays
+        while it holds a task of its own that waits to go on (for help, for
+        rework, after a call that did not finish it): that work has no record
+        yet. Any doubt about the session's identity or cleanup keeps it too.
+
+        The new session's first call gets the record of the old session's latest
+        milestone, or one the host writes from the board when that milestone left
+        none (no handoff field, null, malformed). Every call of the new session
+        is told where the old one's own log is (RoomStore._earlier_session).
         """
         room_id, provider = job["room_id"], job["provider"]
         context = self.job_context(db, job["id"])
         if context is None or self.store._room(db, room_id)["mode"] != "native_project":
             return False
-        adapter = db.execute("SELECT adapter FROM members WHERE room_id=? AND provider=?", (room_id, provider)).fetchone()
-        if adapter is not None and adapter["adapter"] != "claude":
-            return self._rotate_with_host_handoff(db, job, context)
-        if context["job_phase"] != "work":
-            return False
-        row = db.execute("SELECT seq,value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='task_handoff_recorded' "
-                         "AND json_extract(value_json,'$.provider')=? ORDER BY seq DESC LIMIT 1", (room_id, provider)).fetchone()
-        recorded = json.loads(row["value_json"]) if row else None
-        if recorded is None or recorded["run_id"] != context["run_id"] or recorded["task_id"] == context["task_id"]:
-            return False
-        if self.task(db, room_id, context["task_id"])["revision_attempts"]:
-            return False  # rework of any task needs the session that remembers the attempt
-        latest = db.execute("SELECT j.id FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND t.run_id=? AND j.provider=? "
-                            "AND j.id!=? ORDER BY j.rowid DESC LIMIT 1", (room_id, context["run_id"], provider, job["id"])).fetchone()
-        if latest is None or latest["id"] != recorded["job_id"]:
-            return False  # a later call chose to continue, so this record is out of date
-        if db.execute("SELECT 1 FROM events WHERE room_id=? AND seq>? AND json_extract(value_json,'$.kind')='partner_session_rotated' "
-                      "AND json_extract(value_json,'$.provider')=? LIMIT 1", (room_id, row["seq"], provider)).fetchone():
-            return False
-        member = db.execute("SELECT adapter,session_id FROM members WHERE room_id=? AND provider=?", (room_id, provider)).fetchone()
-        unknown = db.execute("SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
-                             "AND j.provider=? AND j.status='unknown' LIMIT 1", (room_id, context["run_id"], provider)).fetchone()
-        if member["adapter"] != "claude" or not member["session_id"] or unknown or not self.provider_clean(db, room_id, provider):
-            return False
-        db.execute("UPDATE members SET session_id=NULL WHERE room_id=? AND provider=?", (room_id, provider))
-        self.store._event(db, room_id, "partner_session_rotated", sender="system", provider=provider, run_id=context["run_id"],
-                          previous_run_id=context["run_id"], handoff_seq=row["seq"], context_tokens=recorded["context_tokens"],
-                          old_calls_replayed=False, scope="task")
-        return True
-
-    # Calls that may start a partner without its own record on a new session: planning, and work or
-    # review of a task. Help, answers to the user and checkpoints build on what the session remembers.
-    _HOST_HANDOFF_PHASES = frozenset({"plan", "coordinate", "work", "review"})
-
-    def _rotate_with_host_handoff(self, db, job, context):
-        """Start this call on a new session, with a record the host writes, once the old session is large.
-
-        For a partner whose reply has no handoff field. Only at a boundary: its
-        first planning, work or review call of a round, or work or review of a
-        task it has not touched in this round. Rework, help, user answers and
-        checkpoints keep the session that remembers. Any doubt keeps the session.
-        """
-        from . import round_handoff
-        room_id, provider, run_id, task_id = job["room_id"], job["provider"], context["run_id"], context["task_id"]
-        if context["job_phase"] not in self._HOST_HANDOFF_PHASES:
-            return False
-        member = db.execute("SELECT adapter,session_id,identity_uncertain FROM members WHERE room_id=? AND provider=?",
+        member = db.execute("SELECT session_id,identity_uncertain FROM members WHERE room_id=? AND provider=?",
                             (room_id, provider)).fetchone()
         if member is None or not member["session_id"] or member["identity_uncertain"]:
             return False
-        earlier = db.execute("SELECT t.phase,t.task_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? "
-                             "AND t.run_id=? AND j.provider=? AND j.id!=? AND j.status!='queued'",
-                             (room_id, run_id, provider, job["id"])).fetchall()
-        if task_id is not None and any(row["task_id"] == task_id for row in earlier):
-            return False  # rework, another review or help: the session that remembers this task keeps it
-        started = any(row["phase"] in self._HOST_HANDOFF_PHASES for row in earlier)
-        if started and task_id is None:
-            return False  # planning in the middle of a round
-        if (db.execute("SELECT 1 FROM jobs WHERE room_id=? AND provider=? AND status='unknown' LIMIT 1",
-                       (room_id, provider)).fetchone() or not self.provider_clean(db, room_id, provider)):
+        last = db.execute("SELECT t.run_id FROM events e JOIN team_jobs t ON t.job_id=json_extract(e.value_json,'$.job_id') "
+                          "WHERE json_extract(e.value_json,'$.sender')=? AND json_extract(e.value_json,'$.kind')='job_claimed' "
+                          "AND e.room_id=? ORDER BY e.seq DESC LIMIT 1", (provider, room_id)).fetchone()
+        if last is None:
             return False
-        session = member["session_id"]
-        tokens = self._session_context(db, room_id, provider, session, member["adapter"])
-        if tokens is None:
-            # The call that opened the session was claimed without one.
-            calls = 1 + db.execute("SELECT COUNT(*) FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed' "
-                                   "AND json_extract(value_json,'$.sender')=? AND json_extract(value_json,'$.session_id')=?",
-                                   (room_id, provider, session)).fetchone()[0]
-            if calls < round_handoff.HOST_HANDOFF_ROTATION_CALLS:
+        start = self._session_start(db, room_id, provider)
+        round_runs = self._round_runs(db, room_id, context["run_id"])
+        # A job j this partner's call took up; with c.seq>?, one taken up in the current session.
+        claimed = ("EXISTS (SELECT 1 FROM events c WHERE json_extract(c.value_json,'$.job_id')=j.id "
+                   "AND json_extract(c.value_json,'$.kind')='job_claimed'")
+        claimed_since = claimed + " AND c.seq>?)"
+        if (not self.provider_clean(db, room_id, provider)
+                or db.execute("SELECT 1 FROM jobs j WHERE j.room_id=? AND j.provider=? AND j.status='unknown' AND "
+                              + claimed_since + " LIMIT 1", (room_id, provider, start)).fetchone()):
+            return False
+        milestone = self._latest_milestone(db, room_id, provider)
+        if milestone is None:
+            return False  # Nothing this session did is summed up yet: it goes on.
+        if last["run_id"] in round_runs:
+            task_id = context["task_id"]
+            if context["job_phase"] not in self._ONE_TASK_PHASES or task_id is None:
                 return False
-        elif tokens < round_handoff.HOST_HANDOFF_ROTATION_TOKENS:
-            return False
-        scope = "task" if started else "round"
-        # The rounds this session took part in: what it remembers, and so what the record covers.
-        current = db.execute("SELECT number FROM team_runs WHERE id=?", (run_id,)).fetchone()["number"]
-        earliest = db.execute("SELECT MIN(r.number) FROM events e JOIN team_jobs t ON t.job_id=json_extract(e.value_json,'$.job_id') "
-                              "JOIN team_runs r ON r.id=t.run_id WHERE e.room_id=? AND json_extract(e.value_json,'$.kind')='job_claimed' "
-                              "AND json_extract(e.value_json,'$.sender')=? AND json_extract(e.value_json,'$.session_id')=?",
-                              (room_id, provider, session)).fetchone()[0]
-        earliest = earliest if earliest is not None else current - (scope == "round")
-        runs = [row["id"] for row in db.execute("SELECT id FROM team_runs WHERE room_id=? AND number BETWEEN ? AND ? ORDER BY number",
-                                                (room_id, min(earliest, current), current))]
-        handoff = round_handoff.normalized_handoff(self._host_handoff(db, room_id, provider, runs))
-        if handoff is None:
-            return False
-        source = runs[0] if scope == "round" else run_id
-        self.store._event(db, room_id, "task_handoff_recorded", sender=provider, provider=provider, job_id=job["id"],
-                          run_id=source, task_id=task_id, handoff=handoff, context_tokens=tokens, written_by="host", scope=scope)
-        seq = db.execute("SELECT seq FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='task_handoff_recorded' "
-                         "AND json_extract(value_json,'$.provider')=? ORDER BY seq DESC LIMIT 1", (room_id, provider)).fetchone()["seq"]
+            touched = db.execute(
+                "SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND j.provider=? AND j.id!=? "
+                "AND t.task_id=? AND t.run_id IN (SELECT value FROM json_each(?)) AND " + claimed + ") LIMIT 1",
+                (room_id, provider, job["id"], task_id, json.dumps(round_runs))).fetchone()
+            waiting = db.execute(
+                "SELECT 1 FROM shared_tasks s JOIN team_jobs t ON t.task_id=s.id AND t.phase='work' "
+                "AND t.run_id IN (SELECT value FROM json_each(?)) JOIN jobs j ON j.id=t.job_id AND j.provider=s.owner "
+                "WHERE s.room_id=? AND s.run_id=? AND s.owner=? AND s.status IN ('assigned','working','waiting_peer') AND "
+                + claimed_since + " LIMIT 1", (json.dumps(round_runs), room_id, context["run_id"], provider, start)).fetchone()
+            if touched or waiting:
+                return False
+            scope = "task"
+        else:
+            scope = "round"
+        # The record the old session's latest milestone left; when it left none, the host writes one.
+        record_seq, source = milestone.get("record_seq"), milestone.get("run_id") or last["run_id"]
+        written_by, after = {}, []
+        if record_seq is not None:
+            # Calls the session made after writing its record (a review asking for changes, help, an answer
+            # to the user) are not in it; the new session is told so, and finds them in the old session's log.
+            after = [[row[0], row[1]] for row in db.execute(
+                "SELECT t.phase,t.task_id FROM events c JOIN team_jobs t ON t.job_id=json_extract(c.value_json,'$.job_id') "
+                "WHERE c.room_id=? AND c.seq>? AND json_extract(c.value_json,'$.kind')='job_claimed' "
+                "AND json_extract(c.value_json,'$.sender')=? AND t.job_id!=? ORDER BY c.seq",
+                (room_id, milestone["seq"], provider, job["id"]))]
+        else:
+            runs = [row[0] for row in db.execute(
+                "SELECT DISTINCT t.run_id FROM jobs j JOIN team_jobs t ON t.job_id=j.id JOIN team_runs r ON r.id=t.run_id "
+                "WHERE j.room_id=? AND j.provider=? AND j.id!=? AND " + claimed_since + " ORDER BY r.number",
+                (room_id, provider, job["id"], start))] or [last["run_id"]]
+            handoff = normalized_handoff(self._host_handoff(db, room_id, provider, runs))
+            if handoff is None:
+                return False  # No record at all can be given: the session that remembers goes on.
+            source = runs[0] if scope == "round" else runs[-1]
+            record_seq = self.store._event(db, room_id, "task_handoff_recorded", sender=provider, provider=provider,
+                                           job_id=job["id"], run_id=source, task_id=context["task_id"], handoff=handoff,
+                                           written_by="host", scope=scope)
+            written_by = {"written_by": "host"}
         db.execute("UPDATE members SET session_id=NULL WHERE room_id=? AND provider=?", (room_id, provider))
-        self.store._event(db, room_id, "partner_session_rotated", sender="system", provider=provider, run_id=run_id,
-                          previous_run_id=source, handoff_seq=seq, context_tokens=tokens, old_calls_replayed=False,
-                          scope=scope, written_by="host")
+        self.store._event(db, room_id, "partner_session_rotated", sender="system", provider=provider, run_id=context["run_id"],
+                          previous_run_id=source, handoff_seq=record_seq, previous_session_id=member["session_id"],
+                          scope=scope, old_calls_replayed=False, **written_by, **({"after_record": after} if after else {}))
         return True
 
-    def _session_context(self, db, room_id, provider, session, adapter):
-        """Tokens this session carries into its next call, from its last reported usage; None when unknown."""
-        from . import round_handoff
-        rows = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='usage' "
-                          "AND json_extract(value_json,'$.sender')=? AND json_extract(value_json,'$.session_id')=? "
-                          "ORDER BY seq DESC LIMIT 2", (room_id, provider, session)).fetchall()
-        if not rows:
-            return None
-        latest = json.loads(rows[0]["value_json"])
-        cumulative = workload.SCALES.get(adapter, workload.DEFAULT_SCALE).cumulative_per_session
-        previous = json.loads(rows[1]["value_json"])["usage"] if len(rows) > 1 else None
-        if cumulative and previous is None:
-            claim = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed' "
-                               "AND json_extract(value_json,'$.job_id')=? ORDER BY seq DESC LIMIT 1",
-                               (room_id, latest.get("job_id"))).fetchone()
-            if claim is not None and json.loads(claim["value_json"]).get("session_id") is None:
-                previous = {"values": {"input_tokens": 0, "output_tokens": 0}}  # that call opened the session
-        return round_handoff.session_context_estimate(latest.get("usage"), previous, cumulative=cumulative)
+    def _latest_milestone(self, db, room_id, provider):
+        """The latest milestone of this partner's current session (its seq included), or None."""
+        row = db.execute("SELECT seq,value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='session_milestone' "
+                         "AND json_extract(value_json,'$.provider')=? AND seq>? ORDER BY seq DESC LIMIT 1",
+                         (room_id, provider, self._session_start(db, room_id, provider))).fetchone()
+        return {**json.loads(row["value_json"]), "seq": row["seq"]} if row else None
+
+    @staticmethod
+    def _session_start(db, room_id, provider):
+        """The seq of the claim that opened this partner's current session: its latest call claimed without one."""
+        row = db.execute("SELECT seq FROM events WHERE json_extract(value_json,'$.sender')=? "
+                         "AND json_extract(value_json,'$.kind')='job_claimed' AND room_id=? "
+                         "AND json_extract(value_json,'$.session_id') IS NULL ORDER BY seq DESC LIMIT 1",
+                         (provider, room_id)).fetchone()
+        return row[0] if row else 0
+
+    @staticmethod
+    def _round_runs(db, room_id, run_id):
+        """This run and the runs a retry or recovery continued it from: together, one round."""
+        runs = [run_id]
+        while len(runs) < 1000:
+            row = db.execute("SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='run_started' "
+                             "AND json_extract(value_json,'$.run_id')=? ORDER BY seq DESC LIMIT 1", (room_id, runs[-1])).fetchone()
+            started = json.loads(row[0]) if row else {}
+            if started.get("retry") is not True or not started.get("previous_run_id") or started["previous_run_id"] in runs:
+                break
+            runs.append(started["previous_run_id"])
+        return runs
 
     def _host_handoff(self, db, room_id, provider, runs):
-        """The record for a partner that writes none: the round's goal and the tasks its calls touched."""
-        from . import round_handoff
+        """The record for a partner that left none: the round's goal and the tasks its calls touched."""
         goal = db.execute("SELECT goal FROM team_runs WHERE id=?", (runs[-1],)).fetchone()["goal"]
         done, files = [], []
         for run in runs:
@@ -3514,41 +3519,7 @@ class TeamStore:
                 done.append(f'{task_id} "{task["title"]}" ({task["status"]}{role})' + (f": {result}" if result else ""))
                 if "work" in phases:
                     files += [path for path in json.loads(task["write_paths_json"] or "[]") if path not in files]
-        return {"goal": goal, "done": done, "decisions": [], "unverified": [round_handoff.HOST_HANDOFF_NOTE], "key_files": files}
-
-    def _rotate_after_handoff(self, db, room_id, room, objective, previous_run_id, new_run_id):
-        """Start the checkpoint's author on a fresh session for this user round.
-
-        Only a round that truly ended counts: the accepted checkpoint itself
-        must have carried the handoff, so an earlier draft or other run cannot.
-        Any doubt keeps today's resume path. The old session stays in history,
-        so room deletion can still clean it up.
-        """
-        if room["mode"] != "native_project" or objective is None or objective["status"] != "complete":
-            return False
-        row = db.execute("SELECT seq,value_json FROM events WHERE room_id=? "
-                         "AND json_extract(value_json,'$.kind')='round_handoff_recorded' ORDER BY seq DESC LIMIT 1",
-                         (room_id,)).fetchone()
-        recorded = json.loads(row["value_json"]) if row else None
-        checkpoint = json.loads(objective["checkpoint_json"] or "{}")
-        if (recorded is None or recorded["run_id"] != previous_run_id or recorded["objective_id"] != objective["id"]
-                or checkpoint.get("reviewed") is not True or recorded["proposal_digest"] != checkpoint.get("proposal_digest")
-                or recorded["context_tokens"] is None or recorded["context_tokens"] < ROTATION_MIN_CONTEXT_TOKENS):
-            return False
-        provider = recorded["provider"]
-        member = db.execute("SELECT adapter,session_id,identity_uncertain FROM members WHERE room_id=? AND provider=?",
-                            (room_id, provider)).fetchone()
-        # The new run already exists here, so the unknown-job check names the old one.
-        unknown = db.execute("SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND t.run_id=? "
-                             "AND j.provider=? AND j.status='unknown' LIMIT 1", (room_id, previous_run_id, provider)).fetchone()
-        if (member is None or member["adapter"] != "claude" or not member["session_id"] or member["identity_uncertain"]
-                or unknown or not self.provider_clean(db, room_id, provider)):
-            return False
-        db.execute("UPDATE members SET session_id=NULL WHERE room_id=? AND provider=?", (room_id, provider))
-        self.store._event(db, room_id, "partner_session_rotated", sender="system", provider=provider, run_id=new_run_id,
-                          previous_run_id=previous_run_id, handoff_seq=row["seq"], context_tokens=recorded["context_tokens"],
-                          old_calls_replayed=False)
-        return True
+        return {"goal": goal, "done": done, "decisions": [], "unverified": [HOST_HANDOFF_NOTE], "key_files": files}
 
     def _outside_recheck_due(self, db, room_id, task_id):
         """Whether the owner of a task waiting outside the room should look again now.

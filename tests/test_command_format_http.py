@@ -83,6 +83,10 @@ class CommandFixture(OutcomeFixture):
             self.presentation = {'native_case': 'completed', 'text': json.dumps(literal, ensure_ascii=False)}
             self.work_calls.append({'id': context['job']['id'], 'task_id': context['task']['id'], 'text': context['job']['text'],
                                     'session_id': session_id, 'permission': options['permission']})
+            call = self.work_calls[-1]
+            result = await super().invoke(agent, prompt, cwd, session_id=session_id, **options)
+            call['made'] = result.get('session_id') if isinstance(result, dict) else None
+            return result
         return await super().invoke(agent, prompt, cwd, session_id=session_id, **options)
 
 
@@ -145,8 +149,13 @@ class CommandFormatHTTPTests(unittest.TestCase):
     def assert_retained(self, fixture):
         self.assertEqual(set(fixture.private_hashes), {hashlib.sha256(PRIVATE_BYTES).hexdigest()})
         self.assertTrue(all(c['permission'] == 'full_access' for c in fixture.calls))
-        self.assertEqual(len({c['session_id'] for c in fixture.work_calls}), 1)
-        self.assertTrue(fixture.work_calls[0]['session_id'])
+        # Every correction resumes the session the task's first work call ran in. That first call resumes
+        # the planning session, or, where Kimi first reviewed the task T1 depends on, starts a new one:
+        # a review that accepts is a milestone (TeamStore.rotate_at_milestone).
+        first = fixture.work_calls[0]
+        self.assertTrue(first['made'])
+        self.assertEqual({c['session_id'] for c in fixture.work_calls[1:]} | {first['made']}, {first['made']})
+        self.assertEqual(first['session_id'] is None, fixture.dependent_start)
         self.assertEqual(fixture.cancelled, [])
         published = fixture.service._project(fixture.room_id).files_for_paths(['result.md'])
         self.assertEqual(published[0]['content'].encode(), PRIVATE_BYTES)

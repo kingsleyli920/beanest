@@ -29,6 +29,7 @@ PROJECT_MODES = ("python_artifacts", "python_sandbox", "project_files", "project
 # and change no job, task or objective, so they do not make a room's state stale.
 STREAM_EVENT_KINDS = frozenset({"native_tool_activity", "native_progress_status"})
 from .stop_policy import continues_automatically, HOST_CONTINUES, OWN_RECOVERY, TASK_AUTO_ATTEMPTS
+from .round_handoff import AFTER_RECORD_NOTE, call_names
 from .native_outcome import NATIVE_RECOVERY_ERRORS, NATIVE_METADATA_ERROR, FORMAT_ERRORS, PARTNER_ACCOUNT_REFUSED, completed_execution
 NATIVE_PARTIAL_RECOVERY_ERRORS = NATIVE_RECOVERY_ERRORS | {"cli_nonzero_exit", "native_side_effects_unconfirmed"}
 # Outcomes that are themselves unknown; abandoning their calls could hide a
@@ -482,14 +483,15 @@ class RoomStore:
         if team is not None:
             fields.setdefault("run_id", team[0])
         event = {"kind": kind, "created_at": self.clock(), **fields}
-        db.execute("INSERT INTO events(room_id,value_json) VALUES (?,?)",
-                   (room_id, json.dumps(event, ensure_ascii=True, allow_nan=False)))
+        seq = db.execute("INSERT INTO events(room_id,value_json) VALUES (?,?)",
+                         (room_id, json.dumps(event, ensure_ascii=True, allow_nan=False))).lastrowid
         # The task list is ordered by last activity; archiving or restoring a task, or the
         # host removing copies nothing refers to, is not activity.
         if kind not in {"room_lifecycle", "native_private_trees_released"}:
             db.execute("UPDATE rooms SET updated_at=? WHERE id=?", (self.clock(), room_id))
         if kind not in STREAM_EVENT_KINDS:
             self.structural_versions[room_id] = self.structural_versions.get(room_id, 0) + 1
+        return seq
 
     def _call_tokens(self, db, job, adapter, usage, session):
         """This call's own input, output, cache-read and cache-write tokens, or None when they cannot be told.
@@ -3146,6 +3148,12 @@ class RoomStore:
             identity = proof.get("native_session_cleanup_identity", {})
             claim = proof.get("job_claimed", {})
             member = db.execute("SELECT * FROM members WHERE room_id=? AND provider=?", (room_id, job["provider"])).fetchone()
+            session_id = identity.get("session_id")
+            # A plan that was its partner's first call in a new session (after a milestone,
+            # TeamStore.rotate_at_milestone) and was stopped before it returned left the member
+            # without a session; only this call's own first registration names the one it made.
+            new_session = (member is not None and member["session_id"] is None and "session_id" in claim
+                           and claim["session_id"] is None and identity.get("first_registration") is True)
             if ("job_claimed" not in proof or "job_finished" not in proof or member is None
                     or claim.get("sender") != job["provider"] or claim.get("run_id") != job["run_id"]
                     or native_permission(claim.get("work_mode"), claim.get("runtime_settings")) != observed.get("permission")
@@ -3158,10 +3166,10 @@ class RoomStore:
                     or observed["tool_calls"] != observed["tool_results"]
                     or identity.get("confirmed") is not True or identity.get("provider") != job["provider"]
                     or identity.get("source") not in {"native_result", "owned_receipt"}
-                    or identity.get("session_id") != member["session_id"]
-                    or self._session_conflict(db, room_id, job["provider"], member["session_id"], job_id=job["id"])
+                    or not session_id or (session_id != member["session_id"] and not new_session)
+                    or self._session_conflict(db, room_id, job["provider"], session_id, job_id=job["id"])
                     or not db.execute("SELECT 1 FROM native_session_history WHERE room_id=? AND provider=? AND adapter=? AND session_id=?",
-                        (room_id, job["provider"], member["adapter"], member["session_id"])).fetchone()):
+                        (room_id, job["provider"], member["adapter"], session_id)).fetchone()):
                 return False
             if job["status"] in {"completed", "failed"} and job["error"] in {None, "native_changes_not_imported"}:
                 if (observed.get("status") != "completed" or type(observed.get("exit_code")) is not int or observed["exit_code"] != 0):
@@ -4096,7 +4104,7 @@ class RoomStore:
                 if (retained := self._directed_retained_work(db, room_id, provider)) and retained["observation"]["files"]]
         self._team.start_next(db, room_id, text, target, **binding, retry=not complete,
             verified_restart=True, execution_policy=policy, initial_providers=(target,),
-            fresh_providers=(target,) if native_recovery else None, rotate_after_handoff=complete and not native_recovery)
+            fresh_providers=(target,) if native_recovery else None)
         current = self._team.objectives.current(db, room_id)
         continuation = {"kind": "directed_user_request", "initial_recipient": target,
                         "source_run_id": binding["run_id"], "user_request": text,
@@ -5162,7 +5170,7 @@ class RoomStore:
             if previous is not None:
                 return False
             recipients = checked_target(target,self.partner_ids_in_transaction(db,room_id))
-            self._team.start_next(db,room_id,text,recipients[0],run_id,revision,digest,retry=retry,source=source,work_mode=work_mode,runtime_settings=runtime_settings,execution_policy=execution_policy,rotate_after_handoff=source == "user",
+            self._team.start_next(db,room_id,text,recipients[0],run_id,revision,digest,retry=retry,source=source,work_mode=work_mode,runtime_settings=runtime_settings,execution_policy=execution_policy,
                                   directed=target not in ("all", "both"))
             self._remember_request(db, key, fingerprint, room_id)
             self._event(db,room_id,"message",sender=source,recipient=target,text=text,job_id=None)
@@ -5490,8 +5498,7 @@ class RoomStore:
                         or self._team.pending(db, room_id) or not user_message):
                     raise RoomError("objective_followup_unavailable")
                 self._team.start_next(db, room_id, previous["original_goal"], team["plan_author"], **binding,
-                                      retry=False, execution_policy={"mode": "autonomous"}, assessment=True,
-                                      rotate_after_handoff=True)
+                                      retry=False, execution_policy={"mode": "autonomous"}, assessment=True)
                 current = self._team.objectives.current(db, room_id)
                 continuation = {"kind": "user_followup", "source_objective_id": previous["id"],
                                 "source_run_id": binding["run_id"], "user_request": user_message, "user_request_recipient": message_target}
@@ -6107,7 +6114,7 @@ class RoomStore:
                 return None
             if member["identity_uncertain"]:
                 return None
-            if team is not None and self._team.rotate_between_tasks(db, job):
+            if team is not None and self._team.rotate_at_milestone(db, job):
                 member = db.execute("SELECT * FROM members WHERE room_id=? AND provider=?", (room_id, provider)).fetchone()
             db.execute("UPDATE jobs SET status='working' WHERE id=?", (job["id"],))
             db.execute("UPDATE rooms SET used=used+1,status='running' WHERE id=?", (room_id,))
@@ -6124,14 +6131,41 @@ class RoomStore:
                         runtime_settings=json.loads(room["runtime_settings_json"]) if room["runtime_settings_json"] else None,
                         **({"process_tracked": True} if room["mode"] == "native_project" else {}))
             team_context = self._team.claim(db, job)
+            native_team = team_context is not None and room["mode"] == "native_project"
             handoff = (self._pending_round_handoff(db, room_id, provider)
-                       if member["session_id"] is None and team_context and room["mode"] == "native_project" else None)
-            handoff_requested = team_context is not None and self._team.task_handoff_wanted(db, job, room, member)
+                       if member["session_id"] is None and native_team else None)
+            earlier = self._earlier_session(db, room_id, provider, member["session_id"]) if native_team else None
             return {**dict(job), "status": "working", "session_id": member["session_id"],
                     "deadline": public_deadline(room["deadline"]), "goal": room["goal"], "mode": room["mode"], "work_mode": room["work_mode"],
                     "adapter": member["adapter"], "team": team_context, **({"round_handoff": handoff} if handoff else {}),
-                    **({"handoff_requested": True} if handoff_requested else {}),
+                    **({"earlier_session_id": earlier} if earlier else {}),
                     "runtime_settings": json.loads(room["runtime_settings_json"]) if room["runtime_settings_json"] else None}
+
+    def _earlier_session(self, db, room_id, provider, session_id):
+        """The session a milestone moved this member away from, when its current session is the one that followed.
+
+        Every call of the new session names that session's own log (see
+        TeamStore.rotate_at_milestone); only the session just before, never
+        older ones. A session started any other way (a recovery's fresh start)
+        names none. session_id is the member's session now, None before the new
+        session's first call has made it.
+        """
+        rotated = db.execute("SELECT seq,value_json FROM events WHERE room_id=? "
+                             "AND json_extract(value_json,'$.kind')='partner_session_rotated' "
+                             "AND json_extract(value_json,'$.provider')=? ORDER BY seq DESC LIMIT 1", (room_id, provider)).fetchone()
+        previous = json.loads(rotated["value_json"]).get("previous_session_id") if rotated else None
+        if not previous:
+            return None
+        claims = db.execute("SELECT json_extract(value_json,'$.session_id') FROM events WHERE room_id=? AND seq>? "
+                            "AND json_extract(value_json,'$.kind')='job_claimed' AND json_extract(value_json,'$.sender')=? "
+                            "ORDER BY seq", (room_id, rotated["seq"], provider)).fetchall()
+        # The new session is the one the first call after the move made, and nothing started another since.
+        made = next((index for index, row in enumerate(claims) if row[0] is not None), None)
+        if made is None:
+            return previous if session_id is None else None
+        if session_id is None or any(row[0] != session_id for row in claims[made:]):
+            return None
+        return previous
 
     def _pending_round_handoff(self, db, room_id, provider):
         """The handoff owed to this member's first call in its rotated session."""
@@ -6147,8 +6181,11 @@ class RoomStore:
                               (json.loads(rotated["value_json"])["handoff_seq"], room_id)).fetchone()
         if recorded is None:
             return None
-        value = json.loads(recorded[0])
-        return {"source_run_id": value["run_id"], **value["handoff"]}
+        value, after = json.loads(recorded[0]), json.loads(rotated["value_json"]).get("after_record")
+        handoff = dict(value["handoff"])
+        if after:
+            handoff["unverified"] = [*handoff["unverified"], AFTER_RECORD_NOTE.format(calls=call_names(after))]
+        return {"source_run_id": value["run_id"], **handoff}
 
     def queued_for(self, room_id, provider):
         with self._connection() as db:

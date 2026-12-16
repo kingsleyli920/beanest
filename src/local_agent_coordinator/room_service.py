@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 from . import adapters
 from . import parallel_sessions
 from .parallel_sessions import is_lane, partner_of
-from . import baseline_packs, job_progress, native_adapters, native_workspace, private_trees
+from . import baseline_packs, job_progress, native_adapters, native_workspace, private_trees, session_context
 from . import room_projection, room_media, git_status, code_delivery
 from .agent_registry import AgentRegistry, bean_styles, bounded_session_id, default_registry, safe_agent_id, safe_member_id
 from .execution_policy import seconds_available, deadline_reached, task_settled
@@ -728,6 +728,8 @@ class RoomService(RoomPromptMixin):
         self._native_durable = _names_keyword(self.native_invoke, "durable")
         # A transport that lets the CLI read the call's context file (env and, for Claude Code, --add-dir).
         self._native_context_file = _accepts_keyword(self.native_invoke, "context_file")
+        # A transport that lets the CLI read the earlier session's log (for Claude Code, --add-dir).
+        self._native_earlier_log = _accepts_keyword(self.native_invoke, "earlier_session_log")
         self.native_resume = native_adapters.resume_native
         self.route_available = network_state.route_available  # replaced in tests
         self.store = RoomStore(state_path, clock=clock,
@@ -1682,6 +1684,37 @@ class RoomService(RoomPromptMixin):
             return self.partner_manager.account_home(provider)
         except PartnerError:
             return None
+
+    def _earlier_session_log(self, job, adapter, cwd):
+        """The log the partner's CLI kept for the session before this one, when a milestone ended it; else None.
+
+        Found where each CLI keeps it (session_context, kimi_acp, dsh_acp), under
+        the account home that session ran in. Only a regular file is named, and
+        only when the transport can let the CLI read it; nothing is copied.
+        """
+        session_id = job.get("earlier_session_id")
+        if not session_id or not self._native_earlier_log:
+            return None
+        home = self._session_home(job["room_id"], job["provider"], session_id)
+        try:
+            cwd = Path(cwd).resolve(strict=True)
+            if adapter == "claude":
+                path = session_context.claude_session_file(adapters.native_home("claude", home), cwd, session_id)
+            elif adapter == "codex":
+                path = session_context.codex_rollout(adapters.native_home("codex", home), session_id)
+            elif adapter == "kimi":
+                from .kimi_acp import session_wire
+                path = session_wire(cwd, session_id, home=home)
+            elif adapter == "dsh":
+                from .dsh_acp import session_tree
+                path = session_tree(adapters.native_home("dsh", home), session_id, cwd).get(session_id)
+            else:
+                return None
+            if path is None or not stat.S_ISREG(os.stat(path, follow_symlinks=False).st_mode):
+                return None
+        except (OSError, ValueError, RuntimeError):
+            return None  # A log the host cannot find is left out; the call goes on without it.
+        return str(path)
 
     def _session_home(self, room_id, provider, session_id):
         home = self.store.native_session_account_home(room_id, provider, session_id)
@@ -8895,6 +8928,7 @@ class RoomService(RoomPromptMixin):
                         if job["team"]["job_phase"] == "work" and self.store.is_private_tidy(room_id, job["team"]["task_id"]):
                             job["private_tidy"] = await asyncio.to_thread(self._private_tidy_brief, job, workspace)
                         cwd = Path(workspace["project"])
+                        job["earlier_session_log"] = self._earlier_session_log(job, spec.adapter, cwd)
                         prompt = self._prompt(job)
                         task = next((item for item in self.store.snapshot(room_id, events=False)["team"]["tasks"] if item["id"] == job["team"]["task_id"]), None)
                         selected = set(task["write_paths"]) if task else set()
@@ -8934,6 +8968,8 @@ class RoomService(RoomPromptMixin):
                             **progress_kwargs, **runtime_kwargs, **language_kwargs,
                             **({"context_file": Path(job["context_file"])}
                                if job.get("context_file") and self._native_context_file else {}),
+                            **({"earlier_session_log": Path(job["earlier_session_log"])}
+                               if job.get("earlier_session_log") and self._native_earlier_log else {}),
                             **self._durable_kwargs(job, spec.adapter, prompt, cwd, progress_kwargs, {
                                 "attempts": attempts, "outages": outages, "outage_work": outage_work,
                                 "provider_waits": provider_waits})))

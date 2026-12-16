@@ -214,9 +214,11 @@ class WorkloadService(unittest.IsolatedAsyncioTestCase):
             result = await invoke(agent, prompt, cwd, session_id=session_id, **options)
             phase = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])["job"]["job_phase"]
             tokens = self.review_tokens if phase == "review" else 0
-            # Codex reports a running total per session; the others report each call.
-            self.totals[agent] = self.totals.get(agent, 0) + tokens
-            result["usage"] = {"input_tokens": self.totals[agent] if agent == "codex" else tokens, "cached_input_tokens": 0, "output_tokens": 0}
+            # Codex reports a running total per session (a partner's session ends with each finished task);
+            # the others report each call.
+            session = (agent, result["session_id"])
+            self.totals[session] = self.totals.get(session, 0) + tokens
+            result["usage"] = {"input_tokens": self.totals[session] if agent == "codex" else tokens, "cached_input_tokens": 0, "output_tokens": 0}
             return result
         self.service.native_invoke = with_usage
 

@@ -10,6 +10,7 @@ import test_long_team_result_http as http
 import test_native_room_service as native
 from test_team_store import proposal
 from test_folder_service import FolderProvider, response
+from wait_support import poll_async, scaled
 
 
 class NativeRevisionBindingHTTPTests(unittest.TestCase):
@@ -27,8 +28,12 @@ class NativeRevisionBindingHTTPTests(unittest.TestCase):
             if phase in {"plan", "coordinate"}:
                 commands = []
                 if not board["tasks"] and agent == board["plan_author"]:
-                    commands = [proposal("M1", paths=["results/report.md"]),
-                                proposal("M2", paths=["results/peer.md"] if getattr(self, "disjoint", False) else []),
+                    # first_task: Claude first finishes M0, which both M1 and M2 wait for, so its M1 call
+                    # is the first of a new session (TeamStore.rotate_at_milestone).
+                    first = [proposal("M0", paths=["results/zero.md"]), {"type": "claim", "task_id": "M0"}] if getattr(self, "first_task", False) else []
+                    after = ["M0"] if first else []
+                    commands = [*first, proposal("M1", paths=["results/report.md"], dependencies=after),
+                                proposal("M2", paths=["results/peer.md"] if getattr(self, "disjoint", False) else [], dependencies=after),
                                 proposal("M3", paths=["results/summary.md"], dependencies=["M1", "M2"]),
                                 {"type": "claim", "task_id": "M1"}]
                 elif agent == "codex" and board["tasks"]:
@@ -44,7 +49,20 @@ class NativeRevisionBindingHTTPTests(unittest.TestCase):
                             await asyncio.sleep(0.005)
                     return native.native_reply(context, [{"type": "complete", "task_id": task["id"],
                         "result": "Retained report inspected; no work or checks replayed."}])
-                if task["id"] == "M1":
+                if task["id"] == "M0":
+                    (cwd / "results").mkdir(exist_ok=True)
+                    (cwd / "results/zero.md").write_text("The first finished task.\n")
+                elif task["id"] == "M1" and getattr(self, "first_task", False):
+                    (cwd / "results").mkdir(exist_ok=True)
+                    if getattr(self, "writes", 0) == 0:
+                        (cwd / "results/report.md").write_text("Observed current behavior; evidence boundaries retained.\n")
+                        self.writes = getattr(self, "writes", 0) + 1
+                    room = self.service.store.list_rooms()["rooms"][0]["id"]
+                    def peer_done():
+                        tasks = self.service.store.snapshot(room)["team"]["tasks"]
+                        return next(item for item in tasks if item["id"] == "M2")["result_version"]
+                    await poll_async(peer_done, lambda version: version == 1, timeout=scaled(5))
+                elif task["id"] == "M1":
                     (cwd / "results").mkdir(exist_ok=True)
                     if getattr(self, "writes", 0) == 0:
                         (cwd / "results/report.md").write_text("Observed current behavior; evidence boundaries retained.\n")
@@ -171,6 +189,46 @@ class NativeRevisionBindingHTTPTests(unittest.TestCase):
         calls = len(self.native.calls)
         self.assertEqual(self.request("POST", f"/api/rooms/{room}/messages", body)[0], 200)
         self.assertEqual(len(self.native.calls), calls)
+
+    def test_a_rejected_call_that_opened_a_new_session_is_recovered_without_doing_it_again(self):
+        # Catches the retained-work recovery refusing a call that was its partner's first in a new session.
+        # Claude finished M0, so its M1 call started one (TeamStore.rotate_at_milestone); that call's
+        # stale revision hint was refused. Were the recovery to refuse it too (seen with a failed call's
+        # session left off the member), it is not offered: continuing starts nothing and the room waits
+        # on the user, with M1's report left unpublished in Claude's tree.
+        self.phases, self.first_task = [], True
+        collect = self.service._collect_native_changes
+        def old_collect(job, parsed):
+            hint = parsed["base_revision"]
+            collect(job, parsed)
+            parsed["base_revision"] = hint
+        with patch.object(self.service, "_collect_native_changes", side_effect=old_collect):
+            failed = self.settled(self.create()["room"]["id"])
+        room = failed["room"]["id"]
+        self.assertEqual(failed["team"]["stop_reason"], "project_revision_conflict", failed["team"])
+        work = next(job for job in failed["jobs"] if job["error"] == "project_revision_conflict")
+        claims = [event for event in failed["events"] if event["kind"] == "job_claimed" and event["sender"] == "claude"]
+        claim = next(event for event in claims if event["job_id"] == work["id"])
+        moved = [event for event in failed["events"] if event["kind"] == "partner_session_rotated"
+                 and event["provider"] == "claude" and event["seq"] < claim["seq"]]
+        self.assertEqual((work["provider"], claim["session_id"]), ("claude", None))
+        self.assertTrue(moved and [event for event in claims if event["seq"] < claim["seq"]][-1]["seq"] < moved[-1]["seq"],
+                        "the M1 call is the one that opened the new session")
+        self.assertEqual(moved[-1]["scope"], "task")
+        candidate = self.service.store.native_partial_recovery_candidate(room)
+        self.assertEqual((candidate or {}).get("job_id"), work["id"])
+        self.assertTrue(failed["current_run"]["can_recover_native"], failed["current_run"])
+        code, accepted = self.request("POST", f"/api/rooms/{room}/messages", self.continue_body(failed))
+        self.assertEqual(code, 200, accepted)
+        final = self.settled(room)
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+        kinds = [event["kind"] for event in final["events"] if event["seq"] > failed["events"][-1]["seq"]]
+        self.assertEqual((kinds.count("native_partial_recovery_attestation"), kinds.count("native_unconfirmed_calls_abandoned")), (1, 0))
+        # As when the call resumed its session: the retained report is read, then its owner goes on with M1.
+        # It was written once, by the call that opened the session.
+        self.assertEqual([phase[2] for phase in self.phases if phase[:2] == ("work", "M1")],
+                         ["full_access", "read_only", "full_access"], self.phases)
+        self.assertEqual(self.writes, 1)
 
     def test_old_hint_candidate_needs_exact_identity_cleanup_and_installed_baseline(self):
         failed = self.old_hint_failure()
