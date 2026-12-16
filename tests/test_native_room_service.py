@@ -2407,7 +2407,11 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
                 work.append(task["id"])
                 if task["id"] == "T3":
                     self.assertEqual(agent, "claude")
-                    self.assertEqual(context["host_authorized_transfer_paths"], ["third.py"])
+                    # The grant is a path T3 already lists, so the prompt counts it and the call's file names it.
+                    self.assertEqual(context["host_authorized_transfer_paths"],
+                                     {"in_context_file": True, "count": 1, "not_in_task": []})
+                    with open(context["context_file"], encoding="utf-8") as stream:
+                        self.assertEqual(json.load(stream)["host_authorized_transfer_paths"], ["third.py"])
                 (cwd / task["write_paths"][0]).write_text("VALUE = 1\n")
                 if task["id"] == "T2":
                     quota_exhausted = True

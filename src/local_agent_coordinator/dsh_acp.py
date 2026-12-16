@@ -361,7 +361,7 @@ class _DshTurn:
 
 async def invoke_native(prompt, cwd, session_id=None, timeout=None, *, permission="plan",
                         response_schema=None, runtime_settings=None, on_activity=None,
-                        receipt_dir=None, progress_file=None, on_process=None):
+                        receipt_dir=None, progress_file=None, on_process=None, context_file=None):
     cwd = acp_client.check_call(prompt, cwd, session_id, timeout, permission,
                                 permissions=PERMISSION_MODES, session_pattern=_SESSION)
     settings = acp_client.runtime_settings_of(runtime_settings)
@@ -385,6 +385,8 @@ async def invoke_native(prompt, cwd, session_id=None, timeout=None, *, permissio
     environment = {**adapters._environment(inherit=permission == "full_access"), **key_environment, "DSH_PERMISSION_MODE": PERMISSION_MODES[permission]}
     if progress_file is not None:
         environment[job_progress.ENVIRONMENT_VARIABLE] = str(progress_file)
+    if context_file is not None:
+        environment[job_progress.CONTEXT_ENVIRONMENT_VARIABLE] = str(context_file)
 
     updates = DshTurnUpdates(on_activity)
 

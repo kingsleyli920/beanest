@@ -41,7 +41,7 @@ from .native_outcome import (CONNECTION_LOST, FORMAT_ERRORS, NATIVE_PREFLIGHT_FA
 from . import network_state
 from .runtime_settings import PERMISSIONS, RuntimeSettingsError, normalized_settings, configuration_update, validate_choices, read_only, native_permission, model_choice
 from .reply_language import language_of
-from .room_prompts import (RoomPromptMixin, EXTERNAL_SOURCE_INSTRUCTION, NATIVE_PROGRESS_INSTRUCTION, ROUND_HANDOFF_INSTRUCTION,
+from .room_prompts import (RoomPromptMixin, CONTEXT_DIRECTORY, EXTERNAL_SOURCE_INSTRUCTION, NATIVE_PROGRESS_INSTRUCTION, ROUND_HANDOFF_INSTRUCTION,
                            TASK_HANDOFF_INSTRUCTION, _BLOCK_PROTOCOL, _DIRECTED_CONTEXT_INSTRUCTION, _direct_updates, _excerpt,
                            _prompt_context, _work_mode_instruction)  # names re-exported for callers of this module
 
@@ -726,6 +726,8 @@ class RoomService(RoomPromptMixin):
         self._native_names_language = _accepts_keyword(self.native_invoke, "user_language")
         # A transport that can keep its call running past this service (native_adapters.NativeCall).
         self._native_durable = _names_keyword(self.native_invoke, "durable")
+        # A transport that lets the CLI read the call's context file (env and, for Claude Code, --add-dir).
+        self._native_context_file = _accepts_keyword(self.native_invoke, "context_file")
         self.native_resume = native_adapters.resume_native
         self.route_available = network_state.route_available  # replaced in tests
         self.store = RoomStore(state_path, clock=clock,
@@ -747,6 +749,9 @@ class RoomService(RoomPromptMixin):
             self._resumable, self._abandoned_calls, kept = self._find_resumable_calls()
             self.store.recover(keep=kept)
             self._sweep_abandoned_calls()
+            # Only a call followed again still reads its context file; any other was left by a call that ended.
+            job_progress.sweep_context_files(self.workspace.parent / CONTEXT_DIRECTORY,
+                                             {record["job_id"] for record in self._resumable.values()})
         except BaseException:
             self.store.close()
             raise
@@ -8784,6 +8789,8 @@ class RoomService(RoomPromptMixin):
                             on_process=lambda pid, bound_job=job: self.store.record_native_process(bound_job["id"], pid),
                             receipt_dir=receipt_dir,
                             **progress_kwargs, **runtime_kwargs, **language_kwargs,
+                            **({"context_file": Path(job["context_file"])}
+                               if job.get("context_file") and self._native_context_file else {}),
                             **self._durable_kwargs(job, spec.adapter, prompt, cwd, progress_kwargs, {
                                 "attempts": attempts, "outages": outages, "outage_work": outage_work,
                                 "provider_waits": provider_waits})))
@@ -9028,6 +9035,9 @@ class RoomService(RoomPromptMixin):
             finally:
                 if not detached:
                     self._release_native_call(job)
+                    if native:
+                        # Its CLI has ended: nothing reads the call's context file any more.
+                        job_progress.remove_context_file(self.workspace.parent / CONTEXT_DIRECTORY, job["id"])
                     if native and not invoked:
                         # The host never called the adapter; no new native session
                         # can exist for a failed/cancelled preparation or validation.
