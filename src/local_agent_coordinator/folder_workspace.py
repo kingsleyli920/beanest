@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from pathspec import GitIgnoreSpec
 
+from . import file_clone
 from .agent_registry import safe_member_id
 from .project_catalog import (_SECRET, _SENSITIVE_NAMES, _absolute_path,
                               _open_absolute, canonical_json, ProjectCatalogError)
@@ -465,6 +466,29 @@ class FolderWorkspace(ProjectWorkspace):
             finally:
                 os.close(blobs)
 
+    @contextmanager
+    def stored_versions(self):
+        """Yield open(sha256, size): a read-only descriptor of that stored version, or None.
+
+        A stored version is named by its sha256 and never rewritten, so the store
+        is opened once under the lock and read without holding it. The caller
+        checks the bytes of whatever it makes from a descriptor.
+        """
+        with self._locked() as (room, revisions, _):
+            blobs = _open_directory("blobs", parent=room)
+
+        def stored(sha, size):
+            if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None or type(size) is not int:
+                return None
+            try:
+                return self._blob(blobs, {"sha256": sha, "bytes": size})
+            except (OSError, ProjectWorkspaceError):
+                return None
+        try:
+            yield stored
+        finally:
+            os.close(blobs)
+
     def materialize_snapshot(self, destination, revision=None, *, cancelled=None):
         """Export immutable private bytes into a fresh host-owned directory.
 
@@ -509,22 +533,33 @@ class FolderWorkspace(ProjectWorkspace):
                                     pass
                                 directory = os.open(part, _DIR_FLAGS, dir_fd=directory)
                                 directories.append(directory)
-                            descriptor = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                                                 getattr(os, "O_NOFOLLOW", 0),
-                                                 0o700 if entry.get("executable") else 0o600, dir_fd=directory)
+                            mode = 0o700 if entry.get("executable") else 0o600
                             digest, written = hashlib.sha256(), 0
-                            with os.fdopen(descriptor, "wb") as stream, os.fdopen(self._blob(blobs, entry), "rb") as source:
-                                while True:
-                                    if cancelled is not None and cancelled():
-                                        raise ProjectWorkspaceError("project_export_cancelled")
-                                    chunk = source.read(256 * 1024)
-                                    if not chunk:
-                                        break
-                                    digest.update(chunk)
-                                    written += len(chunk)
-                                    stream.write(chunk)
-                                stream.flush()
-                                os.fsync(stream.fileno())
+                            with os.fdopen(self._blob(blobs, entry), "rb") as source:
+                                # On APFS the export shares the stored version's storage; it is checked the same way.
+                                cloned = file_clone.clone_fd(source.fileno(), directory, parts[-1])
+                                if cloned:
+                                    source = os.fdopen(os.open(parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                                                               dir_fd=directory), "rb")
+                                    stream = source
+                                    os.fchmod(stream.fileno(), mode)
+                                    os.utime(stream.fileno())  # an export reads as written now, as a byte copy did
+                                else:
+                                    stream = os.fdopen(os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                                                               getattr(os, "O_NOFOLLOW", 0), mode, dir_fd=directory), "wb")
+                                with stream, source:
+                                    while True:
+                                        if cancelled is not None and cancelled():
+                                            raise ProjectWorkspaceError("project_export_cancelled")
+                                        chunk = source.read(256 * 1024)
+                                        if not chunk:
+                                            break
+                                        digest.update(chunk)
+                                        written += len(chunk)
+                                        if not cloned:
+                                            stream.write(chunk)
+                                    stream.flush()
+                                    os.fsync(stream.fileno())
                             if written != entry["bytes"] or digest.hexdigest() != entry["sha256"]:
                                 raise ProjectWorkspaceError("project_storage_corrupt")
                             metadata.append({key: entry[key] for key in ("path", "sha256", "bytes", "text")} |

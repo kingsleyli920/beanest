@@ -16,7 +16,7 @@ import threading
 import time
 from uuid import UUID, uuid4
 
-from . import job_progress, roles, workload
+from . import job_progress, private_trees, roles, workload
 from .agent_registry import BEAN_STYLE_IDS, LEGACY_NAMES, default_bean_style, safe_agent_id
 from .parallel_sessions import is_lane, lane_number, partner_of
 from .runtime_settings import normalized_settings, RuntimeSettingsError, read_only, native_permission
@@ -484,8 +484,9 @@ class RoomStore:
         event = {"kind": kind, "created_at": self.clock(), **fields}
         db.execute("INSERT INTO events(room_id,value_json) VALUES (?,?)",
                    (room_id, json.dumps(event, ensure_ascii=True, allow_nan=False)))
-        # The task list is ordered by last activity; archiving or restoring a task is not activity.
-        if kind != "room_lifecycle":
+        # The task list is ordered by last activity; archiving or restoring a task, or the
+        # host removing copies nothing refers to, is not activity.
+        if kind not in {"room_lifecycle", "native_private_trees_released"}:
             db.execute("UPDATE rooms SET updated_at=? WHERE id=?", (self.clock(), room_id))
         if kind not in STREAM_EVENT_KINDS:
             self.structural_versions[room_id] = self.structural_versions.get(room_id, 0) + 1
@@ -2383,6 +2384,45 @@ class RoomStore:
         with self._connection() as db:
             return db.execute("SELECT provider,state_json FROM native_workspaces WHERE room_id=? ORDER BY provider",
                               (room_id,)).fetchall()
+
+    def native_rooms(self):
+        """{room id: lifecycle state} of every room whose partners work in private trees."""
+        with self._connection() as db:
+            return {row[0]: row[1] for row in db.execute(
+                "SELECT id,lifecycle_state FROM rooms WHERE mode='native_project' ORDER BY id")}
+
+    def private_tree_references(self):
+        """Every (bucket, room, entry) of a private tree that some stored state names.
+
+        Read generically from every table, so a record added later is counted
+        without being listed here. The event log is history and does not count;
+        of the calls, only queued and working ones do. What a finished call's
+        prompt or a partner's result happened to quote keeps a tree too: that
+        only leaves it on disk, never removes one still in use.
+        """
+        found = set()
+        with self._connection() as db:
+            tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                      if row[0] != "events" and not row[0].startswith("sqlite_")]
+            for table in tables:
+                query = 'SELECT * FROM "' + table.replace('"', '""') + '"'
+                if table == "jobs":
+                    query += " WHERE status IN ('queued','working')"
+                for row in db.execute(query):
+                    for value in row:
+                        if isinstance(value, str) and "native-" in value:
+                            found.update(private_trees.REFERENCE.findall(value))
+        return found
+
+    def record_private_trees_released(self, room_id, projects):
+        """Remember folders a partner's CLI may have run in before the host removed them.
+
+        Deleting the room later still lets their sessions be cleaned up
+        (RoomService._native_session_cleanup_targets).
+        """
+        with self._connection(write=True) as db:
+            self._room(db, room_id)
+            self._event(db, room_id, "native_private_trees_released", sender="host", projects=sorted(projects))
 
     def delivery_repository(self, room_id):
         with self._connection() as db:

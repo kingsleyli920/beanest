@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 from uuid import uuid4
 
+from . import file_clone
 from .folder_workspace import _excluded
 from .project_catalog import _SECRET, _open_absolute
 
@@ -314,6 +315,28 @@ def _cancelled(callback):
         raise NativeWorkspaceError("native_preparation_cancelled")
 
 
+def _verified_clone(descriptor, temporary, entry, cancelled):
+    """Clone the open file into temporary and check the clone holds entry's bytes.
+
+    False when this volume cannot clone (nothing created). A clone is the
+    source's bytes at one instant, so the clone itself is what gets verified.
+    """
+    if not file_clone.clone_fd(descriptor, None, temporary):
+        return False
+    try:
+        _cancelled(cancelled)
+        with open(temporary, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NOFOLLOW", 0))) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            sha = hashlib.file_digest(stream, "sha256").hexdigest() if size == entry["bytes"] else None
+        _cancelled(cancelled)
+        if size != entry["bytes"] or sha != entry["sha256"]:
+            raise NativeWorkspaceError("native_export_changed")
+    except BaseException:
+        os.unlink(temporary)
+        raise
+    return True
+
+
 def _copy_verified(source, destination, entry, cancelled=None):
     source_path = _file(source, entry["path"])
     destination_path = _file(destination, entry["path"])
@@ -326,20 +349,27 @@ def _copy_verified(source, destination, entry, cancelled=None):
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode):
             raise NativeWorkspaceError("invalid_native_file")
-        output = temporary.open("xb")
-        created = True
-        with os.fdopen(descriptor, "rb") as stream, output:
-            descriptor = None
-            while chunk := stream.read(256 * 1024):
-                _cancelled(cancelled)
-                size += len(chunk)
-                digest.update(chunk)
-                output.write(chunk)
-            after = os.fstat(stream.fileno())
-        if (size != entry["bytes"] or digest.hexdigest() != entry["sha256"]
-                or (before.st_ino, before.st_size, before.st_mtime_ns)
-                != (after.st_ino, after.st_size, after.st_mtime_ns)):
-            raise NativeWorkspaceError("native_export_changed")
+        # On APFS the copy shares the source's storage: a private copy of an
+        # unchanged project costs next to nothing until someone changes a file.
+        created = _verified_clone(descriptor, temporary, entry, cancelled)
+        if created:
+            # A clone keeps the source's times; a copy reads as written now, as a byte copy did.
+            os.utime(temporary)
+        else:
+            output = temporary.open("xb")
+            created = True
+            with os.fdopen(descriptor, "rb") as stream, output:
+                descriptor = None
+                while chunk := stream.read(256 * 1024):
+                    _cancelled(cancelled)
+                    size += len(chunk)
+                    digest.update(chunk)
+                    output.write(chunk)
+                after = os.fstat(stream.fileno())
+            if (size != entry["bytes"] or digest.hexdigest() != entry["sha256"]
+                    or (before.st_ino, before.st_size, before.st_mtime_ns)
+                    != (after.st_ino, after.st_size, after.st_mtime_ns)):
+                raise NativeWorkspaceError("native_export_changed")
         temporary.chmod(0o700 if entry.get("executable") else 0o600)
         os.replace(temporary, destination_path)
     finally:
@@ -347,6 +377,117 @@ def _copy_verified(source, destination, entry, cancelled=None):
             os.close(descriptor)
         if created:
             temporary.unlink(missing_ok=True)
+
+
+# Smaller files cost little on disk; leaving them alone keeps the pass short.
+SHARE_MIN_BYTES = 64 * 1024
+_SHARED_MARK = "storage-shared"
+# macOS puts this on every file an app's process writes, the stored versions included.
+_OWN_ATTRIBUTES = frozenset({"com.apple.provenance"})
+
+
+def storage_shared(workspace):
+    """Whether this private tree's unchanged files already share the stored versions' storage.
+
+    A tree prepared by this version is made of clones from the start; an older
+    one is marked once share_unchanged has been through it.
+    """
+    try:
+        return (_directory(workspace).parent / _SHARED_MARK).is_file()
+    except (NativeWorkspaceError, OSError):
+        return False
+
+
+def _mark_shared(root):
+    try:
+        (root.parent / _SHARED_MARK).open("x").close()
+    except FileExistsError:
+        pass
+
+
+def share_unchanged(workspace, manifest, stored, cancelled=None, *, minimum=SHARE_MIN_BYTES):
+    """Let this tree's unchanged files share storage with the stored versions; no reader can tell.
+
+    A tree an older version prepared holds a full byte copy of the project, and
+    its baseline objects another one. stored(sha256, size) opens the stored
+    version with those bytes (a read-only descriptor, or None). Each regular,
+    singly linked file of at least minimum bytes that holds exactly its
+    baseline's bytes, and carries no extended attribute but macOS's own, is
+    replaced by a clone of the stored version: checked to hold the same bytes,
+    given the file's mode and times. Every baseline object likewise. A file
+    changed meanwhile, a partner's own edit, and anything that fails stay as
+    they are; where the volume cannot clone, nothing changes. The caller keeps
+    the tree's own partner from running meanwhile. Returns {"files", "bytes"}
+    replaced, and marks the tree so later preparations skip it.
+    """
+    root = _directory(workspace)
+    replaced = {"files": 0, "bytes": 0}
+    if not file_clone.available():
+        return replaced
+    entries = _entries(manifest)
+    targets, checked = [], set()
+    for name, entry in sorted(entries.items()):
+        if entry["bytes"] >= minimum:
+            try:
+                targets.append((_file(root, name, checked), entry))
+            except NativeWorkspaceError:
+                continue
+    store = root.parent / "baseline-objects"
+    if store.is_dir() and not store.is_symlink():
+        for sha, entry in sorted({entry["sha256"]: entry for entry in entries.values()}.items()):
+            if entry["bytes"] >= minimum:
+                targets.append((store / sha, entry))
+    for path, entry in targets:
+        _cancelled(cancelled)
+        try:
+            if _share_one(path, entry, stored, cancelled):
+                replaced["files"] += 1
+                replaced["bytes"] += entry["bytes"]
+        except OSError:
+            continue
+    _mark_shared(root)
+    return replaced
+
+
+def _share_one(path, entry, stored, cancelled):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        before = os.fstat(descriptor)
+        attributes = file_clone.attribute_names(descriptor)
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != entry["bytes"]
+                or attributes is None or not attributes <= _OWN_ATTRIBUTES):
+            return False
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != entry["sha256"]:
+                return False
+    finally:
+        os.close(descriptor)
+    _cancelled(cancelled)
+    source = stored(entry["sha256"], entry["bytes"])
+    if source is None:
+        return False
+    temporary = path.with_name(".beanest-share-" + str(uuid4()))
+    try:
+        try:
+            if not _verified_clone(source, temporary, entry, cancelled):
+                return False
+        except NativeWorkspaceError as error:
+            if error.code == "native_preparation_cancelled":
+                raise
+            return False  # The stored version does not hold these bytes: keep the file.
+        finally:
+            os.close(source)
+        os.chmod(temporary, stat.S_IMODE(before.st_mode))
+        os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        latest = os.lstat(path)
+        if ((latest.st_dev, latest.st_ino, latest.st_size, latest.st_mtime_ns, latest.st_ctime_ns)
+                != (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)):
+            return False  # Changed while it was read: it stays the writer's.
+        os.replace(temporary, path)
+        return True
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _git(root, *args, binary=False, input_bytes=None):
@@ -483,6 +624,7 @@ def prepare_workspace(destination, source_directory, source_manifest, *,
                    "files": [entries[key] for key in sorted(entries)],
                    "conflicts": conflicts, "carried_paths": carried}
         _save_receipt(project, receipt)
+        _mark_shared(project)  # Its files are clones already wherever the volume can clone.
         return receipt
     except BaseException:
         shutil.rmtree(destination)
