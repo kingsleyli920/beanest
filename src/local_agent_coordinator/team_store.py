@@ -3339,16 +3339,20 @@ class TeamStore:
     def _record_task_handoff(self, db, job, context, commands, usage):
         """A call that finished a task for this partner: keep the record it left and mark the milestone.
 
-        Finished means its complete command, or a review command that accepts
-        (a self-check is reviewed in its author's own session). A review that
-        asks for changes leaves the task open and is no milestone. Whatever the
+        Finished means its complete command, a block command (the partner put
+        the task down: it carries no record, so the host writes one), or a review
+        command that accepts (a self-check is reviewed in its author's own
+        session). A review that asks for changes leaves the task open and is no
+        milestone. A partner whose tasks all end blocked would otherwise carry
+        every one of them in a single session: in a copy of a real room, seven
+        tasks in a row took one session from 40,000 to 365,000 tokens. Whatever the
         session's size, the record is kept; a null or malformed one means the
         host writes the record when this partner next moves on.
         """
         if context["task_id"] is None or self.store._room(db, job["room_id"])["mode"] != "native_project":
             return
         ending = [command for command in commands if command.get("task_id") == context["task_id"] and (
-            context["job_phase"] == "work" and command["type"] == "complete"
+            context["job_phase"] == "work" and command["type"] in {"complete", "block"}
             or context["job_phase"] == "review" and command["type"] == "review" and command.get("verdict") == "accept")]
         if ending:
             self._mark_milestone(db, job, context, ending[-1].get("handoff"), usage, "task_handoff_recorded",
@@ -3381,14 +3385,19 @@ class TeamStore:
         a task (or written a checkpoint), it moves at the partner's first call in
         a new round, or at a call about a task it has not touched in this round
         (work, review or help). A run that a retry or recovery started continues
-        the round it repeats. A session that has finished nothing goes on: there
+        the round it repeats. Putting a task down blocked is a milestone as well
+        (_record_task_handoff). A session that has finished nothing goes on: there
         is nothing summed up to hand over (planning is no milestone, so the plan's
         session does the first task). The session also stays for everything
         about a task it touched: rework after a review, another review, help
         and the resume after it, a correction, a retry or recovery. And it stays
         while it holds a task of its own that waits to go on (for help, for
         rework, after a call that did not finish it): that work has no record
-        yet. Any doubt about the session's identity or cleanup keeps it too.
+        yet. Any doubt about the session's identity or cleanup keeps it too. A call
+        the user's continue abandoned is neither: it is settled, never replayed,
+        and no longer work the session holds. Nor is a task the partner put down
+        blocked and then left for another: it is in the record, so coming back
+        to it is a new task, and it does not keep the session while it waits.
 
         The new session's first call gets the record of the old session's latest
         milestone, or one the host writes from the board when that milestone left
@@ -3414,9 +3423,14 @@ class TeamStore:
         claimed = ("EXISTS (SELECT 1 FROM events c WHERE json_extract(c.value_json,'$.job_id')=j.id "
                    "AND json_extract(c.value_json,'$.kind')='job_claimed'")
         claimed_since = claimed + " AND c.seq>?)"
+        # A call the user's continue gave up on (native_unconfirmed_calls_abandoned) is settled: its commands
+        # are never accepted and it is not replayed, so it is no doubt left about this session and no work the
+        # session still holds. Without this, one interrupted call kept its session for every later task.
+        kept = ("NOT EXISTS (SELECT 1 FROM events a, json_each(a.value_json,'$.job_ids') gone WHERE a.room_id=j.room_id "
+                "AND json_extract(a.value_json,'$.kind')='native_unconfirmed_calls_abandoned' AND gone.value=j.id)")
         if (not self.provider_clean(db, room_id, provider)
-                or db.execute("SELECT 1 FROM jobs j WHERE j.room_id=? AND j.provider=? AND j.status='unknown' AND "
-                              + claimed_since + " LIMIT 1", (room_id, provider, start)).fetchone()):
+                or db.execute("SELECT 1 FROM jobs j WHERE j.room_id=? AND j.provider=? AND j.status='unknown' AND " + kept
+                              + " AND " + claimed_since + " LIMIT 1", (room_id, provider, start)).fetchone()):
             return False
         milestone = self._latest_milestone(db, room_id, provider)
         if milestone is None:
@@ -3429,11 +3443,20 @@ class TeamStore:
                 "SELECT 1 FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? AND j.provider=? AND j.id!=? "
                 "AND t.task_id=? AND t.run_id IN (SELECT value FROM json_each(?)) AND " + claimed + ") LIMIT 1",
                 (room_id, provider, job["id"], task_id, json.dumps(round_runs))).fetchone()
-            waiting = db.execute(
-                "SELECT 1 FROM shared_tasks s JOIN team_jobs t ON t.task_id=s.id AND t.phase='work' "
+            # A task this partner put down blocked and then left for another task is in the record: coming back
+            # to it is a new task for the session. (Looked at again straight away, it is still in hand.) A round
+            # that retries and recoveries continue can run for days, and a partner whose tasks wait on something
+            # comes back to each of them in turn: every one of those calls resumed the same session.
+            if touched and milestone.get("task_id") != task_id and self._put_down_blocked(db, room_id, provider, task_id, job["id"]):
+                touched = None
+            held = db.execute(
+                "SELECT DISTINCT s.id FROM shared_tasks s JOIN team_jobs t ON t.task_id=s.id AND t.phase='work' "
                 "AND t.run_id IN (SELECT value FROM json_each(?)) JOIN jobs j ON j.id=t.job_id AND j.provider=s.owner "
                 "WHERE s.room_id=? AND s.run_id=? AND s.owner=? AND s.status IN ('assigned','working','waiting_peer') AND "
-                + claimed_since + " LIMIT 1", (json.dumps(round_runs), room_id, context["run_id"], provider, start)).fetchone()
+                + kept + " AND " + claimed_since + "", (json.dumps(round_runs), room_id, context["run_id"], provider, start)).fetchall()
+            # A task the session put down blocked is in the record like any other it left (see above), even when
+            # it has since been opened again and waits for this partner.
+            waiting = any(not self._put_down_blocked(db, room_id, provider, row[0], job["id"]) for row in held)
             if touched or waiting:
                 return False
             scope = "task"
@@ -3468,6 +3491,18 @@ class TeamStore:
                           previous_run_id=source, handoff_seq=record_seq, previous_session_id=member["session_id"],
                           scope=scope, old_calls_replayed=False, **written_by, **({"after_record": after} if after else {}))
         return True
+
+    @staticmethod
+    def _put_down_blocked(db, room_id, provider, task_id, current_job):
+        """Whether this partner's latest earlier work call on the task ended by blocking it."""
+        row = db.execute(
+            "SELECT j.id FROM jobs j JOIN team_jobs t ON t.job_id=j.id AND t.phase='work' AND t.task_id=? "
+            "WHERE j.room_id=? AND j.provider=? AND j.id!=? ORDER BY j.rowid DESC LIMIT 1",
+            (task_id, room_id, provider, current_job)).fetchone()
+        return row is not None and db.execute(
+            "SELECT 1 FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='task_blocked' "
+            "AND json_extract(value_json,'$.job_id')=? AND json_extract(value_json,'$.task_id')=? LIMIT 1",
+            (room_id, row[0], task_id)).fetchone() is not None
 
     def _latest_milestone(self, db, room_id, provider):
         """The latest milestone of this partner's current session (its seq included), or None."""
@@ -3509,12 +3544,13 @@ class TeamStore:
                                   "ORDER BY j.rowid", (room_id, run, provider)):
                 touched.setdefault(row["task_id"], set()).add(row["phase"])
             for task_id, phases in touched.items():
-                task = db.execute("SELECT title,status,result,write_paths_json FROM shared_tasks WHERE room_id=? AND id=?",
-                                  (room_id, task_id)).fetchone()
+                task = db.execute("SELECT title,status,result,blocked_reason,write_paths_json FROM shared_tasks "
+                                  "WHERE room_id=? AND id=?", (room_id, task_id)).fetchone()
                 if task is None:
                     continue
                 role = "" if "work" in phases else ", reviewed" if "review" in phases else ", helped"
-                result = " ".join((task["result"] or "").split())
+                # A task put down blocked has no result: what it waits for is what the next session needs.
+                result = " ".join((task["result"] or (task["blocked_reason"] if task["status"] == "blocked" else None) or "").split())
                 result = result[:400] + "…" if len(result) > 400 else result
                 done.append(f'{task_id} "{task["title"]}" ({task["status"]}{role})' + (f": {result}" if result else ""))
                 if "work" in phases:

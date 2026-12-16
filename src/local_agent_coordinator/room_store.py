@@ -3846,7 +3846,10 @@ class RoomStore:
                 continue
             claim_seq, claim = claims[0]
             finish_seq, end = ends[0]
-            sid = claim.get("session_id")
+            # A call that began a new session (the partner had just moved on from a finished or blocked task)
+            # fails the same way; its session is the one this call itself reported.
+            sid = claim.get("session_id") or next((event.get("session_id") for _, event in reversed(events)
+                                                   if event["kind"] == "native_session_cleanup_identity"), None)
             if not sid or not self.native_job_identity_confirmed(db, job, sid):
                 continue
             settings = (claim.get("runtime_settings") or {}).get("members", {}).get(job["provider"], {})
