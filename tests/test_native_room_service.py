@@ -1608,6 +1608,8 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         self.generic_restart(after, since)
         self.assertEqual(private.read_text(), "CHANGED_DURING_PREPARATION = True\n")
         self.assertEqual(list((self.root / "native-transfers").glob("**/receiver")), [])
+        # Nor the refused handover's own folder.
+        self.assertEqual(list((self.root / "native-transfers").glob("*/*")), [])
         # The peer works from the shared file, not from the source's partial edit.
         receiver = self.service.store.native_workspace(room_id, "codex")
         self.assertEqual((Path(receiver["project"]) / "main.py").read_text(), "VALUE = 1\n")
@@ -2233,7 +2235,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(cancelled())
             raise NativeWorkspaceError("native_preparation_cancelled")
         with patch.object(self.service, "_prepare_native_workspace", side_effect=prepare):
-            task = asyncio.create_task(self.service._native_workspace_for_job({}))
+            task = asyncio.create_task(self.service._native_workspace_for_job({"room_id": str(uuid4()), "provider": "claude"}))
             self.assertTrue(await asyncio.to_thread(started.wait, 2))
             task.cancel()
             await asyncio.sleep(0)
