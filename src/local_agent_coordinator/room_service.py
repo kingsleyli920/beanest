@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 from . import adapters
 from . import parallel_sessions
 from .parallel_sessions import is_lane, partner_of
-from . import job_progress, native_adapters, native_workspace, session_context
+from . import job_progress, native_adapters, native_workspace, private_trees, session_context
 from . import room_projection, room_media, git_status, code_delivery
 from .agent_registry import AgentRegistry, bean_styles, bounded_session_id, default_registry, safe_agent_id, safe_member_id
 from .execution_policy import seconds_available, deadline_reached, task_settled
@@ -824,11 +824,15 @@ class RoomService(RoomPromptMixin):
         self._partner_tasks: dict[str, asyncio.Task] = {}
         self._partner_retry_after: dict[str, float] = {}
         self._lifecycle_file_lock = asyncio.Lock()
+        # A call's preparation and the host's own upkeep of the same private tree take turns (_hold_tree).
+        self._tree_holds = set()
+        self._tree_turn = threading.Condition()
         try:
             self._sync_partners()
         except BaseException:
             self.store.close()
             raise
+        self._upkeep = self._start_tree_upkeep()
 
     def _sync_partners(self):
         if self.partner_manager is not None:
@@ -3293,8 +3297,7 @@ class RoomService(RoomPromptMixin):
                     raise RoomError("native_recovery_unpublished_changes")
         except BaseException:
             import shutil
-            if (root / "receiver").exists():
-                shutil.rmtree(root / "receiver")
+            shutil.rmtree(root, ignore_errors=True)  # This call made it; nothing else is inside.
             raise
         finally:
             import shutil
@@ -3308,7 +3311,12 @@ class RoomService(RoomPromptMixin):
         current = self.store.native_workspace(room_id, receiver)
         if current is None or current["project"] != prepared["project"]:
             import shutil
-            shutil.rmtree(Path(prepared["project"]).parent)
+            tree = Path(prepared["project"]).parent
+            shutil.rmtree(tree)
+            # The handover's own folder goes too once it holds nothing else.
+            if tree.parent.parent == self.workspace.parent / "native-transfers" / room_id:
+                with contextlib.suppress(OSError):
+                    tree.parent.rmdir()
 
     @contextlib.contextmanager
     def _one_action(self, room_id):
@@ -5352,7 +5360,15 @@ class RoomService(RoomPromptMixin):
                 if reason:
                     raise RoomError(reason)
                 if operation["action"] == "archive":
+                    if snapshot["room"]["mode"] == "native_project":
+                        # Stopped, so nothing is building a tree here: what nothing refers to goes.
+                        # Its partners' own trees stay for a restore; their unchanged files share storage.
+                        with contextlib.suppress(Exception):  # Tidying never keeps a room from being archived.
+                            await self._lifecycle_thread(self._set_aside_unreferenced, {room_id: "archived"})
                     self.store.finish_lifecycle_operation(identifier)
+                    if snapshot["room"]["mode"] == "native_project":
+                        threading.Thread(target=self._tree_upkeep, args=([room_id],), name="private-tree-upkeep",
+                                         daemon=True).start()
                     return
                 # Source and dependent rooms can both be deleted. Serialize the
                 # short file phase so an export cannot resurrect a purged child.
@@ -5464,6 +5480,8 @@ class RoomService(RoomPromptMixin):
         for event in self.store.snapshot(room_id)["events"]:
             if event["kind"] == "native_partial_workspace_transferred":
                 candidates.update(event[key] for key in ("source_project", "previous_receiver_project") if event.get(key))
+            elif event["kind"] == "native_private_trees_released":
+                candidates.update(path for path in event.get("projects", []) if isinstance(path, str))
         native = self.workspace.parent / "native-workspaces" / room_id
         transfers = self.workspace.parent / "native-transfers" / room_id
         for root, suffix in ((native, "project"), (transfers, "receiver/project")):
@@ -7295,6 +7313,114 @@ class RoomService(RoomPromptMixin):
             context["project"]["source"] = dict(inspected.get("source") or {})
         return context
 
+    def _hold_tree(self, key, cancelled=None, *, wait=True):
+        """Take (room, session)'s private tree for a preparation or the host's upkeep; False when busy and not waiting."""
+        with self._tree_turn:
+            while key in self._tree_holds:
+                if not wait:
+                    return False
+                if cancelled is not None and cancelled():
+                    raise native_workspace.NativeWorkspaceError("native_preparation_cancelled")
+                self._tree_turn.wait(0.2)
+            self._tree_holds.add(key)
+            return True
+
+    def _release_tree(self, key):
+        with self._tree_turn:
+            self._tree_holds.discard(key)
+            self._tree_turn.notify_all()
+
+    def _prepare_native_workspace_held(self, job, cancelled):
+        key = (job["room_id"], job["provider"])
+        self._hold_tree(key, cancelled)
+        try:
+            return self._prepare_native_workspace(job, cancelled)
+        finally:
+            self._release_tree(key)
+
+    def _start_tree_upkeep(self):
+        """Set aside private trees and exports nothing refers to, then tidy on a thread.
+
+        Runs as the service starts, before any call is prepared, so no tree being
+        built can be taken for a leftover. The thread deletes what was set aside
+        and lets trees an older version copied byte by byte share storage. None
+        of it may keep the service from starting.
+        """
+        try:
+            rooms = self.store.native_rooms()
+            self._set_aside_unreferenced(rooms)
+            runtime = self.workspace.parent
+            for room_id, name in private_trees.leftover_exports(runtime, rooms):
+                private_trees.move_to_trash(runtime, private_trees.EXPORTS, room_id, name)
+        except Exception:
+            rooms = {}
+        upkeep = threading.Thread(target=self._tree_upkeep, args=(sorted(rooms),), name="private-tree-upkeep", daemon=True)
+        upkeep.start()
+        return upkeep
+
+    def _set_aside_unreferenced(self, rooms):
+        """Move the private trees of these rooms that no stored state names into the trash.
+
+        Only while nothing is building a tree for these rooms: the service is
+        starting, or the room is stopped. The folders partners' CLIs ran in are
+        recorded first, so deleting the room later still finds their sessions.
+        """
+        runtime = self.workspace.parent
+        referenced = self.store.private_tree_references()
+        found = [entry for entry in private_trees.entries(runtime, rooms) if entry not in referenced]
+        projects = {}
+        for bucket, room_id, name in found:
+            projects.setdefault(room_id, []).extend(private_trees.project_paths(runtime, bucket, room_id, name))
+        for room_id, paths in projects.items():
+            if paths:
+                self.store.record_private_trees_released(room_id, paths)
+        moved = []
+        for bucket, room_id, name in found:
+            if private_trees.move_to_trash(runtime, bucket, room_id, name):
+                moved.append((bucket, room_id, name))
+        return moved
+
+    def _tree_upkeep(self, rooms):
+        try:
+            private_trees.empty_trash(self.workspace.parent, lambda: self._closed)
+            for room_id in rooms:
+                if self._closed:
+                    return
+                self._share_room_trees(room_id)
+        except Exception:
+            pass  # Upkeep only saves space; the next start tries again.
+
+    def _share_room_trees(self, room_id):
+        """Let each idle private tree an older version copied byte by byte share storage. Off the loop."""
+        try:
+            project = self._project(room_id)
+            rows = self.store.native_workspace_rows(room_id)
+        except (RoomError, ProjectWorkspaceError):
+            return
+        for provider, raw in rows:
+            if self._closed:
+                return
+            try:
+                if native_workspace.storage_shared(json.loads(raw)["project"]):
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            key = (room_id, provider)
+            if not self._hold_tree(key, wait=False):
+                continue  # Its preparation shares it.
+            try:
+                # Under the hold no preparation can start; a call already running keeps its tree as it is.
+                state = self.store.native_workspace(room_id, provider)
+                if state is None or not self.store.session_idle(room_id, provider):
+                    continue
+                with project.stored_versions() as stored:
+                    native_workspace.share_unchanged(state["project"], state, stored, lambda: self._closed)
+            except (native_workspace.NativeWorkspaceError, ProjectWorkspaceError, RoomError, OSError,
+                    KeyError, TypeError, ValueError):
+                continue
+            finally:
+                self._release_tree(key)
+
     def _prepare_native_workspace(self, job, cancelled):
         project = self._project(job["room_id"])
         exported_root = self.workspace.parent / "native-exports" / job["room_id"]
@@ -7363,6 +7489,11 @@ class RoomService(RoomPromptMixin):
                 state = native_workspace.sync_workspace(state["project"], state, export, incoming, cancelled=cancelled,
                                                         merge=True, frozen=frozen)
                 self._record_held_merges(job, state, held)
+                if not native_workspace.storage_shared(state["project"]):
+                    # An older version copied the project byte by byte into this tree: from
+                    # now on its unchanged files share the stored versions' storage.
+                    with project.stored_versions() as stored:
+                        native_workspace.share_unchanged(state["project"], state, stored, cancelled)
             state.update(revision=incoming["revision"], index_sha256=incoming["index_sha256"], blocked=[])
             self._carry_departed_files(job, state, cancelled)
             if directed_retained and state["project"] == directed_retained["source_project"]:
@@ -7429,7 +7560,7 @@ class RoomService(RoomPromptMixin):
 
     async def _native_workspace_for_job(self, job):
         stop = threading.Event()
-        task = asyncio.create_task(asyncio.to_thread(self._prepare_native_workspace, job, stop.is_set))
+        task = asyncio.create_task(asyncio.to_thread(self._prepare_native_workspace_held, job, stop.is_set))
         try:
             await asyncio.wait({task})
             return task.result()

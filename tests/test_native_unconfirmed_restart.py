@@ -271,6 +271,10 @@ class UnconfirmedRestartTests(unittest.IsolatedAsyncioTestCase):
             await self.service.send_message(room_id, "Hello?", "all", "to-archived", intent="continue",
                                             binding=done["continuation"]["binding"])
         self.assertEqual(refused.exception.code, "room_archived")
+        # The archive finishes on its own task (it tidies the room's private trees first);
+        # the service is shut down only after it.
+        await poll_async(lambda: self.service.store.lifecycle_operation(request_id="archive-it")["status"],
+                         lambda status: status == "completed", describe="the archive to finish")
 
     async def test_unknown_canonical_commit_is_never_abandoned(self):
         # Catches: restarting over a call whose commit outcome is unknown,
