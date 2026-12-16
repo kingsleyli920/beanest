@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from . import parallel_sessions
+from . import job_progress, parallel_sessions
 from .agent_registry import bounded_session_id
 from .execution_policy import seconds_available, task_settled
 from .folder_protocol import FOLDER_INSTRUCTION
@@ -300,6 +300,12 @@ FILE_LISTS_NOTE = (
     "holds, its first entries and how many of them each folder holds. context.task keeps its own lists whole, "
     "and another task's whole lists go to that task's own calls. Do not adjust the write_paths of a task "
     "whose list is shortened here.")
+# The same, for a call whose complete context is in its context file (see on_demand_context).
+FILE_LISTS_IN_FILE_NOTE = (
+    "A file list too long to send whole is shown as {shortened, count, first, folders}: how many files it "
+    "holds, its first entries and how many of them each folder holds. context.task keeps its own lists whole, "
+    "and every list is whole in the file named by context.context_file, at the same key path. Before you adjust "
+    "the write_paths of a task whose list is shortened or shown as a count here, read its whole list there.")
 
 
 def _file_list(value):
@@ -322,6 +328,7 @@ def _shortened_file_list(items, named):
 
 def _bound_file_lists(context, named=FILE_LIST_NAMED, own=None):
     """context with each long file list outside the call's own task cut to a count and where its files sit."""
+    note = FILE_LISTS_IN_FILE_NOTE if CONTEXT_FILE_KEY in context else FILE_LISTS_NOTE
     shortened = False
     def visit(value, limit):
         nonlocal shortened
@@ -339,7 +346,7 @@ def _bound_file_lists(context, named=FILE_LIST_NAMED, own=None):
         return value
     result = {key: visit(value, own if key == "task" else named) for key, value in context.items()}
     if shortened:
-        result["file_lists_shortened"] = FILE_LISTS_NOTE
+        result["file_lists_shortened"] = note
     return result
 
 
@@ -354,6 +361,130 @@ def _context_json(context):
 def _excerpt(text: str, maximum: int) -> dict:
     return {"text": text[:maximum], "truncated": len(text) > maximum,
             "omitted_characters": max(0, len(text) - maximum)}
+
+
+# Where a native call's complete context lives, and what its prompt sends of it.
+#
+# Real rooms sent 400,000 to 800,000 characters of CONTEXT DATA in every call: every
+# task on the board with its description, result and files, the last two rounds'
+# deliveries, the objective's baseline, each execution's binding and every user
+# request. The partner's resumed session took each copy in again and compacted after
+# nearly every call, which threw away its own working memory. Now the host writes the
+# complete context to a file of the call's own (job_progress.write_context_file), and
+# the prompt carries what the call is about; nothing is left out of the file.
+CONTEXT_FILE_KEY = "context_file"
+CONTEXT_DIRECTORY = "native-context"
+# Phases whose call is about one bound task; the others reason over the whole board.
+_ONE_TASK_PHASES = frozenset({"work", "review", "help"})
+# What a call about one task is shown of every other task; its write_paths go as a count.
+_TASK_INDEX_FIELDS = ("id", "title", "owner", "status", "dependencies", "capability", "result_version",
+                      "write_paths", "user_withdrawn")
+# The newest user requests to the goal go out whole; each earlier one by its opening.
+RECENT_USER_REQUESTS = 5
+USER_REQUEST_OPENING = 300
+
+ON_DEMAND_CONTEXT_INSTRUCTION = (
+    " CONTEXT DATA below holds what this call is about. The file named by context.context_file holds this "
+    "call's complete context (the shell variable BEANEST_CONTEXT_FILE names it too, where it is set): indented "
+    "JSON with the same keys as CONTEXT DATA and nothing shortened. There team.tasks has every task with all its "
+    "fields (description, acceptance, result, write_paths, result_files), and previous_deliveries, objective "
+    "(with objective.baseline.files), objective_user_requests, current_project_files, native_executions "
+    "(with each binding's files) and host_authorized_transfer_paths are whole. Below, a value shown as "
+    "{in_context_file: true, count} is whole in the file at the same key path, and so is a list shown as "
+    "{shortened, ...} and every entry a list here leaves out. In a call about one task (work, review or help), "
+    "team.tasks here gives the tasks it depends on in full, its own entry as a line whose in_full names "
+    "context.task, and every other task as one line: id, title, owner, status, dependencies, capability, "
+    "result_version, and write_paths as a count. There host_authorized_transfer_paths, when it names any path, is "
+    "shown as {in_context_file: true, count, not_in_task}: of its count paths, every one not written out in not_in_task "
+    "is a path context.task already lists in write_paths or result_files. objective_user_requests gives the "
+    "newest five in full and each earlier one by its opening; every one still applies as said above, and its "
+    "full text is in the file. "
+    "Read the file when you need a detail that is not written here, such as another task's description, result "
+    "or files, which task lists a path, or an earlier request's full text. Do not read it whole: search it for "
+    "the task id or the path and read the lines around the match, or print just that part. For task T3: "
+    "python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(json.dumps([t for t in c[\"team\"][\"tasks\"] "
+    "if t[\"id\"]==sys.argv[2]], ensure_ascii=False, indent=1))' \"$BEANEST_CONTEXT_FILE\" T3 "
+    "For the tasks whose write_paths list src/app.py itself or a folder it is in: "
+    "python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); p=sys.argv[2]; print([t[\"id\"] for t in "
+    "c[\"team\"][\"tasks\"] if any(p==w or p.startswith(w+\"/\") for w in t.get(\"write_paths\") or [])])' "
+    "\"$BEANEST_CONTEXT_FILE\" src/app.py "
+    "A text shown there as text_ref is in that file's full_texts. The file belongs to this call alone "
+    "and is removed when the call ends; do not change it or copy it into the project. ")
+
+
+def _in_context_file(value):
+    return {"in_context_file": True, **({"count": len(value)} if isinstance(value, list) else {})}
+
+
+def on_demand_context(context, path):
+    """context as a native call's prompt sends it, when the complete context is in the file at path.
+
+    Pure: context is left as it is, so it can be replayed on a recorded context.
+    In every call an execution's binding files become a count: they are the
+    files its call started from, which the task's own lists already name, and
+    an entry the session holds must read the same in every phase, or it goes
+    out again (_session_prompt knows an entry by its exact content). A call
+    over the whole board (plan, coordinate, user, checkpoint) otherwise keeps
+    what it was sent before and gains the file's path, where its shortened
+    file lists are whole. A call about one task (work, review, help) gets that
+    task and the tasks it depends on in full, every other task as an index
+    line, earlier rounds' deliveries as a count, each user request but the
+    newest few by its opening, and as a count the project's file index, the
+    objective's baseline files, every index line's write_paths and the transfer
+    grants context.task already lists. The rest is in the file.
+    """
+    result = {**context, CONTEXT_FILE_KEY: path}
+    if isinstance(result.get("native_executions"), list):
+        result["native_executions"] = [
+            {**item, "binding": {**item["binding"], "files": _in_context_file(item["binding"]["files"])}}
+            if isinstance(item, dict) and isinstance(item.get("binding"), dict)
+            and isinstance(item["binding"].get("files"), list) else item
+            for item in result["native_executions"]]
+    task = result.get("task")
+    if (result.get("job") or {}).get("job_phase") not in _ONE_TASK_PHASES or not isinstance(task, dict):
+        return result
+    if isinstance(result.get("current_project_files"), list):
+        result["current_project_files"] = _in_context_file(result["current_project_files"])
+    objective = result.get("objective")
+    if (isinstance(objective, dict) and isinstance(objective.get("baseline"), dict)
+            and isinstance(objective["baseline"].get("files"), list)):
+        result["objective"] = {**objective, "baseline": {**objective["baseline"],
+                                                         "files": _in_context_file(objective["baseline"]["files"])}}
+    if isinstance(result.get("previous_deliveries"), list):
+        result["previous_deliveries"] = [
+            {**item, "tasks": _in_context_file(item["tasks"])}
+            if isinstance(item, dict) and isinstance(item.get("tasks"), list) else item
+            for item in result["previous_deliveries"]]
+    team = result.get("team")
+    if isinstance(team, dict) and isinstance(team.get("tasks"), list):
+        needed = set(task.get("dependencies") or ())
+
+        def shown(item):
+            if not isinstance(item, dict) or item.get("id") in needed and item.get("id") != task.get("id"):
+                return item
+            line = {key: item[key] for key in _TASK_INDEX_FIELDS if key in item}
+            if isinstance(line.get("write_paths"), list):
+                line["write_paths"] = _in_context_file(line["write_paths"])
+            return {**line, "in_full": "task"} if item.get("id") == task.get("id") else line
+        result["team"] = {**team, "tasks": [shown(item) for item in team["tasks"]]}
+    granted = result.get("host_authorized_transfer_paths")
+    if isinstance(granted, list) and granted:
+        # Each grant is one of the task's own write_paths (RoomStore.ownership_grant): only a path the
+        # task does not list (an extension still landing) is new to the call.
+        listed = {path for path in task.get("write_paths") or () if isinstance(path, str)} | {
+            entry["path"] for entry in task.get("result_files") or () if isinstance(entry, dict)
+            and isinstance(entry.get("path"), str)}
+        result["host_authorized_transfer_paths"] = {**_in_context_file(granted),
+                                                    "not_in_task": [path for path in granted if path not in listed]}
+    requests = result.get("objective_user_requests")
+    if isinstance(requests, list) and len(requests) > RECENT_USER_REQUESTS:
+        cut = len(requests) - RECENT_USER_REQUESTS
+        result["objective_user_requests"] = [
+            {**item, **_excerpt(item["text"], USER_REQUEST_OPENING)}
+            if index < cut and isinstance(item, dict) and isinstance(item.get("text"), str)
+            and len(item["text"]) > USER_REQUEST_OPENING else item
+            for index, item in enumerate(requests)]
+    return result
 
 
 class _Rules:
@@ -895,16 +1026,24 @@ class RoomPromptMixin:
             if observation is None or snapshot["team"]["execution_repair_id"] != repair_id:
                 raise RoomError("execution_binding_changed")
             context["execution_observation"] = observation
-        context["previous_deliveries"] = [
-            {"run_id":previous["id"],"tasks":[{key:task[key] for key in ("id","title","result_version","result_files")}
-                | {"result":_excerpt(task.get("result") or "",600)}
-                for task in self.store.read_run(job["room_id"],previous["id"])["team"]["tasks"] if task.get("status") != "withdrawn"]}
-            for previous in snapshot["runs"][:-1][-2:]]
+        delivered = [(previous["id"], [task for task in self.store.read_run(job["room_id"], previous["id"])["team"]["tasks"]
+                                       if task.get("status") != "withdrawn"])
+                     for previous in snapshot["runs"][:-1][-2:]]
         source_plan = self._source_plan(snapshot)
         if source_plan:
+            delivered = [(run_id, tasks) for run_id, tasks in delivered if run_id != source_plan["run_id"]]
+
+        def deliveries(result):
+            return [{"run_id": run_id, "tasks": [{key: task[key] for key in ("id", "title", "result_version", "result_files")}
+                                                 | {"result": result(task.get("result") or "")} for task in tasks]}
+                    for run_id, tasks in delivered]
+        context["previous_deliveries"] = deliveries(lambda text: _excerpt(text, 600))
+        if source_plan:
             context["source_plan"] = source_plan
-            context["previous_deliveries"] = [item for item in context["previous_deliveries"]
-                                              if item["run_id"] != source_plan["run_id"]]
+        # The context file cuts nothing the prompt cut only to stay small: results whole.
+        whole = {"team": {**board, "tasks": [item if item.get("status") == "withdrawn" else {**item, "result": source["result"]}
+                                             for item, source in zip(board["tasks"], team["tasks"])]},
+                 "previous_deliveries": deliveries(lambda text: text)} if job["mode"] == "native_project" else None
         project_instruction = "This is text collaboration. Deliver concrete work in complete.result; no file access or execution."
         if job["mode"] == "native_project":
             if "external_source_changes" not in job:
@@ -1237,6 +1376,11 @@ class RoomPromptMixin:
             context["self_role"] = role
             protocol += ROLE_INSTRUCTION
         protocol += project_instruction
+        if job["mode"] == "native_project":
+            path = self._write_context_file(job, {**context, **whole})
+            if path is not None:
+                context = on_demand_context(context, path)
+                protocol += ON_DEMAND_CONTEXT_INSTRUCTION
         # Only a native session can be known to hold earlier rules; see RoomStore.prompt_session.
         record, claim = (self.store.prompt_session(job["room_id"], job["provider"], job.get("session_id"), job["id"])
                          if job.get("mode") == "native_project" else (None, None))
@@ -1265,6 +1409,22 @@ class RoomPromptMixin:
         # A retry inside this call whose earlier attempt may have compacted the session sends this instead.
         job["prompt_in_full"] = self._session_prompt(protocol, context, snapshot, None)[0] if record else None
         return prompt
+
+    def _write_context_file(self, job, context):
+        """Write this call's complete context where its CLI can read it; its path, or None.
+
+        The file holds what CONTEXT DATA held before the prompt sent only part of
+        it, with no file list shortened and every task's result whole. When it
+        cannot be written the prompt sends everything, as it did before.
+        """
+        text = json.dumps(_prompt_context(context), ensure_ascii=False, indent=1)
+        try:
+            path = job_progress.write_context_file(self.workspace.parent / CONTEXT_DIRECTORY, job["id"], text)
+        except (OSError, ValueError):
+            job.pop("context_file", None)
+            return None
+        job["context_file"] = str(path)
+        return str(path)
 
     def _session_prompt(self, rules, context, snapshot, record):
         """(prompt, what the session holds after it) for a session that already holds record.

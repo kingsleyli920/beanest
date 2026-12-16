@@ -1,8 +1,10 @@
-"""One-line progress file a long foreground command can write for the user.
+"""Files that sit beside one native call, outside every project tree.
 
-The file is written by whatever the partner's command chooses to write, so its
-content is untrusted display text. It is never tool activity, progress evidence,
-model context or proof that anything succeeded; see docs/room-contract.md.
+The progress file is written by whatever the partner's command chooses to
+write, so its content is untrusted display text. It is never tool activity,
+progress evidence, model context or proof that anything succeeded; see
+docs/room-contract.md. The inbox carries what reaches the call while it runs,
+and the context file the call's complete context, for the partner to look up.
 """
 from __future__ import annotations
 
@@ -40,6 +42,85 @@ def remove_progress_file(path):
             os.unlink(name)
         except OSError:
             pass
+
+
+# A call's complete context, which its prompt sends only in part. Real rooms sent
+# 400,000 to 800,000 characters of board and history in every call, and the
+# partner's resumed session compacted after nearly each one, losing its own work.
+# Each call gets a directory of its own, so a CLI that must be let into a
+# directory to read a file there (Claude Code's --add-dir) is let into nothing else.
+CONTEXT_ENVIRONMENT_VARIABLE = "BEANEST_CONTEXT_FILE"
+CONTEXT_FILE_NAME = "context.json"
+_CALL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def _private_directory(directory):
+    info = os.lstat(directory)
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+        raise ValueError("context directory must be private")
+
+
+def write_context_file(root, call_id, text):
+    """Write root/<call_id>/context.json whole (0600, directory 0700) and return its absolute path.
+
+    A temporary file is renamed over the old one, so a reader sees the earlier
+    file or the new one, never part of it.
+    """
+    if not isinstance(call_id, str) or not _CALL_NAME.fullmatch(call_id):
+        raise ValueError("invalid call id")
+    root = Path(root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private_directory(root)
+    directory = root.resolve() / call_id
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    _private_directory(directory)
+    temporary = directory / f".{uuid.uuid4()}.tmp"
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(text)
+        os.replace(temporary, directory / CONTEXT_FILE_NAME)
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+    return directory / CONTEXT_FILE_NAME
+
+
+def remove_context_file(root, call_id):
+    """Delete a call's context directory and what is in it; it may already be gone."""
+    if not isinstance(call_id, str) or not _CALL_NAME.fullmatch(call_id):
+        return
+    directory = Path(root) / call_id
+    try:
+        _private_directory(directory)
+        names = os.listdir(directory)
+    except (OSError, ValueError):
+        return
+    for name in names:
+        try:
+            os.unlink(directory / name)
+        except OSError:
+            pass
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
+
+
+def sweep_context_files(root, keep=()):
+    """Delete every call's context directory except those named in keep (calls still running)."""
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if name not in keep:
+            remove_context_file(root, name)
 
 
 # The other direction: what reaches a partner while its call is running. The

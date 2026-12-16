@@ -148,6 +148,10 @@ class SuccessorSubmissionFixture(WorkQuotaFixture):
                   'permission': options['permission'], 'input_sid': session_id,
                   'task': json.loads(json.dumps(task)), 'cwd': str(cwd),
                   'transfer_paths': context['host_authorized_transfer_paths']}
+        if context.get('context_file'):
+            # The call's own context file holds the whole grant list while the call runs.
+            with open(context['context_file'], encoding='utf-8') as stream:
+                record['transfer_paths_in_file'] = json.load(stream)['host_authorized_transfer_paths']
         with self.service.store._connection() as db:
             bound = db.execute('SELECT assignment_epoch,result_version FROM team_jobs WHERE job_id=?',
                                (context['job']['id'],)).fetchone()
@@ -208,7 +212,9 @@ class QuotaSuccessorSubmissionHTTPTests(unittest.TestCase):
             self.assertEqual(call['job_binding']['result_version'], call['task']['result_version'])
         grant = work['grant']['second.md']
         self.assertEqual((grant['new_owner'], grant['assignment_epoch']), (work['agent'], work['task']['assignment_epoch']))
-        self.assertEqual(work['transfer_paths'], ['second.md'])
+        # second.md is T2's own path, so the prompt counts the grant and the call's file names it.
+        self.assertEqual(work['transfer_paths'], {'in_context_file': True, 'count': 1, 'not_in_task': []})
+        self.assertEqual(work['transfer_paths_in_file'], ['second.md'])
         self.assertEqual(review['transfer_paths'], [])
         task = next(item for item in final['team']['tasks'] if item['id'] == 'T2')
         self.assertEqual((task['status'], task['owner'], task['reviewer']), ('accepted', work['agent'], review['agent']))

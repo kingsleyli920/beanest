@@ -121,7 +121,7 @@ def write_sandbox(environment, cwd, progress_file=None):
     return arguments + ["-p", profile]
 
 
-async def start(cwd, *, on_update=None, permission="plan", progress_file=None, sandbox=False):
+async def start(cwd, *, on_update=None, permission="plan", progress_file=None, sandbox=False, context_file=None):
     """sandbox: run read-only calls under the write-denying sandbox so their tools may run.
 
     A full access call inherits the host's environment as a terminal would,
@@ -130,6 +130,9 @@ async def start(cwd, *, on_update=None, permission="plan", progress_file=None, s
     environment = adapters._environment(inherit=permission == "full_access")
     if progress_file is not None:
         environment[job_progress.ENVIRONMENT_VARIABLE] = str(progress_file)
+    if context_file is not None:
+        # Read only: the write-denying sandbox lets every process read anywhere.
+        environment[job_progress.CONTEXT_ENVIRONMENT_VARIABLE] = str(context_file)
     sandboxed = sandbox and permission in READ_ONLY_PERMISSIONS and SANDBOX_EXEC.is_file()
     prefix = write_sandbox(environment, cwd, progress_file) if sandboxed else []
     process = await asyncio.create_subprocess_exec(
@@ -643,15 +646,16 @@ class _KimiTurn:
     """Kimi Code's own steps of one call; ``acp_client.run_turn`` does the rest."""
     agent, auth_method, session_pattern, load_fallback = "kimi", "kimi-code", _SESSION, True
 
-    def __init__(self, cwd, *, model, effort, permission, updates, progress_file, sandbox):
+    def __init__(self, cwd, *, model, effort, permission, updates, progress_file, sandbox, context_file=None):
         self.cwd, self.model, self.effort, self.permission = cwd, model, effort, permission
         self.updates, self.progress_file, self.sandbox = updates, progress_file, sandbox
+        self.context_file = context_file
         self.path, self.before, self.usage, self.said = None, None, None, None
         self.context = None
 
     async def launch(self):
         return await start(self.cwd, on_update=self.updates, permission=self.permission,
-                           progress_file=self.progress_file, sandbox=self.sandbox)
+                           progress_file=self.progress_file, sandbox=self.sandbox, context_file=self.context_file)
 
     async def initialize(self, connection):
         return await initialize(connection)
@@ -715,7 +719,7 @@ class _KimiTurn:
 
 async def invoke_native(prompt, cwd, session_id=None, timeout=None, *, permission="plan",
                         response_schema=None, runtime_settings=None, on_activity=None,
-                        receipt_dir=None, progress_file=None, sandbox=False, on_process=None):
+                        receipt_dir=None, progress_file=None, sandbox=False, on_process=None, context_file=None):
     cwd = acp_client.check_call(prompt, cwd, session_id, timeout, permission,
                                 permissions={"plan", "full_access", "read_only", "workspace_write"},
                                 session_pattern=_SESSION)
@@ -731,7 +735,7 @@ async def invoke_native(prompt, cwd, session_id=None, timeout=None, *, permissio
     prompt = acp_client.with_response_schema(prompt, response_schema)
     updates = TurnUpdates(on_activity)
     hooks = _KimiTurn(cwd, model=model, effort=effort, permission=permission, updates=updates,
-                      progress_file=progress_file, sandbox=sandbox)
+                      progress_file=progress_file, sandbox=sandbox, context_file=context_file)
     return await acp_client.run_turn(hooks, prompt, cwd, session_id, timeout, permission=permission,
                                      updates=updates, receipt_dir=receipt_dir, on_process=on_process)
 

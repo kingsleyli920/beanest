@@ -800,8 +800,16 @@ def claude_quota_recovery_proof(cwd, session_id, *, claimed_at, finished_at, val
 
 
 def native_command(agent, session_id=None, *, permission='read_only',
-                   schema_json=None, schema_path=None, runtime_settings=None, user_language=None):
-    """Build argv from this installation's documented CLI flags; never a shell."""
+                   schema_json=None, schema_path=None, runtime_settings=None, user_language=None,
+                   readable_directory=None):
+    """Build argv from this installation's documented CLI flags; never a shell.
+
+    readable_directory: a directory outside cwd the call must be able to read,
+    the call's own (its context file). Codex reads anywhere under every sandbox
+    used here; Claude Code's file tools read outside the working directories only
+    in bypassPermissions and not under --restricted or the user's
+    blockReadsOutsideWorkingDirectories, so it is added as a working directory.
+    """
     if permission not in _PERMISSIONS:
         raise ValueError('invalid native permission')
     choice = runtime_settings or {}
@@ -851,6 +859,9 @@ def native_command(agent, session_id=None, *, permission='read_only',
         command = [adapters.find_claude(), '--settings', _claude_settings(rule),
                    '-p', '--output-format', 'stream-json', '--verbose',
                    '--permission-prompts', 'none', '--append-system-prompt', rule]
+        if readable_directory is not None:
+            # A flag always follows: --add-dir takes every value up to the next one.
+            command += ['--add-dir', str(readable_directory)]
         if permission in {'plan', 'full_access'}:
             command += ['--permission-mode', 'plan' if permission == 'plan' else 'bypassPermissions',
                         '--disallowedTools=' + _CLAUDE_WAKEUP_TOOLS]
@@ -2350,7 +2361,8 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                         response_schema: dict | None = None, runtime_settings: dict | None = None,
                         on_activity=None, receipt_dir: Path | None = None,
                         progress_file: Path | None = None, on_process=None,
-                        user_language: str | None = None, durable: NativeCall | None = None) -> dict:
+                        user_language: str | None = None, durable: NativeCall | None = None,
+                        context_file: Path | None = None) -> dict:
     """Run one cancellable native turn; no implicit time or turn-count budget.
 
     Cancellation raises CancelledError *after* owned cleanup. Other failures
@@ -2367,6 +2379,10 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
 
     on_process receives the launched process ID at once, so a host that is
     killed during the turn can find and end that process when it starts again.
+
+    context_file is the call's complete context, which the prompt names: its
+    path goes into BEANEST_CONTEXT_FILE, and its directory is made readable
+    (see native_command).
     """
     if agent == 'kimi':
         from .kimi_acp import invoke_native as invoke_kimi
@@ -2374,14 +2390,15 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
                                  response_schema=response_schema, runtime_settings=runtime_settings,
                                  on_activity=on_activity, receipt_dir=receipt_dir,
                                  progress_file=progress_file, on_process=on_process,
-                                 sandbox=True)
+                                 sandbox=True, context_file=context_file)
     if agent == 'dsh':
         from .dsh_acp import invoke_native as invoke_dsh
         # dsh enforces its own sandbox per permission mode; no extra wrapper.
         return await invoke_dsh(prompt, cwd, session_id, timeout, permission=permission,
                                 response_schema=response_schema, runtime_settings=runtime_settings,
                                 on_activity=on_activity, receipt_dir=receipt_dir,
-                                progress_file=progress_file, on_process=on_process)
+                                progress_file=progress_file, on_process=on_process,
+                                context_file=context_file)
 
     def not_started(error, cleanup_confirmed):
         error.native_execution = {'agent': agent, 'permission': permission,
@@ -2452,9 +2469,12 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
             with os.fdopen(descriptor, 'w') as file:
                 file.write(schema_json)
             schema_path = str(path)
+        # Claude Code refuses to start with a directory to add that is not there.
+        readable = (Path(context_file).parent if context_file is not None and agent == 'claude'
+                    and Path(context_file).parent.is_dir() else None)
         command = native_command(agent, session_id, permission=permission, schema_json=schema_json,
                                  schema_path=schema_path, runtime_settings=runtime_settings,
-                                 user_language=user_language)
+                                 user_language=user_language, readable_directory=readable)
         if receipt_dir is not None:
             directory = Path(receipt_dir)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2469,6 +2489,8 @@ async def invoke_native(agent: str, prompt: str, cwd: Path, session_id: str | No
             environment.update(_CLAUDE_BASH_ENV)
         if progress_file is not None:
             environment[job_progress.ENVIRONMENT_VARIABLE] = str(progress_file)
+        if context_file is not None:
+            environment[job_progress.CONTEXT_ENVIRONMENT_VARIABLE] = str(context_file)
         deadline = None if timeout is None else time.time() + max(0.0, timeout - (time.monotonic() - started))
         # Launching cannot be cut off halfway: once the runner may have started
         # the CLI, the CLI is known here and ended below like any other.
