@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -32,6 +33,14 @@ LOG_SENTENCE = "context.earlier_session_log is your CLI's own log of the session
 def claude_log(home, cwd, session_id):
     # Claude Code's own layout: projects/<working directory, each other character a dash>/<session>.jsonl
     return home / ".claude" / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(cwd)) / (session_id + ".jsonl")
+
+
+def uuid7():
+    # uuid.uuid7 exists only from Python 3.14; the project runs on 3.12 too. Time in the top 48 bits,
+    # version 7, variant 2, the rest random so every thread id differs.
+    random = uuid.uuid4().int
+    value = (int(time.time() * 1000) & ((1 << 48) - 1)) << 80 | 0x7 << 76 | (random >> 64 & 0xFFF) << 64 | 0x2 << 62 | random & ((1 << 62) - 1)
+    return str(uuid.UUID(int=value))
 
 
 def codex_log(home, session_id):
@@ -65,7 +74,7 @@ class Milestones(unittest.IsolatedAsyncioTestCase):
             result = await invoke(agent, prompt, cwd, session_id=session_id, **options)
             context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
             if agent == "codex" and session_id is None:
-                result["session_id"] = str(uuid.uuid7())  # a Codex thread id is a UUIDv7
+                result["session_id"] = uuid7()  # a Codex thread id is a UUIDv7
             made = result["session_id"]
             log = (claude_log(self.home, Path(cwd).resolve(), made) if agent == "claude" else codex_log(self.home, made))
             log.parent.mkdir(parents=True, exist_ok=True)
