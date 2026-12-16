@@ -6,6 +6,11 @@ built under native-transfers/<room>/<id>. A copy that was replaced, a handover
 that failed, and one that a stopped service left half built stay on disk for
 good unless removed, each the project's size again.
 
+Each room also keeps the git packs of its trees' baselines under
+native-baseline-packs/<room> (see baseline_packs). That folder is not a tree
+and never listed as one; no tree depends on it, and once a room has no tree
+left it only costs space.
+
 An entry is unreferenced when no stored state names it: the event log is
 history and does not count, and of the calls only queued and working ones do.
 The caller lists entries only while nothing is building one (when the service
@@ -19,6 +24,7 @@ from pathlib import Path
 import re
 from uuid import UUID, uuid4
 
+from .baseline_packs import ROOT as PACKS
 from .room_purge import _erase
 
 BUCKETS = ("native-workspaces", "native-transfers")
@@ -48,6 +54,14 @@ def entries(runtime_root, room_ids):
             for child in sorted(os.listdir(folder)):
                 found.append((bucket, room, child))
     return found
+
+
+def idle_packs(runtime_root, room_ids):
+    """[room] of these rooms that keep baseline packs and have no private tree left to share them."""
+    runtime_root = Path(runtime_root)
+    left = {room for _, room, _ in entries(runtime_root, room_ids)}
+    return [room for room in sorted(room_ids) if _room_id(room) and room not in left
+            and os.path.lexists(runtime_root / PACKS / room)]
 
 
 def project_paths(runtime_root, bucket, room, name):

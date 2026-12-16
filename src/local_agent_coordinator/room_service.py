@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 from . import adapters
 from . import parallel_sessions
 from .parallel_sessions import is_lane, partner_of
-from . import job_progress, native_adapters, native_workspace, private_trees
+from . import baseline_packs, job_progress, native_adapters, native_workspace, private_trees
 from . import room_projection, room_media, git_status, code_delivery
 from .agent_registry import AgentRegistry, bean_styles, bounded_session_id, default_registry, safe_agent_id, safe_member_id
 from .execution_policy import seconds_available, deadline_reached, task_settled
@@ -1652,7 +1652,8 @@ class RoomService(RoomPromptMixin):
         export = root / "canonical"
         try:
             manifest = project.materialize_snapshot(export, revision)
-            prepared = native_workspace.prepare_retained_workspace(root / "receiver", export, manifest, source, changes)
+            prepared = native_workspace.prepare_retained_workspace(root / "receiver", export, manifest, source, changes,
+                                                                    baseline_packs=self._baseline_packs(room_id))
             prepared.update(revision=manifest["revision"], index_sha256=manifest["index_sha256"], blocked=[])
             return prepared
         except BaseException:
@@ -3137,7 +3138,7 @@ class RoomService(RoomPromptMixin):
                 destination = root / provider / "project"
                 destination.parent.mkdir(mode=0o700)
                 workspace = native_workspace.prepare_retained_workspace(destination, export, manifest, state["project"],
-                    [file for file in changes["files"] if file["path"] in selected])
+                    [file for file in changes["files"] if file["path"] in selected], baseline_packs=self._baseline_packs(room_id))
                 workspace.update(revision=manifest["revision"], index_sha256=manifest["index_sha256"], blocked=[])
                 observed = native_workspace.collect_changes(workspace["project"], workspace, sorted(selected), resolved_conflicts=[])
                 expected = [file for file in repair["observation"]["files"] if file["path"] in selected]
@@ -3249,7 +3250,8 @@ class RoomService(RoomPromptMixin):
         export = root / "canonical"
         try:
             manifest = self._project(room_id).materialize_snapshot(export, source["binding"]["revision"])
-            prepared = native_workspace.prepare_retained_workspace(root / "receiver", export, manifest, state["project"], changes["files"])
+            prepared = native_workspace.prepare_retained_workspace(root / "receiver", export, manifest, state["project"], changes["files"],
+                                                                    baseline_packs=self._baseline_packs(room_id))
             for checked in (state, prepared):
                 fresh = native_workspace.collect_changes(checked["project"], checked, source["write_paths"], resolved_conflicts=[])
                 if (fresh["blocked"] or self._native_metadata_observation(checked, fresh, source["write_paths"], [])["files"]
@@ -4507,7 +4509,8 @@ class RoomService(RoomPromptMixin):
                 target.assign_baseline_owners(known_owners, allowed_owners=self.store.member_ids(room_id))
             merged = native_workspace.prepare_workspace(root / "merged", root / "source", source,
                 baseline_directory=root / "baseline", baseline_manifest=baseline,
-                candidate_directory=root / "previous", candidate_manifest=previous, cancelled=cancelled)
+                candidate_directory=root / "previous", candidate_manifest=previous, cancelled=cancelled,
+                baseline_packs=self._baseline_packs(room_id))
             owners = {}
             for offset in range(0, len(merged["carried_paths"]), 16):
                 for file in old.files_for_paths(merged["carried_paths"][offset:offset + 16], revision=revision):
@@ -7331,6 +7334,8 @@ class RoomService(RoomPromptMixin):
         Only while nothing is building a tree for these rooms: the service is
         starting, or the room is stopped. The folders partners' CLIs ran in are
         recorded first, so deleting the room later still finds their sessions.
+        A room left with no tree at all has its baseline packs go too: no tree
+        needs them (each holds its own clones), and a new tree makes them again.
         """
         runtime = self.workspace.parent
         referenced = self.store.private_tree_references()
@@ -7345,6 +7350,9 @@ class RoomService(RoomPromptMixin):
         for bucket, room_id, name in found:
             if private_trees.move_to_trash(runtime, bucket, room_id, name):
                 moved.append((bucket, room_id, name))
+        for room_id in private_trees.idle_packs(runtime, rooms):
+            if private_trees.move_to_trash(runtime, baseline_packs.ROOT, room_id):
+                moved.append((baseline_packs.ROOT, room_id, None))
         return moved
 
     def _tree_upkeep(self, rooms):
@@ -7387,6 +7395,10 @@ class RoomService(RoomPromptMixin):
                 continue
             finally:
                 self._release_tree(key)
+
+    def _baseline_packs(self, room_id):
+        """Where this room's private trees leave and find their baseline packs (see baseline_packs)."""
+        return self.workspace.parent / baseline_packs.ROOT / room_id
 
     def _prepare_native_workspace(self, job, cancelled):
         project = self._project(job["room_id"])
@@ -7435,8 +7447,8 @@ class RoomService(RoomPromptMixin):
                             kwargs["candidate_directory"] = str(path)
                             kwargs["candidate_manifest"] = metadata
                 name = job["provider"] if state is None else job["provider"] + "-" + str(uuid4())
-                state = native_workspace.prepare_workspace(destination / name, export, incoming,
-                                                             cancelled=cancelled, **kwargs)
+                state = native_workspace.prepare_workspace(destination / name, export, incoming, cancelled=cancelled,
+                                                             baseline_packs=self._baseline_packs(job["room_id"]), **kwargs)
             else:
                 # Unpublished work that meets a newer shared version is merged as git
                 # merges, except files the host holds frozen for an audit of exact bytes.

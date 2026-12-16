@@ -14,12 +14,15 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 from uuid import uuid4
 
 from . import file_clone
+from .baseline_packs import COMPRESS_ONCE as _COMPRESS_ONCE, open_store as _pack_store
 from .folder_workspace import _excluded
 from .project_catalog import _SECRET, _open_absolute
 
@@ -490,7 +493,7 @@ def _share_one(path, entry, stored, cancelled):
         temporary.unlink(missing_ok=True)
 
 
-def _git(root, *args, binary=False, input_bytes=None):
+def _git(root, *args, binary=False, input_bytes=None, seconds=60, cancelled=None):
     # This is an internal baseline in a new private tree, not a game commit.
     # No inherited repository variables, user hooks, filters or templates run.
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -498,13 +501,101 @@ def _git(root, *args, binary=False, input_bytes=None):
     git_directory = root / ".git"
     if git_directory.is_symlink() or git_directory.exists() and not git_directory.is_dir():
         raise NativeWorkspaceError("invalid_native_repository")
-    process = subprocess.run(["git", "--no-optional-locks", "-C", str(root),
+    process = subprocess.Popen(["git", "--no-optional-locks", "-C", str(root),
         "--git-dir", str(git_directory), "--work-tree", str(root), "-c", "core.hooksPath=" + os.devnull,
-        "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", *args],
-        env=environment, capture_output=True, input=input_bytes, timeout=60)
+        "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", *args], env=environment,
+        stdin=subprocess.DEVNULL if input_bytes is None else subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    deadline = time.monotonic() + seconds
+    pending = input_bytes
+    try:
+        while True:
+            try:
+                output, _ = process.communicate(pending, timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                pending = None  # Already being written; communicate() keeps sending it.
+                _cancelled(cancelled)
+                if time.monotonic() >= deadline:
+                    raise NativeWorkspaceError("native_baseline_failed") from None
+    finally:
+        if process.returncode is None:
+            # Whatever git started goes too: it would hold the pipes open until it ended.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                process.kill()
+            process.communicate()
     if process.returncode:
         raise NativeWorkspaceError("native_baseline_failed")
-    return process.stdout if binary else process.stdout.decode("utf-8")
+    return output if binary else output.decode("utf-8")
+
+
+# git add reads and hashes every file of the project; a large project needs more than a minute.
+_GIT_BYTES_PER_SECOND = 16 * 1024 * 1024
+_BASELINE_IDENTITY = ("-c", "user.name=Beanest", "-c", "user.email=workspace@example.invalid")
+
+
+def _baseline(project, size, packs, cancelled):
+    """Commit the new tree's files as its one baseline commit; returns the commit id.
+
+    packs, the room's native-baseline-packs folder, lets the tree start from
+    the packs earlier trees left there (see the baseline_packs module) instead of
+    compressing every file again. Without it the tree is made as it always was.
+    """
+    seconds = 60 + size // _GIT_BYTES_PER_SECOND
+
+    def git(*args, input_bytes=None):
+        return _git(project, *args, input_bytes=input_bytes, seconds=seconds, cancelled=cancelled)
+
+    git("-c", "init.templateDir=", "init", "-q")
+    store = None
+    if packs is not None:
+        try:
+            store = _pack_store(packs, git("rev-parse", "--show-object-format").strip())
+        except NativeWorkspaceError as error:
+            if error.code == "native_preparation_cancelled":
+                raise
+    if store is None:
+        git("add", "--all", "--force", "--", ".")
+        git(*_BASELINE_IDENTITY, "commit", "-qm", "Private workspace baseline", "--allow-empty")
+        return git("rev-parse", "HEAD").strip()
+    objects = project / ".git" / "objects"
+    try:
+        try:
+            store.acquire(lambda: _cancelled(cancelled))
+            reused = store.reuse(objects / "pack")
+        except OSError:
+            store.release()
+            store, reused = None, []
+        if store is not None and (reused or size < _COMPRESS_ONCE):
+            # The tree holds its own clones now, or the project is small enough to compress
+            # more than once: other trees of the room may use the store meanwhile.
+            store.release()
+        if reused:
+            git("add", "--all", "--force", "--", ".")
+        else:
+            # Nothing to start from: every file goes straight into one pack. A large project is
+            # compressed once: other trees of the room wait for it rather than compress the same files.
+            git("-c", "core.bigFileThreshold=1", "-c", "pack.compression=1", "add", "--all", "--force", "--", ".")
+        # Background maintenance would repack what the store shares into a pack of the tree's own.
+        git("-c", "maintenance.auto=false", "-c", "gc.auto=0", *_BASELINE_IDENTITY,
+            "commit", "-qm", "Private workspace baseline", "--allow-empty")
+        head = git("rev-parse", "HEAD").strip()
+        if store is not None:
+            try:
+                store.pack_new(git, objects, head)
+                store.acquire(lambda: _cancelled(cancelled))
+                store.publish(git, objects, head)
+            except (OSError, ValueError) as error:
+                if getattr(error, "code", None) == "native_preparation_cancelled":
+                    raise
+                # Only sharing failed, as long as the tree still holds what its commit needs.
+                git("fsck", "--connectivity-only", "--no-dangling", "--no-progress")
+        return head
+    finally:
+        if store is not None:
+            store.release()
 
 
 def _baseline_store(root):
@@ -565,11 +656,12 @@ def _save_receipt(root, receipt):
 def prepare_workspace(destination, source_directory, source_manifest, *,
                       baseline_directory=None, baseline_manifest=None,
                       candidate_directory=None, candidate_manifest=None,
-                      cancelled=None):
+                      cancelled=None, baseline_packs=None):
     """Copy S; apply D only where B proves it cannot overwrite newer source.
 
     Conflicting paths keep S. Exact old versions live next to the project for
     the responsible agent to resolve; no user source is changed by this helper.
+    baseline_packs is the room's native-baseline-packs folder (see _baseline).
     """
     destination = Path(destination)
     _directory(destination.parent)
@@ -613,14 +705,11 @@ def prepare_workspace(destination, source_directory, source_manifest, *,
                     conflict[label + "_path"] = str(target / name)
             conflicts.append(conflict)
         _cancelled(cancelled)
-        _git(project, "-c", "init.templateDir=", "init", "-q")
-        _git(project, "add", "--all", "--force", "--", ".")
-        _git(project, "-c", "user.name=Beanest", "-c", "user.email=workspace@example.invalid",
-             "commit", "-qm", "Private workspace baseline", "--allow-empty")
+        commit = _baseline(project, sum(entry["bytes"] for entry in entries.values()), baseline_packs, cancelled)
         for entry in entries.values():
             _remember_baseline(project, project, entry, cancelled)
         receipt = {"project": str(project), "handoff": str(handoff),
-                   "baseline_commit": _git(project, "rev-parse", "HEAD").strip(),
+                   "baseline_commit": commit,
                    "files": [entries[key] for key in sorted(entries)],
                    "conflicts": conflicts, "carried_paths": carried}
         _save_receipt(project, receipt)
@@ -632,7 +721,7 @@ def prepare_workspace(destination, source_directory, source_manifest, *,
 
 
 def prepare_retained_workspace(destination, canonical_export, canonical_manifest,
-                               source_private, retained_files):
+                               source_private, retained_files, *, baseline_packs=None):
     """Create a fresh S baseline, then carry host-audited unpublished D bytes.
 
     Ownership/conflict authorization belongs to the caller. This boundary
@@ -692,7 +781,7 @@ def prepare_retained_workspace(destination, canonical_export, canonical_manifest
     # Reuse verified copying, private baseline objects and Git initialization.
     # prepare_workspace owns rollback until it returns; afterwards only this
     # newly created destination can be removed if retained-copy validation fails.
-    receipt = prepare_workspace(destination, canonical_export, canonical_manifest)
+    receipt = prepare_workspace(destination, canonical_export, canonical_manifest, baseline_packs=baseline_packs)
     try:
         project = Path(receipt["project"])
         for entry in retained:

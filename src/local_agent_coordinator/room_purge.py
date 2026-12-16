@@ -13,7 +13,7 @@ from uuid import UUID
 
 ROOM_BUCKETS = (
     "project-artifacts", "folder-artifacts", "native-workspaces", "native-exports",
-    "native-receipts", "native-transfers", "native-bootstrap", "native-handoffs",
+    "native-receipts", "native-transfers", "native-bootstrap", "native-handoffs", "native-baseline-packs",
 )
 ARTIFACT_BUCKETS = ("project-artifacts", "folder-artifacts")
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
