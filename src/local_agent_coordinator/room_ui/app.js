@@ -706,9 +706,11 @@ function nowSummary(snapshot) {
         : [reason && !selfCorrectedCodes.has(reason) && !restarted ? stoppedReasonMessage(snapshot, reason) : '', done ? t("已完成的 {p0} 项成果都在，不会自动重跑。", { p0: done }) : t("已有成果和记录都在，不会自动重跑。"), autoNote].filter(Boolean).join(' ') };
   }
   const working = $('work-indicator').hidden ? '' : $('work-indicator-text').textContent;
+  // A call that has not moved for a while, as the working line says it (renderWorkIndicator).
+  const stalled = $('work-indicator').hidden ? '' : $('work-indicator').dataset.stall || '';
   if (['running', 'checkpoint'].includes(status) || working || ['running', 'queued'].includes(room.status) || outcome === 'in_progress') {
     return { tone: 'go', label: label(t("进行中")), title: status === 'checkpoint' ? t("伙伴在核对这一阶段，安排下一步") : t("伙伴正在推进"),
-      text: [working, tasks.length ? t("{p0} / {p1} 项已完成。", { p0: done, p1: tasks.length }) : ''].filter(Boolean).join(' · ') };
+      text: [working, stalled, tasks.length ? t("{p0} / {p1} 项已完成。", { p0: done, p1: tasks.length }) : ''].filter(Boolean).join(' · ') };
   }
   return { tone: 'done', label: label($('room-status').textContent), title: t("这一轮已经回复"), text: t("有新要求可以直接在下面说。") };
 }
@@ -5895,13 +5897,16 @@ function renderPartnerActivity(snapshot) {
     const elapsed = info.claim ? Math.max(0, Math.floor(Date.now() / 1000 - info.claim.created_at)) : null;
     const duration = elapsed === null ? '' : elapsed >= 60 ? t("{p0}分{p1}秒", { p0: Math.floor(elapsed / 60), p1: elapsed % 60 }) : t("{p0}秒", { p0: elapsed });
     const age = activityAge(info.last?.created_at) + (Number.isFinite(info.last?.created_at) && Date.now() / 1000 - info.last.created_at >= 60 ? t("，尚无新操作记录") : '');
-    const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), [member.name, info, duration, age, state.connected]]);
+    // The short state says when the call has not moved, rather than a bare "working".
+    const stall = info.status === 'working' ? callStall(snapshot, info.job) : null;
+    const stallText = stall ? callStallText(stall, true) : '';
+    const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), [member.name, info, duration, age, stallText, state.connected]]);
     if (card.dataset.fingerprint !== fingerprint) {
       const refocus = document.activeElement === card.firstChild;
-      card.dataset.fingerprint = fingerprint; card.className = `partner-activity-card activity-${info.status}${state.connected ? '' : ' activity-stale'}`;
+      card.dataset.fingerprint = fingerprint; card.className = `partner-activity-card activity-${info.status}${stall ? ' activity-stalled' : ''}${state.connected ? '' : ' activity-stale'}`;
       const summary = element('summary'); const heading = element('span', '', 'activity-identity');
       const name = element('strong', member.name || displayName(member.id)); name.title = member.name || displayName(member.id);
-      const shortLabel = compactActivityLabel(info);
+      const shortLabel = stallText || compactActivityLabel(info);
       const status = element('span', `${state.connected ? '' : t("上次状态 · ")}${shortLabel}`, 'activity-state'); status.title = info.label;
       heading.append(avatar(member.id, member), name, status); summary.append(heading); summary.title = info.task;
       const details = element('div', '', 'activity-details-body');
@@ -5992,11 +5997,15 @@ function livenessMinutes(seconds) {
   return minutes < 60 ? t("{p0} 分钟", { p0: minutes }) : t("{p0} 小时 {p1} 分钟", { p0: Math.floor(minutes / 60), p1: minutes % 60 });
 }
 const partnerQuietWarningSeconds = 600;
+// The newest record a running call left of its own: a tool event, a progress message, or its claim.
+function lastCallRecord(job, tool, publicMessage) {
+  return Math.max(tool?.created_at || 0, publicMessage?.created_at || 0, job?.claimed_at || 0);
+}
 // Answers "is it stuck?" from recorded timestamps only. A heartbeat proves the tool process is alive, nothing more.
 function partnerLiveness(job, tool, publicMessage) {
   if (job?.status !== 'working') return null;
   const now = Date.now() / 1000;
-  const lastRecord = Math.max(tool?.created_at || 0, publicMessage?.created_at || 0, job.claimed_at || 0);
+  const lastRecord = lastCallRecord(job, tool, publicMessage);
   if (!lastRecord) return null;
   const quiet = Math.max(0, now - lastRecord);
   if (quiet >= partnerQuietWarningSeconds) return { warning: true, text: t("已 {p0}没有新记录，可能卡住了", { p0: livenessMinutes(quiet) }) };
@@ -6007,6 +6016,28 @@ function partnerLiveness(job, tool, publicMessage) {
   if (Number.isFinite(job.claimed_at) && now - job.claimed_at >= 60) parts.push(t("这一步已做 {p0}", { p0: livenessMinutes(now - job.claimed_at) }));
   if (publicMessage && now - publicMessage.created_at >= 300) parts.push(t("上次发言 {p0}前", { p0: livenessMinutes(now - publicMessage.created_at) }));
   return { warning: false, text: parts.join(' · ') };
+}
+// A running call the room's own records show not moving: its partner waits for the network or the
+// model service, or nothing new was recorded for ten minutes (the member card's rule). Lets the
+// lines seen first say so instead of a bare "working". Only shown: the call is never ended for it.
+function callStall(snapshot, job) {
+  if (job?.status !== 'working') return null;
+  const events = activityRunEvents(snapshot);
+  const outage = [...events].reverse().find((event) => event.kind === 'partner_call_retry' && event.job_id === job.id
+    && ['connection_lost', 'connection_restored', 'provider_error', 'provider_resumed'].includes(event.code));
+  if (['connection_lost', 'provider_error'].includes(outage?.code)) return { job, kind: outage.code };
+  const tool = job.latest_native_activity || [...events].reverse().find((event) => event.kind === 'native_tool_activity'
+    && event.job_id === job.id && ['started', 'running', 'completed', 'failed'].includes(event.state));
+  const message = job.latest_public_progress || [...events].reverse().find((event) => event.kind === 'message'
+    && event.native_progress === true && event.job_id === job.id);
+  const last = lastCallRecord(job, tool, message); const quiet = Date.now() / 1000 - last;
+  return last && quiet >= partnerQuietWarningSeconds ? { job, kind: 'quiet', quiet } : null;
+}
+function callStallText(stall, short = false) {
+  const name = displayName(stall.job.provider);
+  if (stall.kind === 'connection_lost') return short ? t("连不上模型服务") : t("{p0} 连不上模型服务，网络恢复后接着做", { p0: name });
+  if (stall.kind === 'provider_error') return short ? t("模型服务出错") : t("{p0} 的模型服务出错，稍等后接着做", { p0: name });
+  return short ? t("{p0}没有新记录", { p0: livenessMinutes(stall.quiet) }) : t("{p0} 已 {p1}没有新记录，可能卡住了", { p0: name, p1: livenessMinutes(stall.quiet) });
 }
 const progressStatusStaleSeconds = 600;
 // Shows what a long command wrote to its progress file. Untrusted display text: never a tool event, a message or proof of success.
@@ -6847,12 +6878,20 @@ function renderWorkIndicator(snapshot) {
     const retry = job.model_retrying !== undefined ? job.model_retrying : own?.kind === 'native_model_retrying' ? own : null;
     return Number.isInteger(retry?.attempt) && retry.attempt > 0 ? { job, attempt: retry.attempt } : null;
   }).find(Boolean);
+  // Otherwise a call waiting for the network or quiet for ten minutes says so here, not only on its member card.
+  const stall = longTool || retrying ? null : working.map((job) => callStall(snapshot, job)).find(Boolean);
   const toolLine = $('work-indicator-tool'); const interrupt = $('interrupt-tool');
-  toolLine.hidden = !longTool && !retrying; interrupt.hidden = !longTool;
+  toolLine.hidden = !longTool && !retrying && !stall; interrupt.hidden = !longTool;
   if (retrying) {
     const label = t("{p0} 连不上模型，正在重连（第 {p1} 次）", { p0: displayName(retrying.job.provider), p1: retrying.attempt });
     if (toolLine.textContent !== label) toolLine.textContent = label;
   }
+  if (stall) {
+    const label = callStallText(stall);
+    if (toolLine.textContent !== label) toolLine.textContent = label;
+  }
+  // The "now" card repeats a line that says the work is not moving; a long command is moving.
+  box.dataset.stall = retrying || stall ? toolLine.textContent : '';
   if (longTool) {
     const label = t("{p0} 的一条命令已运行 {p1}", { p0: displayName(longTool.job.provider), p1: livenessMinutes(longTool.elapsed) });
     if (toolLine.textContent !== label) toolLine.textContent = label;

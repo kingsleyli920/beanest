@@ -3,6 +3,7 @@
 Real private trees and SQLite with a synthetic transport; no model runs.
 """
 import asyncio
+import sqlite3
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -11,6 +12,7 @@ from local_agent_coordinator import room_service
 from local_agent_coordinator.room_service import RoomService
 from test_folder_service import response
 from test_preflight_failures import ALL_PARTNERS, Fault, FolderFaults, ServiceCase, folder_handler, registry
+from wait_support import within
 
 
 def died(_agent, _permission, *, code="cli_nonzero_exit", events=()):
@@ -128,6 +130,41 @@ class ReplyOnlyCrashes(ServiceCase):
         final = await self.final(created["room"]["id"])
         self.assertEqual(final["objective"]["status"], "needs_user", final["objective"])
         self.assertEqual(final["objective"]["next_step"]["origin"], "task_block")
+
+    async def test_a_worker_that_ends_on_its_own_error_does_not_leave_its_call_shown_as_running(self):
+        # Catches: a worker that ended on an error of its own (here the database refusing, twice,
+        # the write that settles its call) leaving that call recorded as working, so the partner,
+        # its task and the room read as working until the next restart though nothing ran.
+        work = []
+        def handler(agent, context):
+            if agent == "claude" and context["job"]["job_phase"] == "work" and not work:
+                work.append(context["job"]["id"])
+            return folder_handler(agent, context)
+        self.provider.handler = handler
+        finish, refused = self.service.store.finish_job, []
+        def finish_job(job_id, **values):
+            if work and job_id == work[0] and len(refused) < 2:
+                refused.append(values.get("error"))
+                raise sqlite3.OperationalError("database is locked")
+            return finish(job_id, **values)
+        with patch.object(self.service.store, "finish_job", finish_job):
+            room_id = await self.create(["claude"])
+            async def ended():
+                while any(not task.done() for task in self.service._workers.values()):
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0)  # A task's done callbacks run on the loop's next turn.
+            await within(ended(), 15)
+        room = await self.service.read_room(room_id)
+        # The reply's settlement, then the worker's own fallback, were both refused.
+        self.assertEqual(refused, [None, "invoke_failed"])
+        job = next(job for job in room["jobs"] if job["id"] == work[0])
+        self.assertEqual((job["status"], job["error"]), ("unknown", "invoke_failed"))
+        self.assertEqual([job["id"] for job in room["jobs"] if job["status"] in {"queued", "working"}], [])
+        self.assertEqual({member["id"]: member["status"] for member in room["members"]}, {"claude": "unknown"})
+        self.assertEqual([task["status"] for task in room["team"]["tasks"] if task["owner"] == "claude"], ["unknown"])
+        self.assertEqual(room["room"]["work_activity"]["state"], "idle")
+        self.assertNotEqual(room["room"]["status"], "running")
+        self.assertEqual(self.service._held_jobs, {})
 
     async def test_a_dead_call_that_ran_a_tool_is_not_replayed(self):
         # Catches: re-running a call that may really have done something.

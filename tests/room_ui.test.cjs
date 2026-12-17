@@ -5664,7 +5664,8 @@ test('generic returned-tool descriptions do not replace the actual task or dupli
   const saved = activeActivitySnapshot();
   saved.events.push({ seq: 4, kind: 'native_tool_activity', run_id: saved.current_run.id, job_id: jobId,
     sender: 'claude', state: 'completed', tool_kind: 'Bash', description: '工具已返回', created_at: 130 });
-  const ui = await browser({ rooms: [saved.room], saved }); const card = ui.get('partner-activity-claude');
+  // The clock just after the records: a call quiet for ten minutes reads differently on purpose.
+  const ui = await browser({ rooms: [saved.room], saved, now: () => 140000 }); const card = ui.get('partner-activity-claude');
   assert.match(card.firstChild.textContent, /正在处理/); assert.doesNotMatch(card.firstChild.textContent, /工具已返回|实现计分规则|最近完成/);
   assert.match(card.children[1].textContent, /处理中 · 最近完成：执行命令.*实现计分规则/);
   assert.equal(card.children[1].children.filter((node) => /实现计分规则/.test(node.textContent)).length, 1);
@@ -6487,7 +6488,8 @@ test('a naturally paused chat has one continue action while running pause and ol
 test('collapsed activity stays one short identity line with real task and tool details available on expansion', async () => {
   const saved = activeActivitySnapshot(); const original = '我来做第一项，请你核对第二项。';
   saved.events.push({ seq: 10, kind: 'message', sender: 'claude', recipient: 'codex', job_id: jobId, native_progress: true, text: original, created_at: 199 });
-  const ui = await browser({ rooms: [saved.room], saved }); const card = ui.get('partner-activity-claude');
+  // The clock just after the records: a call quiet for ten minutes reads differently on purpose.
+  const ui = await browser({ rooms: [saved.room], saved, now: () => 220000 }); const card = ui.get('partner-activity-claude');
   for (const [operation, state, expected] of [['read_file', 'started', '正在读文件'], ['edit_file', 'started', '正在改文件'], ['run_command', 'started', '正在执行'], ['run_command', 'completed', '正在处理']]) {
     saved.events.push({ seq: 100 + saved.events.length, kind: 'native_tool_activity', run_id: saved.current_run.id, job_id: jobId, sender: 'claude', operation, state, created_at: 200 + saved.events.length });
     await ui.poll();
@@ -7552,7 +7554,8 @@ test('paged rooms load a tail and prepend older original messages without moving
   const events = Array.from({ length: 130 }, (_, index) => ({ seq: index + 1, kind: 'message', sender: 'claude', recipient: 'all', text: `原始讨论${index + 1}`, created_at: 1000 + index, run_id: source.current_run.id }));
   const active = { id: jobId, provider: 'codex', status: 'working', kind: 'team_work', run_id: source.current_run.id, work_mode: 'build', runtime_settings: { effective_permission: 'workspace_write' }, claimed_at: 1000, latest_native_activity: { kind: 'native_tool_activity', sender: 'codex', job_id: jobId, state: 'running', operation: 'read_file', created_at: 1100 } };
   const saved = pagedFixture(source, events, [active]);
-  const ui = await browser({ rooms: [source.room], saved, pagingSupport: true, naturalContinuationSupport: true, executionPolicySupport: true, selection: '保留所选文字', route(request) {
+  // The clock just after the records: a call quiet for ten minutes reads differently on purpose.
+  const ui = await browser({ rooms: [source.room], saved, pagingSupport: true, naturalContinuationSupport: true, executionPolicySupport: true, selection: '保留所选文字', now: () => 1200000, route(request) {
     if (request.path.endsWith('/state')) return saved;
     return eventPageRoute(request, events);
   } });
@@ -12927,6 +12930,66 @@ test('a partner whose CLI cannot reach its model says it is retrying on the work
   const both = await browser({ rooms: [saved.room], saved });
   assert.equal(both.get('work-indicator-tool').textContent, 'Claude Code 的一条命令已运行 10 分钟');
   assert.equal(both.get('interrupt-tool').hidden, false);
+});
+test('a call with no new record for ten minutes says so on the working line, the now card and its activity card', async () => {
+  // Catches: the lines seen first going on with a bare "working" while the call has recorded nothing
+  // for forty minutes (another tool's card read "in progress" for half an hour after its worker died),
+  // the warning arriving before ten minutes, or the warning staying once the call records something.
+  const now = Date.now() / 1000;
+  const saved = activeActivitySnapshot(); saved.room.mode = 'native_project';
+  saved.jobs[0].claimed_at = now - 2700;
+  saved.events.push({ seq: 100, kind: 'message', sender: 'claude', job_id: jobId, run_id: saved.current_run.id, native_progress: true, text: '先读规则。', created_at: now - 2410 });
+  const ui = await browser({ rooms: [saved.room], saved, nativeProjectSupport: true });
+  assert.equal(ui.get('work-indicator-text').textContent, 'Claude Code 正在处理');
+  assert.equal(ui.get('work-indicator-tool').hidden, false);
+  assert.equal(ui.get('work-indicator-tool').textContent, 'Claude Code 已 40 分钟没有新记录，可能卡住了');
+  assert.equal(ui.get('interrupt-tool').hidden, true, 'nothing is offered to end: this is only said');
+  assert.equal(ui.get('now-text').textContent, 'Claude Code 正在处理 · Claude Code 已 40 分钟没有新记录，可能卡住了 · 0 / 2 项已完成。');
+  const card = ui.get('partner-activity-claude');
+  assert.match(card.className, /activity-working activity-stalled/);
+  assert.equal(card.firstChild.firstChild.lastChild.textContent, '40 分钟没有新记录');
+  assert.equal(card.firstChild.firstChild.lastChild.title, '正在处理');
+  const english = await browser({ language: 'en', rooms: [saved.room], saved, nativeProjectSupport: true });
+  assert.equal(english.get('work-indicator-tool').textContent, 'No new record from Claude Code for 40 min. It may be stuck');
+  assert.equal(english.get('partner-activity-claude').firstChild.firstChild.lastChild.textContent, 'No new record for 40 min');
+  // Nine minutes is not yet ten.
+  saved.jobs[0].claimed_at = now - 540; saved.events.at(-1).created_at = now - 540; await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, true);
+  assert.equal(ui.get('now-text').textContent, 'Claude Code 正在处理 · 0 / 2 项已完成。');
+  assert.doesNotMatch(ui.get('partner-activity-claude').className, /activity-stalled/);
+  // A record after a long silence clears it.
+  saved.jobs[0].claimed_at = now - 2700; saved.events.at(-1).created_at = now - 2410; await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, false);
+  saved.events.push({ seq: 101, kind: 'native_tool_activity', sender: 'claude', job_id: jobId, run_id: saved.current_run.id, state: 'completed', tool_kind: 'Read', created_at: Date.now() / 1000 - 5 });
+  await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, true);
+  assert.doesNotMatch(ui.get('partner-activity-claude').className, /activity-stalled/);
+});
+test('a call waiting for the network or the model service says so on the working line and its activity card', async () => {
+  // Catches: a call cut off by an outage reading as plain "working" everywhere but the member panel.
+  const now = Date.now() / 1000;
+  const saved = activeActivitySnapshot(); saved.room.mode = 'native_project';
+  saved.jobs[0].claimed_at = now - 30;
+  saved.events.push({ seq: 100, kind: 'partner_call_retry', sender: 'system', job_id: jobId, run_id: saved.current_run.id, code: 'connection_lost', attempt: 1, created_at: now - 20 });
+  const ui = await browser({ rooms: [saved.room], saved, nativeProjectSupport: true });
+  assert.equal(ui.get('work-indicator-tool').textContent, 'Claude Code 连不上模型服务，网络恢复后接着做');
+  assert.equal(ui.get('now-text').textContent, 'Claude Code 正在处理 · Claude Code 连不上模型服务，网络恢复后接着做 · 0 / 2 项已完成。');
+  assert.equal(ui.get('partner-activity-claude').firstChild.firstChild.lastChild.textContent, '连不上模型服务');
+  saved.events.push({ seq: 101, kind: 'partner_call_retry', sender: 'system', job_id: jobId, run_id: saved.current_run.id, code: 'provider_error', attempt: 1, created_at: now - 10 });
+  await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').textContent, 'Claude Code 的模型服务出错，稍等后接着做');
+  assert.equal(ui.get('partner-activity-claude').firstChild.firstChild.lastChild.textContent, '模型服务出错');
+  const english = await browser({ language: 'en', rooms: [saved.room], saved, nativeProjectSupport: true });
+  assert.equal(english.get('work-indicator-tool').textContent, 'Claude Code got an error from the model service and will go on shortly');
+  assert.equal(english.get('partner-activity-claude').firstChild.firstChild.lastChild.textContent, 'Model service error');
+  saved.events.push({ seq: 102, kind: 'partner_call_retry', sender: 'system', job_id: jobId, run_id: saved.current_run.id, code: 'provider_resumed', attempt: 1, created_at: now - 5 });
+  await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, true, 'the call went on');
+  // Once the call has ended there is nothing to say about it.
+  saved.events.push({ seq: 103, kind: 'partner_call_retry', sender: 'system', job_id: jobId, run_id: saved.current_run.id, code: 'connection_lost', attempt: 2, created_at: now - 2 });
+  saved.jobs[0].status = 'completed'; await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, true);
+  assert.doesNotMatch(ui.get('partner-activity-claude').className, /activity-stalled/);
 });
 test('a partner working on several tasks at once stays one row that says how many, and its open card lists each', async () => {
   // Catches: a parallel session drawn as a second partner, the row naming only one of the tasks, the list

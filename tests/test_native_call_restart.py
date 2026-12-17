@@ -263,6 +263,68 @@ emit({{"type": "result", "subtype": "success", "session_id": session, "structure
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.started(), [pid])
 
+    def assert_nothing_shown_as_running_without_a_call(self, room):
+        """Every place the page says someone is working reads one of these fields. Each may
+        say so only while the host itself has a call of that partner or task under way."""
+        working = {job["id"]: job for job in room["jobs"] if job["status"] == "working"}
+        busy = {job["provider"] for job in working.values()}
+        self.assertEqual([member["id"] for member in room["members"]
+                          if member["status"] == "working" and member["id"] not in busy], [])
+        self.assertEqual([task["id"] for task in room["team"]["tasks"]
+                          if task["status"] == "working" and task.get("call_running") is not True], [])
+        if room["room"]["work_activity"]["state"] == "working":
+            self.assertTrue(working, room["room"]["work_activity"])
+        if room["room"]["status"] == "running":
+            self.assertTrue([job for job in room["jobs"] if job["status"] in {"queued", "working"}], room["room"])
+        self.assertEqual([entry["job_id"] for entry in room["native_executions"] if entry.get("status") == "working"], [])
+
+    async def test_a_call_killed_while_followed_is_not_shown_as_still_running(self):
+        # Catches: a partner's CLI that died mid-call (killed, crashed, out of memory) while the
+        # page went on saying its task and its partner were working, as in another tool where
+        # a dead worker's card read "in progress" for half an hour.
+        pid = await self.room_mid_call()
+        [claimed] = [job["id"] for job in (await self.service.read_room(self.room_id))["jobs"]
+                     if job["provider"] == "claude" and job["status"] == "working"]
+        os.killpg(pid, signal.SIGKILL)
+        await until(lambda: gone(pid))
+        for _ in range(500):
+            room = await self.service.read_room(self.room_id)
+            if next(job for job in room["jobs"] if job["id"] == claimed)["status"] != "working":
+                break
+            await asyncio.sleep(0.02)
+        else:
+            self.fail("the killed call was still shown as working")
+        killed = next(job for job in room["jobs"] if job["id"] == claimed)
+        # The CLI died between turns with no reply: the host cannot know what it did.
+        self.assertEqual((killed["status"], killed["error"]), ("unknown", "protocol_turn_incomplete"))
+        self.assertEqual([(task["id"], task["status"]) for task in room["team"]["tasks"]], [("T1", "unknown")])
+        self.assertEqual({member["id"]: member["status"] for member in room["members"]}, {"claude": "unknown", "codex": "idle"})
+        self.assertEqual(room["room"]["status"], "unknown")
+        self.assertEqual(room["room"]["work_activity"]["state"], "idle")
+        self.assert_nothing_shown_as_running_without_a_call(room)
+
+    async def test_a_call_found_dead_after_a_restart_is_not_shown_as_still_running(self):
+        # Catches: a call whose processes were gone when the service came back (a reboot, a
+        # kill while the app was closed) still reading as working on its task, its partner
+        # or the room list, because the room was taken up without anyone following the call.
+        pid = await self.room_mid_call()
+        await self.service.shutdown()
+        [directory] = self.calls()
+        launch = json.loads((directory / "launch.json").read_text())
+        os.kill(launch["runner"]["pid"], signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
+        await until(lambda: gone(pid) and gone(launch["runner"]["pid"]))
+        self.service = self.make_service()
+        await self.service.expire_tasks()
+        room = await self.service.read_room(self.room_id)
+        self.assertEqual([(job["provider"], job["status"], job["error"]) for job in room["jobs"]],
+                         [("claude", "completed", None), ("codex", "completed", None), ("claude", "interrupted", "service_restarted")])
+        self.assertEqual([(task["id"], task["status"]) for task in room["team"]["tasks"]], [("T1", "interrupted")])
+        self.assertEqual({member["id"]: member["status"] for member in room["members"]}, {"claude": "interrupted", "codex": "interrupted"})
+        self.assertEqual(room["room"]["status"], "interrupted")
+        self.assertEqual(room["room"]["work_activity"]["state"], "idle")
+        self.assert_nothing_shown_as_running_without_a_call(room)
+
     async def test_a_record_this_service_cannot_read_falls_back_and_ends_the_call(self):
         # Catches: a newer app's record (unknown version) being followed by an older one,
         # or the call it describes being left running for ever.
