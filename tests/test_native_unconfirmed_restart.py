@@ -228,6 +228,46 @@ class UnconfirmedRestartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(call["phase"], call["process_may_still_be_running"]) for call in told["ended_calls"]], [("work", True)])
         self.assertIn("process_may_still_be_running", self.fake.calls[before]["prompt"])
 
+    async def test_settings_changed_with_the_continue_take_effect_after_a_call_that_was_given_up_on(self):
+        # Catches: the user changes a setting (here: compacting earlier) and continues a room that stopped on a
+        # call whose cleanup was never confirmed. The continue gives that call up and starts new calls either
+        # way, but the changed settings were held back for the same call, so the whole continue was refused
+        # with team_cleanup_unconfirmed. Seen on a copy of a large room.
+        fired, base = {"done": False}, type(self.fake).__call__
+        async def transport(adapter, prompt, cwd, session_id=None, timeout=None, **options):
+            context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
+            if context["job"]["job_phase"] == "work" and not fired["done"]:
+                fired["done"] = True
+                await until_alone(self.service, context["job"]["id"])
+                self.fake.failure = {"status": "failed", "failure_code": "cli_nonzero_exit", "cleanup_confirmed": False,
+                    "native_execution": {"permission": options["permission"], "tool_calls": 1, "tool_results": 1,
+                                         "cleanup_confirmed": False, "side_effects_possible": True, "exit_code": 1,
+                                         "duration_seconds": 0.01}}
+                try:
+                    return await base(self.fake, adapter, prompt, cwd, session_id=session_id, timeout=timeout, **options)
+                finally:
+                    self.fake.failure = None
+            return await base(self.fake, adapter, prompt, cwd, session_id=session_id, timeout=timeout, **options)
+        self.service.native_invoke = transport
+        self.record_work()
+        room_id = (await self.create())["room"]["id"]
+        await self.settle()
+        stopped = await self.service.read_room(room_id)
+        self.assertEqual(stopped["stop_kind"], "auto")
+        self.assertNotIn("compact_early", stopped["room"]["runtime_settings"])
+        current = stopped["room"]["runtime_settings"]
+        before = len(self.fake.calls)
+        await self.service.send_message(room_id, "Carry on.", "all", "continue-with-new-settings", intent="continue",
+            binding=stopped["continuation"]["binding"],
+            runtime_settings={"permission": current["permission"], "members": current["members"], "compact_early": True})
+        await self.settle()
+        final = await self.service.read_room(room_id)
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+        self.assertIs(final["room"]["runtime_settings"]["compact_early"], True)
+        later = self.fake.calls[before:]
+        self.assertTrue(later)
+        self.assertEqual([(call["agent"], call.get("runtime_settings")) for call in later if (call.get("runtime_settings") or {}).get("compact_early") is not True], [])
+
     async def test_a_message_sent_while_no_partner_can_work_is_kept_and_reaches_the_next_run(self):
         # Catches the composer refusing the user's words (and losing them)
         # whenever the room cannot continue at that moment.

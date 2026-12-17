@@ -2617,10 +2617,13 @@ function copyRuntimeSettings(settings) {
     members[id] = { model: typeof choice.model === 'string' ? choice.model : null, effort: typeof choice.effort === 'string' ? choice.effort : null,
       ...(role ? { role } : {}), ...(workload ? { workload } : {}) };
   }
-  return { permission: ['plan', 'read_only', 'workspace_write', 'full_access'].includes(settings?.permission) ? settings.permission : 'workspace_write', members };
+  // Only a chosen switch is kept, as the host stores it: a room that never turned it on has no such key.
+  return { permission: ['plan', 'read_only', 'workspace_write', 'full_access'].includes(settings?.permission) ? settings.permission : 'workspace_write', members,
+    ...(settings?.compact_early === true ? { compact_early: true } : {}) };
 }
 function validRuntimeSettings(value) {
   return value && typeof value === 'object' && !Array.isArray(value)
+    && (value.compact_early == null || typeof value.compact_early === 'boolean')
     && ['plan', 'read_only', 'workspace_write', 'full_access'].includes(value.permission)
     && value.members && typeof value.members === 'object' && !Array.isArray(value.members)
     && Object.entries(value.members).every(([id, choice]) => agentPattern.test(id) && choice && typeof choice === 'object'
@@ -2646,7 +2649,8 @@ function naturalRuntimeConfiguration(snapshot = state.snapshot) {
 function runtimeFingerprint(value) {
   const settings = copyRuntimeSettings(value);
   return JSON.stringify([settings.permission, [...state.participantIds].sort().map((id) =>
-    [id, settings.members[id]?.model || null, settings.members[id]?.effort || null, settings.members[id]?.role || null, settings.members[id]?.workload || null])]);
+    [id, settings.members[id]?.model || null, settings.members[id]?.effort || null, settings.members[id]?.role || null, settings.members[id]?.workload || null]),
+    settings.compact_early === true]);
 }
 function pendingRuntimeChanges(snapshot = state.snapshot) {
   const configuration = naturalRuntimeConfiguration(snapshot);
@@ -2716,7 +2720,7 @@ function setMemberChoice(id, patch) {
 function runtimePayload() {
   // Roles and workload apply in every room, so choosing them sends settings even before model options are read.
   if (state.runtimeOptions?.scope !== 'coordinator_owned_only' && !state.snapshot?.current_run?.runtime_settings && !state.snapshot?.room?.runtime_settings && !naturalRuntimeConfiguration()
-      && !hasRoleChoices(state.runtimeSettings)) return null;
+      && !hasRoleChoices(state.runtimeSettings) && state.runtimeSettings?.compact_early !== true) return null;
   const settings = copyRuntimeSettings(state.runtimeSettings);
   // Preserve the user's requested permission across plan → build. The host
   // owns effective_permission and always enforces read-only during planning.
@@ -3068,6 +3072,18 @@ function renderRuntimeSettings() {
     state.runtimeSettings = { ...choices, permission: select.value }; state.runtimePermissionExplicit = true; state.runtimeDraftDirty = true; state.runtimeDraftToken = crypto.randomUUID(); saveDraft(); renderControls();
   });
   label.append(select); body.append(label);
+  // Off unless the user turns it on: the host never compacts a session earlier than its tool would on its own.
+  const compactLabel = element('label', '', 'runtime-compact-early'); const compact = element('input'); compact.type = 'checkbox'; compact.id = 'runtime-compact-early';
+  compact.checked = choices.compact_early === true; compact.disabled = locked;
+  compact.addEventListener('change', () => {
+    if (compact.disabled) return;
+    const next = copyRuntimeSettings(choices); if (compact.checked) next.compact_early = true; else delete next.compact_early;
+    state.runtimeSettings = next; state.runtimeDraftDirty = true; state.runtimeDraftToken = crypto.randomUUID(); saveDraft(); renderControls();
+  });
+  compactLabel.append(compact, element('span', t("提前压缩旧内容（省额度）")));
+  const compactNote = element('p', t("打开后，Claude Code 和 Codex 的会话到约 15 万 token 就压缩较早的内容，长任务少带旧上下文；压缩可能丢掉细节，伙伴需要时会重新读文件。默认关闭，Kimi 不受影响。"), 'detail-caption');
+  compactLabel.hidden = compactNote.hidden = !!state.runtimePartner;
+  body.append(compactLabel, compactNote);
   if (!supported) for (const host of [body, taskHost]) host?.append(element('p', state.runtimeLoading ? t("正在读取设置…") : t("展开后读取本地设置；模型保持工具默认，不会自行查询模型或启动任务。"), 'detail-caption'));
   const list = element('div', '', 'runtime-partners');
   for (const id of state.participantIds) {

@@ -35,7 +35,8 @@ def normalized_settings(value, members, work_mode):
     members = [member for member in members if not is_lane(member)]
     if isinstance(value, dict) and isinstance(value.get("members"), dict):
         value = {**value, "members": {key: choice for key, choice in value["members"].items() if not is_lane(key)}}
-    if (not isinstance(value, dict) or set(value) - {"permission", "effective_permission", "members"}
+    if (not isinstance(value, dict) or set(value) - {"permission", "effective_permission", "members", "compact_early"}
+            or type(value.get("compact_early", False)) is not bool
             or not {"permission", "members"}.issubset(value)
             or not isinstance(value["permission"], str)
             or value["permission"] not in {item["id"] for item in PERMISSIONS}
@@ -64,9 +65,13 @@ def normalized_settings(value, members, work_mode):
             choices[identifier]["workload"] = workload
     permission = value["permission"]
     effective = ("read_only" if permission in {"read_only", "workspace_write"} else "plan") if work_mode == "plan" else permission
-    return {"permission": permission,
-            "effective_permission": effective,
-            "members": choices}
+    settings = {"permission": permission,
+                "effective_permission": effective,
+                "members": choices}
+    # Only a chosen switch is stored, so a room that never turned it on keeps its old shape.
+    if value.get("compact_early"):
+        settings["compact_early"] = True
+    return settings
 
 
 def read_only(work_mode, settings):
@@ -108,6 +113,23 @@ def configuration_update(current, members, *, work_mode=None, runtime_settings=N
 def model_choice(choice):
     """The part of a member's choice a provider tool understands."""
     return {"model": choice.get("model"), "effort": choice.get("effort")} if choice else None
+
+
+# The tools whose command line can ask for earlier compaction (native_adapters.native_command).
+COMPACT_EARLY_ADAPTERS = frozenset({"claude", "codex"})
+
+
+def call_choice(settings, member, adapter):
+    """What one call passes to its tool: the member's model choice and the room's earlier-compaction switch.
+
+    None when there is nothing to pass, so the tool runs on its own defaults.
+    """
+    if not settings:
+        return None
+    choice = model_choice(settings["members"].get(member)) or {"model": None, "effort": None}
+    if settings.get("compact_early") and adapter in COMPACT_EARLY_ADAPTERS:
+        choice["compact_early"] = True
+    return choice if choice["model"] is not None or choice.get("compact_early") else None
 
 
 def validate_choices(settings, specs, catalogs):

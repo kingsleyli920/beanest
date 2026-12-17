@@ -39,7 +39,7 @@ from .room_contract import OPTIONAL_COMMAND_FIELDS, without_empty_ask
 from .native_outcome import (CONNECTION_LOST, FORMAT_ERRORS, NATIVE_PREFLIGHT_FAILED, PARTNER_ACCOUNT_REFUSED, confinable_failure, preflight_failed,
                              prompt_never_sent, reply_call_died, resumable_after_outage)
 from . import network_state
-from .runtime_settings import PERMISSIONS, RuntimeSettingsError, normalized_settings, configuration_update, validate_choices, read_only, native_permission, model_choice
+from .runtime_settings import PERMISSIONS, RuntimeSettingsError, normalized_settings, configuration_update, validate_choices, read_only, native_permission, call_choice
 from .reply_language import language_of
 from .room_prompts import (RoomPromptMixin, CONTEXT_DIRECTORY, EXTERNAL_SOURCE_INSTRUCTION, NATIVE_PROGRESS_INSTRUCTION, ROUND_HANDOFF_INSTRUCTION,
                            TASK_HANDOFF_INSTRUCTION, _BLOCK_PROTOCOL, _DIRECTED_CONTEXT_INSTRUCTION, _direct_updates, _excerpt,
@@ -8679,8 +8679,8 @@ class RoomService(RoomPromptMixin):
             # Its result could not be read as this partner's: what it left running is ended.
             raise RoomError("agent_unavailable")
         settings = job.get("runtime_settings")
-        choice = model_choice(settings["members"][partner_of(provider)]) if settings else None
-        runtime_kwargs = ({"runtime_settings": choice} if choice and choice.get("model") is not None else {})
+        choice = call_choice(settings, partner_of(provider), spec.adapter)
+        runtime_kwargs = {"runtime_settings": choice} if choice else {}
         if job["team"]["job_phase"] == "work":
             key = (job["room_id"], job["provider"], job["team"]["run_id"], job["team"]["task_id"])
             self._task_leftovers[key] = job.get("native_leftover") or {}
@@ -8913,8 +8913,8 @@ class RoomService(RoomPromptMixin):
                         # under this account would fail or cross accounts.
                         raise RoomError("partner_account_home_changed")
                     settings = job.get("runtime_settings")
-                    choice = model_choice(settings["members"][partner_of(provider)]) if settings else None
-                    runtime_kwargs = ({"runtime_settings": choice} if choice and choice.get("model") is not None else {})
+                    choice = call_choice(settings, partner_of(provider), spec.adapter)
+                    runtime_kwargs = {"runtime_settings": choice} if choice else {}
                     if runtime_kwargs and not spec.supports_runtime_settings:
                         raise RoomError("runtime_settings_unsupported")
                     prompt = self._prompt(job)

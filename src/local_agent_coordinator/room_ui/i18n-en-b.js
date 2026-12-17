@@ -57,6 +57,8 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "这份记录没有保存权限、模型或思考强度，无法确认当时的设置。": "This record did not save permissions, model, or reasoning effort, so the original settings cannot be confirmed.",
   "动手时统一权限 ": "Shared build permissions ",
   "统一权限 ": "Shared permissions ",
+  "提前压缩旧内容（省额度）": "Compact older context sooner (saves quota)",
+  "打开后，Claude Code 和 Codex 的会话到约 15 万 token 就压缩较早的内容，长任务少带旧上下文；压缩可能丢掉细节，伙伴需要时会重新读文件。默认关闭，Kimi 不受影响。": "When on, Claude Code and Codex sessions compact their earlier content at about 150k tokens, so long tasks carry less old context. Compaction can drop details, and a partner rereads files when it needs them. Off by default. Kimi is not affected.",
   "允许修改隔离副本": "Allow changes in isolated copies",
   "正在读取设置…": "Loading settings…",
   "展开后读取本地设置；模型保持工具默认，不会自行查询模型或启动任务。": "Expand to read local settings. The model stays at the tool default; this does not query models or start a task automatically.",
