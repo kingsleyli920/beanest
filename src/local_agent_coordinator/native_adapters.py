@@ -813,8 +813,9 @@ def native_command(agent, session_id=None, *, permission='read_only',
     """
     if permission not in _PERMISSIONS:
         raise ValueError('invalid native permission')
-    choice = runtime_settings or {}
-    if (not isinstance(choice, dict) or set(choice) - {'model', 'effort'}
+    choice = dict(runtime_settings) if isinstance(runtime_settings, dict) else runtime_settings or {}
+    compact_early = choice.pop('compact_early', False) if isinstance(choice, dict) else False
+    if (not isinstance(choice, dict) or set(choice) - {'model', 'effort'} or type(compact_early) is not bool
             or any(v is not None and (not isinstance(v, str) or not v or len(v) > 200
                    or any(ord(c) < 32 for c in v)) for v in choice.values())):
         raise ValueError('invalid runtime settings')
@@ -850,7 +851,7 @@ def native_command(agent, session_id=None, *, permission='read_only',
             command += ['--model', choice['model']]
         if choice.get('effort') is not None:
             command += ['-c', 'model_reasoning_effort=' + json.dumps(choice['effort'])]
-        return command + ['-']
+        return command + adapters.compact_early_flags('codex', compact_early) + ['-']
     if agent == 'claude':
         # The prompt's own copy of this rule is summarized away when a long resumed
         # session compacts; the system prompt is sent with every call. It names the
@@ -882,7 +883,7 @@ def native_command(agent, session_id=None, *, permission='read_only',
             command += ['--model', choice['model']]
         if choice.get('effort') is not None:
             command += ['--effort', choice['effort']]
-        return command
+        return command + adapters.compact_early_flags('claude', compact_early)
     raise ValueError('agent must be codex or claude')
 
 

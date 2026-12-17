@@ -3297,6 +3297,31 @@ test('runtime controls read cached options on open and query each tool only expl
   assert.equal(ui.posts().length, 2);
 });
 
+// Catches: the switch turning itself on, a tick that never reaches the request, and an untick that leaves it on.
+test('compacting earlier is off until the user ticks it, and only a ticked box is sent with the room', async () => {
+  const saved = snapshot({ agents: catalog.slice(0, 2), status: 'running' });
+  const start = async (tick) => {
+    const ui = await browser({ agents: catalog.slice(0, 2), route(request) {
+      if (request.path === '/api/runtime-options') return runtimeOptionsFixture();
+      if (request.path === '/api/rooms' && request.method === 'POST') return saved;
+    } });
+    await openRuntimeSettings(ui);
+    const box = ui.get('runtime-compact-early');
+    assert.equal(box.checked, false, 'off by default');
+    assert.match(ui.get('runtime-settings-body').textContent, /提前压缩旧内容（省额度）/);
+    assert.match(ui.get('runtime-settings-body').textContent, /默认关闭，Kimi 不受影响/);
+    tick(ui);
+    await ui.click('runtime-settings-close'); ui.type('共同完成一个虚构小任务'); await ui.submit();
+    return ui.posts().find((request) => request.path === '/api/rooms').body.runtime_settings;
+  };
+  const toggle = (ui, checked) => { const box = ui.get('runtime-compact-early'); box.checked = checked; box.fire('change'); };
+  const members = { claude: { model: null, effort: null }, codex: { model: null, effort: null } };
+  assert.deepEqual(await start((ui) => { selectRuntime(ui, 'runtime-permission', 'read_only'); }), { permission: 'read_only', members });
+  assert.deepEqual(await start((ui) => { toggle(ui, true); assert.equal(ui.get('runtime-compact-early').checked, true, 'stays ticked after the panel is drawn again'); }),
+    { permission: 'workspace_write', members, compact_early: true });
+  assert.deepEqual(await start((ui) => { selectRuntime(ui, 'runtime-permission', 'read_only'); toggle(ui, true); toggle(ui, false); }), { permission: 'read_only', members });
+});
+
 test('plan runtime keeps requested build permissions while explaining the host-enforced read-only phase', async () => {
   const saved = snapshot({ agents: catalog.slice(0, 2), status: 'running' });
   const ui = await browser({ agents: catalog.slice(0, 2), route(request) {
@@ -3402,7 +3427,7 @@ test('runtime settings use an external bounded dialog instead of expanding the c
   ui.document.root.fire('keydown', { key: 'Tab' }); assert.equal(ui.document.activeElement.id, 'runtime-permission');
   selectRuntime(ui, 'runtime-permission', 'read_only'); selectRuntime(ui, 'runtime-model-claude', 'opus'); selectRuntime(ui, 'runtime-effort-claude', 'high');
   ui.get('runtime-settings-close').focus(); ui.document.root.fire('keydown', { key: 'Tab', shiftKey: true });
-  assert.equal(ui.document.activeElement.id, 'runtime-permission', 'the task permission dialog does not tab into hidden partner cards');
+  assert.equal(ui.document.activeElement.id, 'runtime-compact-early', 'the task permission dialog ends at its own last control and does not tab into hidden partner cards');
   ui.document.root.fire('keydown', { key: 'Tab' }); assert.equal(ui.document.activeElement, ui.get('runtime-settings-close'));
   dialog.fire('pointerdown', { target: ui.get('runtime-settings-body') }); assert.equal(dialog.hidden, false, 'clicking inside does not dismiss');
   ui.document.root.fire('keydown', { key: 'Escape' });

@@ -458,11 +458,35 @@ def doctor() -> dict:
     return result
 
 
+# Where a session compacts when the room's "compact earlier" switch is on. Both
+# tools otherwise wait for a window tuned to the model, several times this, and
+# every model request of a long call carries what has piled up until then.
+# Claude Code accepts no window under 100000 (`claude --help`, --autocompact).
+COMPACT_EARLY_TOKENS = 150000
+
+
+def compact_early_flags(agent: str, chosen: bool) -> list[str]:
+    """The tool's own flag for an earlier auto-compact; nothing unless the user turned the switch on.
+
+    Codex: config key model_auto_compact_token_limit (codex-rs config_toml.rs),
+    seen compacting at the given count on codex-cli 0.177.4. Claude Code:
+    --autocompact <tokens>, in `claude --help` of 2.1.351.
+    """
+    if not chosen:
+        return []
+    if agent == 'codex':
+        return ['-c', f'model_auto_compact_token_limit={COMPACT_EARLY_TOKENS}']
+    if agent == 'claude':
+        return ['--autocompact', str(COMPACT_EARLY_TOKENS)]
+    return []
+
+
 def _command(agent: str, session_id: str | None, *, schema_json: str | None = None,
              schema_path: str | None = None, runtime_settings: dict | None = None) -> list[str]:
-    choice = runtime_settings or {}
-    if (set(choice) - {'model', 'effort'} or any(value is not None and not isinstance(value, str)
-                                               for value in choice.values())):
+    choice = dict(runtime_settings or {})
+    compact_early = choice.pop('compact_early', False)
+    if (set(choice) - {'model', 'effort'} or type(compact_early) is not bool
+            or any(value is not None and not isinstance(value, str) for value in choice.values())):
         raise ValueError('invalid runtime settings')
     if session_id is not None:
         # Never allow implicit last-session selection or names that resolve to
@@ -491,7 +515,7 @@ def _command(agent: str, session_id: str | None, *, schema_json: str | None = No
             command += ['--model', choice['model']]
         if choice.get('effort') is not None:
             command += ['-c', 'model_reasoning_effort=' + json.dumps(choice['effort'])]
-        return command + ['-']
+        return command + compact_early_flags('codex', compact_early) + ['-']
     if agent == 'claude':
         command = [find_claude(), '--safe-mode', '--restricted', '--tools', '',
                    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
@@ -507,7 +531,7 @@ def _command(agent: str, session_id: str | None, *, schema_json: str | None = No
             command += ['--model', choice['model']]
         if choice.get('effort') is not None:
             command += ['--effort', choice['effort']]
-        return command
+        return command + compact_early_flags('claude', compact_early)
     raise ValueError('agent must be codex or claude')
 
 
