@@ -929,6 +929,8 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 .activity-state { margin-left: auto; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .activity-working { border-color: var(--line-strong); background: var(--hover); box-shadow: inset 3px 0 var(--muted); }
 .activity-working .activity-state { color: var(--go); font-weight: 650; }
+.activity-working.activity-stalled { border-color: var(--ask-line); }
+.activity-working.activity-stalled .activity-state { color: var(--ask); }
 .activity-queued, .activity-waiting_peer { background: var(--hover); }
 .activity-needs_user, .activity-unknown, .activity-failed { border-color: var(--ask-line); background: var(--hover); }
 .activity-task { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; margin: 7px 0 4px; color: var(--ink2); font-size: 11px; line-height: 1.55; }
