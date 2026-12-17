@@ -218,7 +218,8 @@ class WorkloadService(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(self.slow_codex_plan)
             result = await invoke(agent, prompt, cwd, session_id=session_id, **options)
             if phase == "work":
-                await self.planning_over()
+                # By the class, not by self: test_roles borrows this set-up for a test case of its own.
+                await WorkloadService.planning_over(self)
             tokens = self.review_tokens if phase == "review" else 0
             # Codex reports a running total per session (a partner's session ends with each finished task);
             # the others report each call.
