@@ -2447,6 +2447,12 @@ class RoomService(RoomPromptMixin):
             # Whatever refused the usual way on: an idle stopped room can always
             # abandon its ended calls and start again with the facts.
             action, reason = "recover-native", None
+        project = snapshot.get("project") or {}
+        if (action != "message" and reason != "room_archived" and snapshot["room"]["mode"] == "native_project"
+                and project.get("available") is not True):
+            # Every way on starts from the shared copy. While it cannot be read (moved, removed, permissions
+            # changed) none can start; the page says which, and what the user writes is kept for when it is back.
+            reason = project.get("error") or "project_unavailable"
         return {"can_send": reason is None, "reason": reason, "binding": binding, "action": action}
 
     def _generic_restart_available(self, snapshot):
@@ -2899,6 +2905,11 @@ class RoomService(RoomPromptMixin):
             if self._continuation_seen(room_id, "recover-native", request_id, parameters, _request_identity):
                 return self._snapshot(room_id)
             snapshot = self._snapshot(room_id)
+            project = snapshot.get("project") or {}
+            if snapshot["room"]["mode"] == "native_project" and project.get("available") is not True:
+                # The shared copy cannot be read (moved, removed, or its permissions changed): nothing can be
+                # compared with it, so say which, instead of failing on the file list that is not there.
+                raise RoomError(project.get("error") or "project_unavailable")
             current = self._expected_run(snapshot, run_id, revision, digest)
             directed_followup = (user_message is not None and _message_target not in {"all", "both"}
                 and snapshot["team"]["phase"] in {"stopped", "unknown", "interrupted"})
