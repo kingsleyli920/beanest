@@ -2297,10 +2297,15 @@ class RoomStore:
         cleanup = {row[0]: row[1] for row in db.execute("SELECT json_extract(value_json,'$.job_id'), "
             "json_extract(value_json,'$.cleanup_confirmed') FROM events WHERE room_id=? "
             "AND json_extract(value_json,'$.kind')='job_cleanup' ORDER BY seq", (room["id"],))}
-        if any(cleanup.get(job_id) != 1 for job_id in claimed):
+        # A call the user's continue gave up on (native_unconfirmed_calls_abandoned) is settled: new calls
+        # start after it whatever the settings are, so it no longer holds changed settings back. Without
+        # this, continuing such a room with any changed setting was refused as a whole.
+        given_up = {row[0] for row in db.execute("SELECT gone.value FROM events a, json_each(a.value_json,'$.job_ids') gone "
+            "WHERE a.room_id=? AND json_extract(a.value_json,'$.kind')='native_unconfirmed_calls_abandoned'", (room["id"],))}
+        if any(cleanup.get(job_id) != 1 for job_id in claimed - given_up):
             return "team_cleanup_unconfirmed"
-        if db.execute("SELECT 1 FROM native_executions WHERE room_id=? "
-                      "AND json_extract(metadata_json,'$.cleanup_confirmed') IS NOT 1 LIMIT 1", (room["id"],)).fetchone():
+        if any(row[0] not in given_up for row in db.execute("SELECT job_id FROM native_executions WHERE room_id=? "
+                "AND json_extract(metadata_json,'$.cleanup_confirmed') IS NOT 1", (room["id"],))):
             return "team_cleanup_unconfirmed"
         if room["lifecycle_state"] != "active":
             return "room_archived"
