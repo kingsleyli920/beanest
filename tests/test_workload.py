@@ -1,4 +1,5 @@
 """Account shares and the per-round ledger. Fictional projects and partner mixes; only the native transport is synthetic."""
+import asyncio
 import json
 import tempfile
 import unittest
@@ -206,13 +207,19 @@ class WorkloadService(unittest.IsolatedAsyncioTestCase):
         self.task_ids = ["T1", "T2", "T3", "T4"]
         self.profiles = {}
         self.review_tokens = 1000
+        self.slow_codex_plan = 0
         self.totals = {}
         self.service.store.account_workloads = lambda: self.profiles
         native.planned_owners(self.service)
         invoke = self.service.native_invoke
         async def with_usage(agent, prompt, cwd, session_id=None, **options):
-            result = await invoke(agent, prompt, cwd, session_id=session_id, **options)
             phase = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])["job"]["job_phase"]
+            if agent == "codex" and phase in {"plan", "coordinate"}:
+                await asyncio.sleep(self.slow_codex_plan)
+            result = await invoke(agent, prompt, cwd, session_id=session_id, **options)
+            if phase == "work":
+                # By the class, not by self: test_roles borrows this set-up for a test case of its own.
+                await WorkloadService.planning_over(self)
             tokens = self.review_tokens if phase == "review" else 0
             # Codex reports a running total per session (a partner's session ends with each finished task);
             # the others report each call.
@@ -221,6 +228,22 @@ class WorkloadService(unittest.IsolatedAsyncioTestCase):
             result["usage"] = {"input_tokens": self.totals[session] if agent == "codex" else tokens, "cached_input_tokens": 0, "output_tokens": 0}
             return result
         self.service.native_invoke = with_usage
+
+    async def planning_over(self):
+        """Hold a finished work call until every partner's planning call has been recorded.
+
+        A review goes to a partner that is free. Work starts as soon as the plan's author is done, so on
+        a slow machine the first task could be finished while another partner's planning call was still
+        running, and its review went to whoever was free: the reviewers these tests expect then depended
+        on which call happened to return first."""
+        for _ in range(2000):
+            with self.service.store._connection() as db:
+                planning = db.execute("SELECT count(*) FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.status IN "
+                                      "('queued','working') AND t.phase IN ('plan','coordinate')").fetchone()[0]
+            if not planning:
+                return
+            await asyncio.sleep(0.01)
+        self.fail("planning calls never finished")
 
     def handler(self, agent, context, cwd):
         phase, board, task = context["job"]["job_phase"], context["team"], context["task"]
@@ -274,6 +297,14 @@ class WorkloadService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((accounts["codex"]["points"], accounts["third"]["points"]), (3000, 1000))
         self.assertEqual((accounts["codex"]["actual_percent"], accounts["third"]["actual_percent"]), (75, 25))
         self.assertEqual(accounts["codex"]["target_percent"], 50)
+
+    async def test_reviews_follow_the_account_shares_when_a_planning_call_returns_late(self):
+        # Catches these tests depending on which call returns first: with Codex still planning when the
+        # first task was finished, its review went to the partner that was free (seen in CI on a slow run).
+        self.profiles = {"claude": ("claude", "normal"), "codex": ("codex", "high"), "third": ("third", "low")}
+        self.slow_codex_plan = 0.5
+        state = await self.finished()
+        self.assertEqual(self.reviewers(state), ["codex", "third", "codex", "codex"])
 
     async def test_planners_are_told_related_work_is_not_a_dependency(self):
         # Catches planners being left to chain tasks that partners could do at the same time.
