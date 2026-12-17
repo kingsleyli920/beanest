@@ -1879,6 +1879,15 @@ html[lang="en"] .task-partner-panel .runtime-partner > label, html[lang="en"] .t
 .task-partner-panel .runtime-partner { padding: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; }
 .task-partner-panel .runtime-partner-heading { justify-content: flex-end; margin: 6px 0 2px; }
 .task-partner-panel .runtime-partner-heading > .avatar, .task-partner-panel .runtime-partner-heading > strong { display: none; }
+/* The quota-saving preset under the partner rows: one tick per partner, then 应用. */
+.quota-preset { margin-top: 8px; font-size: 12px; }
+.quota-preset[hidden] { display: none; }
+.quota-preset > summary { width: fit-content; color: var(--ink2); }
+.quota-preset .detail-caption { margin: 6px 0 0; }
+.quota-preset-leads { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 8px 0 0; padding: 0; border: 0; color: var(--ink2); }
+.quota-preset-leads legend { padding: 0; margin-bottom: 4px; color: var(--muted); }
+.quota-preset-leads label { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.quota-preset-leads input[type="checkbox"] { flex: none; width: auto; margin: 0; }
 @media (max-width: 560px) {
   .task-partner-line { flex-wrap: wrap; }
   .task-partner-name { max-width: calc(100% - 100px); }

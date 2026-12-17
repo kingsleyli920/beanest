@@ -329,7 +329,7 @@ const state = {
   beanStyleOptions: beanStyles, selectedBeanStyle: 'sprout', beanStyleChosen: false,
   pendingPartner: null, pendingPartnerScopeChanged: false,
   partnerSaveUncertain: false, partnerVerifying: false, projectChoosing: false,
-  contextMenu: null, usagePopover: null, usageButtons: new Map(), partnerControls: new Map(), activityNodes: new Map(), taskOptions: null, taskPartnerExpanded: null, handoffHistory: null,
+  contextMenu: null, usagePopover: null, usageButtons: new Map(), partnerControls: new Map(), activityNodes: new Map(), taskOptions: null, taskPartnerExpanded: null, quotaPreset: null, handoffHistory: null,
   lifecycleViews: { projects: 'active', partners: 'active', rooms: 'active' }, lifecycleConfirm: null, roomLifecycleSupported: false, roomNativeSessionCleanupSupported: false, messageReceiptsSupported: false, projectDeletionSupported: false, partnerLifecycleSupported: false, partnerOperations: new Map(), partnerIntentEpoch: 0, partnerRequestGeneration: 0, partnerAppliedGeneration: 0, partnerOperationSequence: 0, partnerResponseContexts: new WeakMap(), partnerOperationChecks: new Set(), messageReceiptChecks: new Set(), projectDeletions: new Map(), lifecycleOperations: new Map(), lifecyclePolling: false, roomControlRequests: new Map(), stopRequests: new Set(), sidelinedRequests: new Map(), deletedRooms: new Set(),
   availabilityTimer: null, availabilityRefreshing: false, availabilityLastStarted: null, availabilityError: '', availabilityRecheck: null, taskWithdraw: null, taskWithdrawalSupported: false,
   accountRefreshId: null, accountTimer: null, accountPanels: new Map(), accountAuto: new Map(), accountRefreshTimes: new Map(), accountRefreshErrors: new Map(),
@@ -2709,14 +2709,19 @@ function applyNativePermissionDefault() {
 function hasRoleChoices(settings) {
   return Object.values(copyRuntimeSettings(settings).members).some((choice) => choice.role || choice.workload);
 }
-function setMemberChoice(id, patch) {
+// One draft change for one partner or several (the quota-saving preset), stored and sent like any other choice.
+function setMemberChoices(patches) {
   const next = copyRuntimeSettings(state.runtimeSettings);
-  const merged = { model: null, effort: null, ...next.members[id], ...patch };
-  if (!merged.role) delete merged.role;
-  if (!merged.workload) delete merged.workload;
-  next.members[id] = merged; state.runtimeSettings = next; state.runtimeDraftDirty = true; state.runtimeDraftToken = crypto.randomUUID();
+  for (const [id, patch] of Object.entries(patches)) {
+    const merged = { model: null, effort: null, ...next.members[id], ...patch };
+    if (!merged.role) delete merged.role;
+    if (!merged.workload) delete merged.workload;
+    next.members[id] = merged;
+  }
+  state.runtimeSettings = next; state.runtimeDraftDirty = true; state.runtimeDraftToken = crypto.randomUUID();
   saveDraft(); renderRuntimeSettings(); renderControls();
 }
+function setMemberChoice(id, patch) { setMemberChoices({ [id]: patch }); }
 function runtimePayload() {
   // Roles and workload apply in every room, so choosing them sends settings even before model options are read.
   if (state.runtimeOptions?.scope !== 'coordinator_owned_only' && !state.snapshot?.current_run?.runtime_settings && !state.snapshot?.room?.runtime_settings && !naturalRuntimeConfiguration()
@@ -2815,7 +2820,7 @@ function policySubmissionError() {
 function contextWorkMode() { return state.snapshot?.current_run?.work_mode || state.snapshot?.room?.work_mode; }
 function closeTaskOptions({ restoreFocus = true } = {}) {
   if (!state.taskOptions) return;
-  const { trigger } = state.taskOptions; state.taskOptions = null; state.taskPartnerExpanded = null;
+  const { trigger } = state.taskOptions; state.taskOptions = null; state.taskPartnerExpanded = null; state.quotaPreset = null;
   $('task-options-popover').hidden = true; trigger.setAttribute('aria-expanded', 'false');
   syncModalInert(); renderRuntimeSettings();
   if (restoreFocus && trigger.isConnected !== false && !trigger.hidden) trigger.focus({ preventScroll: true });
@@ -2974,6 +2979,78 @@ function renderTaskPartnerRows() {
   });
   if (rows.length !== container.children.length || rows.some((row, index) => container.children[index] !== row)) container.replaceChildren(...rows);
   container.hidden = !rows.length;
+  renderQuotaPreset(context);
+}
+// The quota-saving preset: ticked partners only plan and review, the others take the implementation tasks.
+// It only fills in each partner's role above, through the same draft as choosing roles one by one.
+const quotaPresetRoleId = 'custom:plan-review';
+const workloadRank = { low: 0, normal: 1, high: 2 };
+function quotaPresetRole() {
+  // A copy the user saved and reworded keeps its words; the steps it takes part in stay the preset's.
+  const saved = savedCustomRoles().find((role) => role.id === quotaPresetRoleId);
+  return { id: quotaPresetRoleId, name: saved?.name || t("规划和审查"),
+    duty: saved ? saved.duty : t("写计划、审查别人交付的改动、做阶段检查，不领实现任务。"), abilities: ['plan', 'review', 'checkpoint'] };
+}
+function accountWorkloadLevel(id) {
+  const level = state.partners.find((partner) => partner.id === id)?.workload_level;
+  return workloadLevels.includes(level) ? level : 'normal';
+}
+// Who is ticked before the user ticks anyone: the partners that already have the preset's role, otherwise those whose
+// account the user set to a lower workload (账号与额度) than the highest among the chosen. Equal levels tick nobody.
+function quotaPresetSuggestion(ids, choices) {
+  const current = ids.filter((id) => choices.members[id]?.role?.id === quotaPresetRoleId);
+  if (current.length) return { leads: current, from: 'roles' };
+  const ranks = ids.map((id) => workloadRank[accountWorkloadLevel(id)]); const top = Math.max(...ranks);
+  const leads = ids.filter((_, index) => ranks[index] < top);
+  return { leads, from: leads.length ? 'workload' : null };
+}
+function renderQuotaPreset(context) {
+  const holder = $('quota-preset'); const container = $('task-partner-settings');
+  const siblings = container.parentNode ? [...container.parentNode.children] : [];
+  if (container.parentNode && siblings[siblings.indexOf(container) + 1] !== holder) container.after(holder);
+  // A partner kept for viewing only cannot be given a role, so the preset leaves it out.
+  const ids = context.unrecorded ? [] : state.participantIds.filter((id) => !runtimePartnerReadOnly(id));
+  holder.hidden = ids.length < 2;
+  const suggestion = quotaPresetSuggestion(ids, context.choices);
+  const leads = state.quotaPreset?.leads ? state.quotaPreset.leads.filter((id) => ids.includes(id)) : suggestion.leads;
+  const applied = state.quotaPreset?.applied === true;
+  const disabled = !!context.locked;
+  const body = $('quota-preset-body');
+  const fingerprint = JSON.stringify([window.BeanestI18n.getLocale(), ids, ids.map((id) => displayName(id)), leads, suggestion.from, !!state.quotaPreset?.leads, applied, disabled]);
+  if (body.dataset.fingerprint === fingerprint) return;
+  const focusedId = nodeContains(body, document.activeElement) ? document.activeElement.id : '';
+  body.dataset.fingerprint = fingerprint;
+  const group = element('fieldset', '', 'quota-preset-leads'); group.append(element('legend', t("只做规划和审查：")));
+  for (const id of ids) {
+    const label = element('label', ''); const box = element('input'); box.type = 'checkbox'; box.id = `quota-preset-lead-${id}`;
+    box.checked = leads.includes(id); box.disabled = disabled;
+    box.addEventListener('change', () => {
+      if (box.disabled) return;
+      state.quotaPreset = { leads: ids.filter((entry) => entry === id ? box.checked : leads.includes(entry)), applied: false };
+      renderQuotaPreset(runtimeContext());
+    });
+    label.append(box, element('span', displayName(id))); group.append(label);
+  }
+  const hint = !leads.length ? t("勾上额度紧、想省着用的伙伴。") : leads.length === ids.length ? t("至少留一个伙伴领实现任务。")
+    : !state.quotaPreset?.leads && suggestion.from === 'workload' ? t("按“账号与额度”里设的工作量，先勾上了档位较低的伙伴。") : '';
+  const actions = element('div', '', 'role-actions');
+  const apply = element('button', t("应用"), 'primary-button'); apply.type = 'button'; apply.id = 'quota-preset-apply';
+  apply.disabled = disabled || !leads.length || leads.length === ids.length;
+  apply.addEventListener('click', () => { if (!apply.disabled) applyQuotaPreset(ids, leads); });
+  actions.append(apply);
+  const status = element('p', applied ? t("已填好各伙伴的角色，随下一条消息生效。") : '', 'detail-caption'); status.id = 'quota-preset-status';
+  status.setAttribute('role', 'status'); status.hidden = !applied;
+  body.replaceChildren(element('p', t("勾上的伙伴只做规划和审查，动手的任务交给没勾的伙伴。这只是替你填好各伙伴的角色，之后仍能逐个改。"), 'detail-caption'),
+    group, ...(hint ? [element('p', hint, 'detail-caption')] : []), actions, status);
+  if (focusedId) $(focusedId)?.focus({ preventScroll: true });
+}
+function applyQuotaPreset(ids, leads) {
+  const role = quotaPresetRole();
+  // Saved like a role the user writes in 新建角色, so every partner's role list offers it afterwards.
+  const roles = savedCustomRoles(); const index = roles.findIndex((entry) => entry.id === role.id);
+  if (index >= 0) roles[index] = role; else roles.push(role);
+  saveCustomRoles(roles); state.roleEditor = null; state.quotaPreset = { leads: null, applied: true };
+  setMemberChoices(Object.fromEntries(ids.map((id) => [id, { role: leads.includes(id) ? role : { id: 'builder' } }])));
 }
 function toggleTaskPartner(id) {
   state.taskPartnerExpanded = state.taskPartnerExpanded === id ? null : id;

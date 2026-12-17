@@ -4046,6 +4046,147 @@ test('任务选项 keeps a fixed round and a handed-over partner read-only, as t
   assert.equal(handed.get('runtime-role-codex').disabled, false, 'the partner taking over can still be set');
 });
 
+// The role the quota-saving preset gives the partners the user ticks, as the page sends it in Chinese.
+const quotaPresetLead = { id: 'custom:plan-review', name: '规划和审查', duty: '写计划、审查别人交付的改动、做阶段检查，不领实现任务。', abilities: ['plan', 'review', 'checkpoint'] };
+function tickQuotaPreset(ui, id, checked) { const box = ui.get(`quota-preset-lead-${id}`); box.checked = checked; box.fire('change'); }
+
+test('the quota-saving preset changes nothing until 应用, ticks the lower-workload accounts first, and sends its roles like hand-picked ones', async () => {
+  // Catches: the preset filling in roles before the user applies it, ticking anyone but the accounts the user set lower,
+  // its roles never reaching the new task, or a partner it set no longer changeable by hand.
+  const saved = snapshot({ agents: catalog, status: 'running' });
+  const partners = [{ ...catalog[0], adapter: 'claude', enabled: true, selectable: true, workload_level: 'low' },
+    { ...catalog[1], adapter: 'codex', enabled: true, selectable: true, workload_level: 'normal' },
+    { ...catalog[2], enabled: true, selectable: true, workload_level: 'high' }];
+  const open = async () => {
+    const ui = await browser({ agents: catalog, partners, route(request) {
+      if (request.path === '/api/runtime-options') return runtimeOptionsFixture();
+      if (request.path === '/api/rooms' && request.method === 'POST') return saved;
+    } });
+    await ui.invite('test_peer'); return ui;
+  };
+  const send = async (ui) => {
+    await ui.click('task-options-close'); ui.type('分工完成一个虚构小任务'); await ui.submit();
+    return ui.posts().find((request) => request.path === '/api/rooms').body.runtime_settings;
+  };
+  const untouched = await open();
+  await untouched.click('task-options-partners');
+  const plain = await send(untouched);
+  assert.equal(plain, undefined, 'a task nobody set anything for sends no settings');
+
+  const ticked = await open();
+  await ticked.click('task-options-partners');
+  assert.equal(ticked.get('quota-preset').hidden, false);
+  assert.equal(ticked.get('quota-preset-summary').textContent, '省额度分配');
+  assert.deepEqual(['claude', 'codex', 'test_peer'].map((id) => ticked.get(`quota-preset-lead-${id}`).checked), [true, true, false],
+    'the two accounts set lower than the highest are ticked first');
+  assert.match(ticked.get('quota-preset-body').textContent, /按“账号与额度”里设的工作量，先勾上了档位较低的伙伴。/);
+  tickQuotaPreset(ticked, 'codex', false); tickQuotaPreset(ticked, 'test_peer', true);
+  assert.equal(ticked.get('task-partner-summary-claude').textContent, '默认模型 · 默认强度 · 全能', 'ticking alone sets nothing');
+  assert.deepEqual(await send(ticked), plain, 'a task sent without 应用 carries exactly what an untouched one does');
+
+  const ui = await open();
+  await ui.click('task-options-partners');
+  await ui.click('quota-preset-apply');
+  assert.equal(ui.get('task-partner-summary-claude').textContent, '默认模型 · 默认强度 · 规划和审查');
+  assert.equal(ui.get('task-partner-summary-codex').textContent, '默认模型 · 默认强度 · 规划和审查');
+  assert.equal(ui.get('task-partner-summary-test_peer').textContent, '默认模型 · 默认强度 · 开发');
+  assert.equal(ui.get('quota-preset-status').textContent, '已填好各伙伴的角色，随下一条消息生效。');
+  assert.equal(ui.posts().some((request) => request.path === '/api/rooms'), false, 'applying sends nothing by itself');
+  assert.deepEqual(await send(ui), { permission: 'workspace_write', members: {
+    claude: { model: null, effort: null, role: quotaPresetLead },
+    codex: { model: null, effort: null, role: quotaPresetLead },
+    test_peer: { model: null, effort: null, role: { id: 'builder' } },
+  } });
+
+  const changed = await open();
+  await changed.click('task-options-partners'); await changed.click('quota-preset-apply');
+  await changed.click('task-partner-toggle-test_peer');
+  assert.ok(changed.get('runtime-role-test_peer').children.some((node) => node.value === 'custom:plan-review' && node.textContent === '规划和审查'),
+    'the preset\'s role is offered by hand like a saved role');
+  await changed.click('task-partner-toggle-codex');
+  assert.equal(changed.get('runtime-role-codex').value, 'custom:plan-review');
+  selectRuntime(changed, 'runtime-role-codex', 'all');
+  assert.deepEqual(['claude', 'codex', 'test_peer'].map((id) => changed.get(`quota-preset-lead-${id}`).checked), [true, false, false],
+    'the ticks follow the roles as they now are');
+  assert.deepEqual((await send(changed)).members, {
+    claude: { model: null, effort: null, role: quotaPresetLead },
+    codex: { model: null, effort: null },
+    test_peer: { model: null, effort: null, role: { id: 'builder' } },
+  });
+});
+
+test('the quota-saving preset ticks nobody without a workload difference, keeps someone on each side, keeps a reworded role\'s words, and reads in English', async () => {
+  // Catches: the preset deciding who is expensive when the user set nothing, applying with nobody or everybody left to build,
+  // showing for a single partner, overwriting the user's own wording of its role, or Chinese left in the English page.
+  const options = (request) => { if (request.path === '/api/runtime-options') return runtimeOptionsFixture(); };
+  const ui = await browser({ agents: catalog.slice(0, 2), route: options });
+  await ui.click('task-options-partners');
+  assert.deepEqual([ui.get('quota-preset-lead-claude').checked, ui.get('quota-preset-lead-codex').checked], [false, false]);
+  assert.match(ui.get('quota-preset-body').textContent, /勾上额度紧、想省着用的伙伴。/);
+  assert.equal(ui.get('quota-preset-apply').disabled, true);
+  tickQuotaPreset(ui, 'claude', true); tickQuotaPreset(ui, 'codex', true);
+  assert.match(ui.get('quota-preset-body').textContent, /至少留一个伙伴领实现任务。/);
+  assert.equal(ui.get('quota-preset-apply').disabled, true);
+  tickQuotaPreset(ui, 'codex', false);
+  assert.equal(ui.get('quota-preset-apply').disabled, false);
+  assert.doesNotMatch(ui.get('quota-preset-body').textContent, /至少留一个|勾上额度紧|档位较低/);
+
+  const single = await browser({ agents: catalog.slice(0, 1), route: options });
+  await single.click('task-options-partners');
+  assert.equal(single.get('quota-preset').hidden, true, 'one partner has nobody to split with');
+
+  const reworded = { id: 'custom:plan-review', name: '把关', duty: '用中文写计划', abilities: ['plan'] };
+  const saved = snapshot({ agents: catalog.slice(0, 2), status: 'running' });
+  const kept = await browser({ agents: catalog.slice(0, 2), languageStorage: new Map([['beanest.customRoles', JSON.stringify([reworded])]]), route(request) {
+    if (request.path === '/api/rooms' && request.method === 'POST') return saved; return options(request);
+  } });
+  await kept.click('task-options-partners'); tickQuotaPreset(kept, 'codex', true); await kept.click('quota-preset-apply');
+  await kept.click('task-options-close'); kept.type('分工完成一个虚构小任务'); await kept.submit();
+  assert.deepEqual(kept.posts().find((request) => request.path === '/api/rooms').body.runtime_settings.members.codex.role,
+    { id: 'custom:plan-review', name: '把关', duty: '用中文写计划', abilities: ['plan', 'review', 'checkpoint'] },
+    'the user\'s words stay; what the role takes part in is the preset\'s');
+
+  const english = await browser({ language: 'en', agents: catalog.slice(0, 2), route: options });
+  await english.click('task-options-partners');
+  assert.equal(english.get('quota-preset-summary').textContent, 'Quota-saving split');
+  assert.match(english.get('quota-preset-body').textContent, /^Ticked partners only plan and review; the hands-on tasks go to the partners left unticked\./);
+  assert.match(english.get('quota-preset-body').textContent, /Only plan and review:.*Tick the partners whose quota is tight\./);
+  tickQuotaPreset(english, 'claude', true); await english.click('quota-preset-apply');
+  assert.equal(english.get('quota-preset-apply').textContent, 'Apply');
+  assert.equal(english.get('task-partner-summary-claude').textContent, 'Default model · Default effort · Plan and review');
+  assert.equal(english.get('task-partner-summary-codex').textContent, 'Default model · Default effort · Builder');
+  assert.equal(english.get('quota-preset-status').textContent, 'Each partner\'s role is filled in and takes effect with your next message.');
+});
+
+test('on a running task the preset goes out with the next message, and a fixed round or a retired partner is left as it is', async () => {
+  // Catches: the preset sending a request by itself, never reaching a running task, or changing a round that is fixed or a partner kept for viewing.
+  const saved = withRuntimeConfiguration(withNaturalContinuation(objectiveSnapshot({ status: 'running' })));
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, naturalContinuationSupport: true, naturalRuntimeSupport: true, route(request) {
+    if (request.path === '/api/runtime-options') return runtimeOptionsFixture();
+    if (request.path.endsWith('/messages')) return saved;
+  } });
+  await ui.click('task-options-partners');
+  tickQuotaPreset(ui, 'claude', true); await ui.click('quota-preset-apply');
+  await ui.click('task-options-close'); assert.equal(ui.posts().length, 0);
+  ui.type('按新的分工接着做'); await ui.submit();
+  const members = ui.posts()[0].body.runtime_settings.members;
+  assert.deepEqual([members.claude.role, members.codex.role], [quotaPresetLead, { id: 'builder' }]);
+
+  const fixed = activeActivitySnapshot(); fixed.current_run.runtime_settings = { permission: 'workspace_write', effective_permission: 'workspace_write',
+    members: { claude: { model: null, effort: null }, codex: { model: null, effort: null } } };
+  const locked = await browser({ rooms: [fixed.room], saved: fixed, route(request) { if (request.path === '/api/runtime-options') return runtimeOptionsFixture(); } });
+  await locked.click('task-options-partners');
+  for (const id of ['quota-preset-lead-claude', 'quota-preset-lead-codex', 'quota-preset-apply']) assert.equal(locked.get(id).disabled, true, id);
+
+  const retired = withRuntimeConfiguration(withNaturalContinuation(objectiveSnapshot({ status: 'running' }))); retired.team.phase = 'working';
+  Object.assign(retired.members[0], { configuration_dispatchable: false, configuration_dispatch_reason: 'partner_removed', configuration_handoff_completed: true, configuration_handoff_state: 'done' });
+  Object.assign(retired.members[1], { configuration_dispatchable: true, configuration_dispatch_reason: null });
+  const handed = await browser({ rooms: [retired.room], saved: retired, partnerLifecycleSupport: true, naturalRuntimeSupport: true, naturalContinuationSupport: true, executionPolicySupport: true,
+    route(request) { if (request.path === '/api/runtime-options' || request.path.endsWith('/runtime/refresh')) return runtimeOptionsFixture(); } });
+  await handed.click('task-options-partners');
+  assert.equal(handed.get('quota-preset').hidden, true, 'with the other partner kept for viewing only, there is nobody to split with');
+});
+
 test('the partner card on the right only reports model, effort and role and opens no settings', async () => {
   // Catches a settings button (model or appearance) coming back onto the monitoring card.
   const saved = snapshot({ agents: catalog.slice(0, 2), events: [message(1, 'claude', '我来写计划。')] });
