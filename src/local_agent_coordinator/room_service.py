@@ -758,6 +758,8 @@ class RoomService(RoomPromptMixin):
             self.store.close()
             raise
         self._workers: dict[tuple[str, str], asyncio.Task] = {}
+        # The job each worker claimed last, as (room_id, job_id); see _worker_done.
+        self._held_jobs: dict[asyncio.Task, tuple[str, str]] = {}
         self._closed = False
         self._background_error = None
         self._limit_probe = None
@@ -7211,10 +7213,24 @@ class RoomService(RoomPromptMixin):
                                final_status="unknown")
 
     def _worker_done(self, task):
+        held = self._held_jobs.pop(task, None)
         if not task.cancelled():
             error = task.exception()
             if error is not None:
                 self._background_error = error.code if isinstance(error, RoomError) else "worker_failed"
+                if held is not None and not self._closed:
+                    self._settle_abandoned_job(*held)
+
+    def _settle_abandoned_job(self, room_id, job_id):
+        """A worker that ended on an error of its own left the call it claimed recorded as
+        working, though nothing follows that call any more. Every view reads that record,
+        so the room would say a partner works until the next restart. What the call did
+        is not known: it is settled as such, like any call whose outcome nobody saw.
+        A job the worker had already settled is left as it is (finish_job ignores it)."""
+        try:
+            self.store.finish_job(job_id, error="invoke_failed", uncertain=True)
+        except Exception:
+            pass
 
     def _review_comparison(self, project, snapshot, job, inspected):
         """Supply recorded pre-change contents without duplicating every snapshot."""
@@ -8882,6 +8898,7 @@ class RoomService(RoomPromptMixin):
                 if job is None:
                     self._maybe_execute(room_id)
                     return
+                self._held_jobs[asyncio.current_task()] = (room_id, job["id"])
                 if job.get("mode") == "native_project":
                     job["partner_handoff_inspection"] = self.store.partner_inspection(job["id"])
             else:
@@ -8890,6 +8907,7 @@ class RoomService(RoomPromptMixin):
                 home = self._partner_home(provider)
                 endpoint = self._partner_endpoint(provider)
                 job = record["job"]
+                self._held_jobs[asyncio.current_task()] = (room_id, job["id"])
             invoked = False
             cleanup_confirmed = True
             retire_reason = None
@@ -9235,6 +9253,8 @@ class RoomService(RoomPromptMixin):
                             "never_started": True, "tool_calls": 0, "tool_results": 0,
                             "side_effects_possible": False, "cleanup_confirmed": True}, "not_started")
                     self.store.record_job_cleanup(job["id"], confirmed=cleanup_confirmed)
+            # The call was settled above; from here an error is the room's, not this call's.
+            self._held_jobs.pop(asyncio.current_task(), None)
             if retire_reason:
                 self._retire_quota(room_id, provider, retire_reason)
             await self._refresh_active_quota_members(room_id)

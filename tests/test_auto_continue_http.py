@@ -155,6 +155,12 @@ class AutoContinueHTTPTests(unittest.TestCase):
         self.assertEqual(sum(event['kind'] == 'unfinished_work_resumed' for event in later['events']), 2)
         self.assertEqual(fixture.progress_replies, 4)
         self.assertFalse(any(job['status'] in {'queued', 'working'} for job in later['jobs']))
+        # Catches too: the partner's own "still going in the background" (state "working") being
+        # shown as its task or itself at work, when no call of the host's runs for either.
+        self.assertEqual([(task['id'], task['status'], task['blocked_reason']) for task in later['team']['tasks']],
+                         [('T1', 'blocked', 'team_result_missing'), ('T2', 'assigned', None)])
+        self.assertEqual({member['id']: member['status'] for member in later['members']}, {'claude': 'idle', 'kimi': 'idle'})
+        self.assertEqual((later['room']['status'], later['room']['work_activity']['state']), ('needs_user', 'idle'))
 
     def test_cleanup_recorded_too_early_at_shutdown_is_confirmed_from_the_calls_own_receipt(self):
         # Catches: quitting the app mid-call recorded cleanup as unconfirmed

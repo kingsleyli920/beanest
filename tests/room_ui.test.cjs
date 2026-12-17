@@ -4046,6 +4046,147 @@ test('任务选项 keeps a fixed round and a handed-over partner read-only, as t
   assert.equal(handed.get('runtime-role-codex').disabled, false, 'the partner taking over can still be set');
 });
 
+// The role the quota-saving preset gives the partners the user ticks, as the page sends it in Chinese.
+const quotaPresetLead = { id: 'custom:plan-review', name: '规划和审查', duty: '写计划、审查别人交付的改动、做阶段检查，不领实现任务。', abilities: ['plan', 'review', 'checkpoint'] };
+function tickQuotaPreset(ui, id, checked) { const box = ui.get(`quota-preset-lead-${id}`); box.checked = checked; box.fire('change'); }
+
+test('the quota-saving preset changes nothing until 应用, ticks the lower-workload accounts first, and sends its roles like hand-picked ones', async () => {
+  // Catches: the preset filling in roles before the user applies it, ticking anyone but the accounts the user set lower,
+  // its roles never reaching the new task, or a partner it set no longer changeable by hand.
+  const saved = snapshot({ agents: catalog, status: 'running' });
+  const partners = [{ ...catalog[0], adapter: 'claude', enabled: true, selectable: true, workload_level: 'low' },
+    { ...catalog[1], adapter: 'codex', enabled: true, selectable: true, workload_level: 'normal' },
+    { ...catalog[2], enabled: true, selectable: true, workload_level: 'high' }];
+  const open = async () => {
+    const ui = await browser({ agents: catalog, partners, route(request) {
+      if (request.path === '/api/runtime-options') return runtimeOptionsFixture();
+      if (request.path === '/api/rooms' && request.method === 'POST') return saved;
+    } });
+    await ui.invite('test_peer'); return ui;
+  };
+  const send = async (ui) => {
+    await ui.click('task-options-close'); ui.type('分工完成一个虚构小任务'); await ui.submit();
+    return ui.posts().find((request) => request.path === '/api/rooms').body.runtime_settings;
+  };
+  const untouched = await open();
+  await untouched.click('task-options-partners');
+  const plain = await send(untouched);
+  assert.equal(plain, undefined, 'a task nobody set anything for sends no settings');
+
+  const ticked = await open();
+  await ticked.click('task-options-partners');
+  assert.equal(ticked.get('quota-preset').hidden, false);
+  assert.equal(ticked.get('quota-preset-summary').textContent, '省额度分配');
+  assert.deepEqual(['claude', 'codex', 'test_peer'].map((id) => ticked.get(`quota-preset-lead-${id}`).checked), [true, true, false],
+    'the two accounts set lower than the highest are ticked first');
+  assert.match(ticked.get('quota-preset-body').textContent, /按“账号与额度”里设的工作量，先勾上了档位较低的伙伴。/);
+  tickQuotaPreset(ticked, 'codex', false); tickQuotaPreset(ticked, 'test_peer', true);
+  assert.equal(ticked.get('task-partner-summary-claude').textContent, '默认模型 · 默认强度 · 全能', 'ticking alone sets nothing');
+  assert.deepEqual(await send(ticked), plain, 'a task sent without 应用 carries exactly what an untouched one does');
+
+  const ui = await open();
+  await ui.click('task-options-partners');
+  await ui.click('quota-preset-apply');
+  assert.equal(ui.get('task-partner-summary-claude').textContent, '默认模型 · 默认强度 · 规划和审查');
+  assert.equal(ui.get('task-partner-summary-codex').textContent, '默认模型 · 默认强度 · 规划和审查');
+  assert.equal(ui.get('task-partner-summary-test_peer').textContent, '默认模型 · 默认强度 · 开发');
+  assert.equal(ui.get('quota-preset-status').textContent, '已填好各伙伴的角色，随下一条消息生效。');
+  assert.equal(ui.posts().some((request) => request.path === '/api/rooms'), false, 'applying sends nothing by itself');
+  assert.deepEqual(await send(ui), { permission: 'workspace_write', members: {
+    claude: { model: null, effort: null, role: quotaPresetLead },
+    codex: { model: null, effort: null, role: quotaPresetLead },
+    test_peer: { model: null, effort: null, role: { id: 'builder' } },
+  } });
+
+  const changed = await open();
+  await changed.click('task-options-partners'); await changed.click('quota-preset-apply');
+  await changed.click('task-partner-toggle-test_peer');
+  assert.ok(changed.get('runtime-role-test_peer').children.some((node) => node.value === 'custom:plan-review' && node.textContent === '规划和审查'),
+    'the preset\'s role is offered by hand like a saved role');
+  await changed.click('task-partner-toggle-codex');
+  assert.equal(changed.get('runtime-role-codex').value, 'custom:plan-review');
+  selectRuntime(changed, 'runtime-role-codex', 'all');
+  assert.deepEqual(['claude', 'codex', 'test_peer'].map((id) => changed.get(`quota-preset-lead-${id}`).checked), [true, false, false],
+    'the ticks follow the roles as they now are');
+  assert.deepEqual((await send(changed)).members, {
+    claude: { model: null, effort: null, role: quotaPresetLead },
+    codex: { model: null, effort: null },
+    test_peer: { model: null, effort: null, role: { id: 'builder' } },
+  });
+});
+
+test('the quota-saving preset ticks nobody without a workload difference, keeps someone on each side, keeps a reworded role\'s words, and reads in English', async () => {
+  // Catches: the preset deciding who is expensive when the user set nothing, applying with nobody or everybody left to build,
+  // showing for a single partner, overwriting the user's own wording of its role, or Chinese left in the English page.
+  const options = (request) => { if (request.path === '/api/runtime-options') return runtimeOptionsFixture(); };
+  const ui = await browser({ agents: catalog.slice(0, 2), route: options });
+  await ui.click('task-options-partners');
+  assert.deepEqual([ui.get('quota-preset-lead-claude').checked, ui.get('quota-preset-lead-codex').checked], [false, false]);
+  assert.match(ui.get('quota-preset-body').textContent, /勾上额度紧、想省着用的伙伴。/);
+  assert.equal(ui.get('quota-preset-apply').disabled, true);
+  tickQuotaPreset(ui, 'claude', true); tickQuotaPreset(ui, 'codex', true);
+  assert.match(ui.get('quota-preset-body').textContent, /至少留一个伙伴领实现任务。/);
+  assert.equal(ui.get('quota-preset-apply').disabled, true);
+  tickQuotaPreset(ui, 'codex', false);
+  assert.equal(ui.get('quota-preset-apply').disabled, false);
+  assert.doesNotMatch(ui.get('quota-preset-body').textContent, /至少留一个|勾上额度紧|档位较低/);
+
+  const single = await browser({ agents: catalog.slice(0, 1), route: options });
+  await single.click('task-options-partners');
+  assert.equal(single.get('quota-preset').hidden, true, 'one partner has nobody to split with');
+
+  const reworded = { id: 'custom:plan-review', name: '把关', duty: '用中文写计划', abilities: ['plan'] };
+  const saved = snapshot({ agents: catalog.slice(0, 2), status: 'running' });
+  const kept = await browser({ agents: catalog.slice(0, 2), languageStorage: new Map([['beanest.customRoles', JSON.stringify([reworded])]]), route(request) {
+    if (request.path === '/api/rooms' && request.method === 'POST') return saved; return options(request);
+  } });
+  await kept.click('task-options-partners'); tickQuotaPreset(kept, 'codex', true); await kept.click('quota-preset-apply');
+  await kept.click('task-options-close'); kept.type('分工完成一个虚构小任务'); await kept.submit();
+  assert.deepEqual(kept.posts().find((request) => request.path === '/api/rooms').body.runtime_settings.members.codex.role,
+    { id: 'custom:plan-review', name: '把关', duty: '用中文写计划', abilities: ['plan', 'review', 'checkpoint'] },
+    'the user\'s words stay; what the role takes part in is the preset\'s');
+
+  const english = await browser({ language: 'en', agents: catalog.slice(0, 2), route: options });
+  await english.click('task-options-partners');
+  assert.equal(english.get('quota-preset-summary').textContent, 'Quota-saving split');
+  assert.match(english.get('quota-preset-body').textContent, /^Ticked partners only plan and review; the hands-on tasks go to the partners left unticked\./);
+  assert.match(english.get('quota-preset-body').textContent, /Only plan and review:.*Tick the partners whose quota is tight\./);
+  tickQuotaPreset(english, 'claude', true); await english.click('quota-preset-apply');
+  assert.equal(english.get('quota-preset-apply').textContent, 'Apply');
+  assert.equal(english.get('task-partner-summary-claude').textContent, 'Default model · Default effort · Plan and review');
+  assert.equal(english.get('task-partner-summary-codex').textContent, 'Default model · Default effort · Builder');
+  assert.equal(english.get('quota-preset-status').textContent, 'Each partner\'s role is filled in and takes effect with your next message.');
+});
+
+test('on a running task the preset goes out with the next message, and a fixed round or a retired partner is left as it is', async () => {
+  // Catches: the preset sending a request by itself, never reaching a running task, or changing a round that is fixed or a partner kept for viewing.
+  const saved = withRuntimeConfiguration(withNaturalContinuation(objectiveSnapshot({ status: 'running' })));
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, naturalContinuationSupport: true, naturalRuntimeSupport: true, route(request) {
+    if (request.path === '/api/runtime-options') return runtimeOptionsFixture();
+    if (request.path.endsWith('/messages')) return saved;
+  } });
+  await ui.click('task-options-partners');
+  tickQuotaPreset(ui, 'claude', true); await ui.click('quota-preset-apply');
+  await ui.click('task-options-close'); assert.equal(ui.posts().length, 0);
+  ui.type('按新的分工接着做'); await ui.submit();
+  const members = ui.posts()[0].body.runtime_settings.members;
+  assert.deepEqual([members.claude.role, members.codex.role], [quotaPresetLead, { id: 'builder' }]);
+
+  const fixed = activeActivitySnapshot(); fixed.current_run.runtime_settings = { permission: 'workspace_write', effective_permission: 'workspace_write',
+    members: { claude: { model: null, effort: null }, codex: { model: null, effort: null } } };
+  const locked = await browser({ rooms: [fixed.room], saved: fixed, route(request) { if (request.path === '/api/runtime-options') return runtimeOptionsFixture(); } });
+  await locked.click('task-options-partners');
+  for (const id of ['quota-preset-lead-claude', 'quota-preset-lead-codex', 'quota-preset-apply']) assert.equal(locked.get(id).disabled, true, id);
+
+  const retired = withRuntimeConfiguration(withNaturalContinuation(objectiveSnapshot({ status: 'running' }))); retired.team.phase = 'working';
+  Object.assign(retired.members[0], { configuration_dispatchable: false, configuration_dispatch_reason: 'partner_removed', configuration_handoff_completed: true, configuration_handoff_state: 'done' });
+  Object.assign(retired.members[1], { configuration_dispatchable: true, configuration_dispatch_reason: null });
+  const handed = await browser({ rooms: [retired.room], saved: retired, partnerLifecycleSupport: true, naturalRuntimeSupport: true, naturalContinuationSupport: true, executionPolicySupport: true,
+    route(request) { if (request.path === '/api/runtime-options' || request.path.endsWith('/runtime/refresh')) return runtimeOptionsFixture(); } });
+  await handed.click('task-options-partners');
+  assert.equal(handed.get('quota-preset').hidden, true, 'with the other partner kept for viewing only, there is nobody to split with');
+});
+
 test('the partner card on the right only reports model, effort and role and opens no settings', async () => {
   // Catches a settings button (model or appearance) coming back onto the monitoring card.
   const saved = snapshot({ agents: catalog.slice(0, 2), events: [message(1, 'claude', '我来写计划。')] });
@@ -5523,7 +5664,8 @@ test('generic returned-tool descriptions do not replace the actual task or dupli
   const saved = activeActivitySnapshot();
   saved.events.push({ seq: 4, kind: 'native_tool_activity', run_id: saved.current_run.id, job_id: jobId,
     sender: 'claude', state: 'completed', tool_kind: 'Bash', description: '工具已返回', created_at: 130 });
-  const ui = await browser({ rooms: [saved.room], saved }); const card = ui.get('partner-activity-claude');
+  // The clock just after the records: a call quiet for ten minutes reads differently on purpose.
+  const ui = await browser({ rooms: [saved.room], saved, now: () => 140000 }); const card = ui.get('partner-activity-claude');
   assert.match(card.firstChild.textContent, /正在处理/); assert.doesNotMatch(card.firstChild.textContent, /工具已返回|实现计分规则|最近完成/);
   assert.match(card.children[1].textContent, /处理中 · 最近完成：执行命令.*实现计分规则/);
   assert.equal(card.children[1].children.filter((node) => /实现计分规则/.test(node.textContent)).length, 1);
@@ -6346,7 +6488,8 @@ test('a naturally paused chat has one continue action while running pause and ol
 test('collapsed activity stays one short identity line with real task and tool details available on expansion', async () => {
   const saved = activeActivitySnapshot(); const original = '我来做第一项，请你核对第二项。';
   saved.events.push({ seq: 10, kind: 'message', sender: 'claude', recipient: 'codex', job_id: jobId, native_progress: true, text: original, created_at: 199 });
-  const ui = await browser({ rooms: [saved.room], saved }); const card = ui.get('partner-activity-claude');
+  // The clock just after the records: a call quiet for ten minutes reads differently on purpose.
+  const ui = await browser({ rooms: [saved.room], saved, now: () => 220000 }); const card = ui.get('partner-activity-claude');
   for (const [operation, state, expected] of [['read_file', 'started', '正在读文件'], ['edit_file', 'started', '正在改文件'], ['run_command', 'started', '正在执行'], ['run_command', 'completed', '正在处理']]) {
     saved.events.push({ seq: 100 + saved.events.length, kind: 'native_tool_activity', run_id: saved.current_run.id, job_id: jobId, sender: 'claude', operation, state, created_at: 200 + saved.events.length });
     await ui.poll();
@@ -7411,7 +7554,8 @@ test('paged rooms load a tail and prepend older original messages without moving
   const events = Array.from({ length: 130 }, (_, index) => ({ seq: index + 1, kind: 'message', sender: 'claude', recipient: 'all', text: `原始讨论${index + 1}`, created_at: 1000 + index, run_id: source.current_run.id }));
   const active = { id: jobId, provider: 'codex', status: 'working', kind: 'team_work', run_id: source.current_run.id, work_mode: 'build', runtime_settings: { effective_permission: 'workspace_write' }, claimed_at: 1000, latest_native_activity: { kind: 'native_tool_activity', sender: 'codex', job_id: jobId, state: 'running', operation: 'read_file', created_at: 1100 } };
   const saved = pagedFixture(source, events, [active]);
-  const ui = await browser({ rooms: [source.room], saved, pagingSupport: true, naturalContinuationSupport: true, executionPolicySupport: true, selection: '保留所选文字', route(request) {
+  // The clock just after the records: a call quiet for ten minutes reads differently on purpose.
+  const ui = await browser({ rooms: [source.room], saved, pagingSupport: true, naturalContinuationSupport: true, executionPolicySupport: true, selection: '保留所选文字', now: () => 1200000, route(request) {
     if (request.path.endsWith('/state')) return saved;
     return eventPageRoute(request, events);
   } });
@@ -12786,6 +12930,66 @@ test('a partner whose CLI cannot reach its model says it is retrying on the work
   const both = await browser({ rooms: [saved.room], saved });
   assert.equal(both.get('work-indicator-tool').textContent, 'Claude Code 的一条命令已运行 10 分钟');
   assert.equal(both.get('interrupt-tool').hidden, false);
+});
+test('a call with no new record for ten minutes says so on the working line, the now card and its activity card', async () => {
+  // Catches: the lines seen first going on with a bare "working" while the call has recorded nothing
+  // for forty minutes (another tool's card read "in progress" for half an hour after its worker died),
+  // the warning arriving before ten minutes, or the warning staying once the call records something.
+  const now = Date.now() / 1000;
+  const saved = activeActivitySnapshot(); saved.room.mode = 'native_project';
+  saved.jobs[0].claimed_at = now - 2700;
+  saved.events.push({ seq: 100, kind: 'message', sender: 'claude', job_id: jobId, run_id: saved.current_run.id, native_progress: true, text: '先读规则。', created_at: now - 2410 });
+  const ui = await browser({ rooms: [saved.room], saved, nativeProjectSupport: true });
+  assert.equal(ui.get('work-indicator-text').textContent, 'Claude Code 正在处理');
+  assert.equal(ui.get('work-indicator-tool').hidden, false);
+  assert.equal(ui.get('work-indicator-tool').textContent, 'Claude Code 已 40 分钟没有新记录，可能卡住了');
+  assert.equal(ui.get('interrupt-tool').hidden, true, 'nothing is offered to end: this is only said');
+  assert.equal(ui.get('now-text').textContent, 'Claude Code 正在处理 · Claude Code 已 40 分钟没有新记录，可能卡住了 · 0 / 2 项已完成。');
+  const card = ui.get('partner-activity-claude');
+  assert.match(card.className, /activity-working activity-stalled/);
+  assert.equal(card.firstChild.firstChild.lastChild.textContent, '40 分钟没有新记录');
+  assert.equal(card.firstChild.firstChild.lastChild.title, '正在处理');
+  const english = await browser({ language: 'en', rooms: [saved.room], saved, nativeProjectSupport: true });
+  assert.equal(english.get('work-indicator-tool').textContent, 'No new record from Claude Code for 40 min. It may be stuck');
+  assert.equal(english.get('partner-activity-claude').firstChild.firstChild.lastChild.textContent, 'No new record for 40 min');
+  // Nine minutes is not yet ten.
+  saved.jobs[0].claimed_at = now - 540; saved.events.at(-1).created_at = now - 540; await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, true);
+  assert.equal(ui.get('now-text').textContent, 'Claude Code 正在处理 · 0 / 2 项已完成。');
+  assert.doesNotMatch(ui.get('partner-activity-claude').className, /activity-stalled/);
+  // A record after a long silence clears it.
+  saved.jobs[0].claimed_at = now - 2700; saved.events.at(-1).created_at = now - 2410; await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, false);
+  saved.events.push({ seq: 101, kind: 'native_tool_activity', sender: 'claude', job_id: jobId, run_id: saved.current_run.id, state: 'completed', tool_kind: 'Read', created_at: Date.now() / 1000 - 5 });
+  await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, true);
+  assert.doesNotMatch(ui.get('partner-activity-claude').className, /activity-stalled/);
+});
+test('a call waiting for the network or the model service says so on the working line and its activity card', async () => {
+  // Catches: a call cut off by an outage reading as plain "working" everywhere but the member panel.
+  const now = Date.now() / 1000;
+  const saved = activeActivitySnapshot(); saved.room.mode = 'native_project';
+  saved.jobs[0].claimed_at = now - 30;
+  saved.events.push({ seq: 100, kind: 'partner_call_retry', sender: 'system', job_id: jobId, run_id: saved.current_run.id, code: 'connection_lost', attempt: 1, created_at: now - 20 });
+  const ui = await browser({ rooms: [saved.room], saved, nativeProjectSupport: true });
+  assert.equal(ui.get('work-indicator-tool').textContent, 'Claude Code 连不上模型服务，网络恢复后接着做');
+  assert.equal(ui.get('now-text').textContent, 'Claude Code 正在处理 · Claude Code 连不上模型服务，网络恢复后接着做 · 0 / 2 项已完成。');
+  assert.equal(ui.get('partner-activity-claude').firstChild.firstChild.lastChild.textContent, '连不上模型服务');
+  saved.events.push({ seq: 101, kind: 'partner_call_retry', sender: 'system', job_id: jobId, run_id: saved.current_run.id, code: 'provider_error', attempt: 1, created_at: now - 10 });
+  await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').textContent, 'Claude Code 的模型服务出错，稍等后接着做');
+  assert.equal(ui.get('partner-activity-claude').firstChild.firstChild.lastChild.textContent, '模型服务出错');
+  const english = await browser({ language: 'en', rooms: [saved.room], saved, nativeProjectSupport: true });
+  assert.equal(english.get('work-indicator-tool').textContent, 'Claude Code got an error from the model service and will go on shortly');
+  assert.equal(english.get('partner-activity-claude').firstChild.firstChild.lastChild.textContent, 'Model service error');
+  saved.events.push({ seq: 102, kind: 'partner_call_retry', sender: 'system', job_id: jobId, run_id: saved.current_run.id, code: 'provider_resumed', attempt: 1, created_at: now - 5 });
+  await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, true, 'the call went on');
+  // Once the call has ended there is nothing to say about it.
+  saved.events.push({ seq: 103, kind: 'partner_call_retry', sender: 'system', job_id: jobId, run_id: saved.current_run.id, code: 'connection_lost', attempt: 2, created_at: now - 2 });
+  saved.jobs[0].status = 'completed'; await ui.poll();
+  assert.equal(ui.get('work-indicator-tool').hidden, true);
+  assert.doesNotMatch(ui.get('partner-activity-claude').className, /activity-stalled/);
 });
 test('a partner working on several tasks at once stays one row that says how many, and its open card lists each', async () => {
   // Catches: a parallel session drawn as a second partner, the row naming only one of the tasks, the list
