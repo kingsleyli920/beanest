@@ -318,7 +318,7 @@ class QuotaSuccessorSubmissionHTTPTests(unittest.TestCase):
         failed_index = next(i for i, call in enumerate(fixture.calls) if call['job_id'] == fixture.failed_work['job_id'])
         self.assertFalse(any(call['agent'] == 'kimi' for call in fixture.calls[failed_index + 1:]))
 
-    def test_legacy_review_resume_refuses_changed_reviewer_epoch_or_published_file(self):
+    def test_legacy_review_resume_audits_changed_reviewer_or_epoch_and_rejects_stale_file_binding(self):
         for fault in ('reviewer', 'epoch', 'file'):
             with self.subTest(fault=fault):
                 fixture, stopped = self.legacy_stopped()
@@ -340,10 +340,22 @@ class QuotaSuccessorSubmissionHTTPTests(unittest.TestCase):
                                 db.execute("UPDATE shared_tasks SET assignment_epoch=assignment_epoch+1 WHERE room_id=? AND run_id=? AND id='T2'",
                                            (fixture.room_id, stopped['current_run']['id']))
                     calls = len(fixture.calls)
-                    code, rejected = fixture.continue_http(stopped)
-                    self.assertEqual(code, 409, rejected)
-                    self.assertEqual(len(fixture.calls), calls)
-                    self.assertNotEqual(next(item['status'] for item in fixture.read()['team']['tasks'] if item['id'] == 'T2'), 'accepted')
+                    work = list(fixture.work_tasks)
+                    rows = {job['id']: (job['status'], job['error']) for job in stopped['jobs']}
+                    code, resumed = fixture.continue_http(stopped)
+                    if fault == 'file':
+                        self.assertEqual(code, 409, resumed)
+                        self.assertEqual(len(fixture.calls), calls)
+                        self.assertNotEqual(next(item['status'] for item in fixture.read()['team']['tasks'] if item['id'] == 'T2'), 'accepted')
+                        continue
+                    self.assertEqual(code, 200, resumed)
+                    self.assertNotEqual(resumed['current_run']['id'], stopped['current_run']['id'])
+                    self.assertTrue(fixture.wait(lambda value: value['objective']['status'] == 'complete'))
+                    final = fixture.settled()
+                    self.assertTrue(any(event['kind'] == 'native_recovery_started' for event in final['events']))
+                    self.assertEqual({job['id']: (job['status'], job['error']) for job in final['jobs'] if job['id'] in rows}, rows)
+                    self.assertEqual(fixture.work_tasks, [*work, ('claude', 'T3')],
+                                     'only the unfinished dependent was worked; old work was not replayed')
                 finally:
                     fixture.close()
 

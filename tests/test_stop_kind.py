@@ -108,7 +108,7 @@ class StopKindTest(unittest.TestCase):
         value._generic_restart_available = lambda current: True
         current = snapshot(reason="native_recovery_unpublished_changes")
         current["room"].update(mode="native_project", status="needs_user")
-        current.update(jobs=[], executions=[], members=[])
+        current.update(jobs=[], executions=[], members=[], project={"available": True})
         current["current_run"] = {"id": "run", "revision": 3, "digest": "digest", "can_recover_native": False,
                                   "native_recovery_reason": "native_recovery_unavailable", "can_restart_objective": True}
         continuation = value._natural_continuation(current)

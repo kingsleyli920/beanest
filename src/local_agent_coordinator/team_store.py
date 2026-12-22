@@ -4052,7 +4052,7 @@ class TeamStore:
                    (status if status in {"unknown", "cancelled", "interrupted"} else "blocked", reason, room_id))
         db.execute("UPDATE rooms SET blocked_reason=? WHERE id=?", ("unknown" if status == "unknown" else "needs_user", room_id))
 
-    def send_user(self, db, room_id, providers, text):
+    def send_user(self, db, room_id, providers, text, *, queue_busy=True):
         team = self.team(db, room_id)
         if team["phase"] in _TERMINAL:
             raise RoomError("room_not_active")
@@ -4067,6 +4067,8 @@ class TeamStore:
         for provider in providers:
             if not calls_available(self._remaining(db, room_id)):
                 break
+            if not queue_busy and self._busy(db, room_id, provider):
+                continue
             retained = any(self.pending_partial_inspection(db, room_id, task) is not None
                            for task in db.execute("SELECT * FROM shared_tasks WHERE run_id=? AND owner=? AND status='assigned'",
                                                   (team["current_run_id"], provider)).fetchall())
@@ -4085,9 +4087,8 @@ class TeamStore:
         """Give partners the user's messages that arrived while nothing could be dispatched.
 
         Each is handed out once, at the first moment dispatch is possible. A
-        partner busy with a call then is not sent a separate one: it reads the
-        message among the user's recent updates, as with any message sent
-        while it works.
+        partner busy with a call reads the inbox immediately and retains a
+        queued user call for its direct answer after that work ends.
         """
         rows = db.execute("SELECT seq,value_json FROM events WHERE room_id=? "
                           "AND json_extract(value_json,'$.kind')='user_message_waiting' ORDER BY seq DESC LIMIT 20", (room_id,)).fetchall()

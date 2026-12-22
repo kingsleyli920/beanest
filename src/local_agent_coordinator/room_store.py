@@ -5128,7 +5128,7 @@ class RoomStore:
                 self._restore_quota_members(db, room_id, quota_recovered)
             awaiting_reassessment = objective is not None and objective["status"] == "complete"
             if self._team.team(db, room_id) is not None and not awaiting_reassessment:
-                self._team.send_user(db, room_id, recipients, text)
+                self._team.send_user(db, room_id, recipients, text, queue_busy=runtime_change is None)
             elif self._team.team(db, room_id) is None:
                 for provider in recipients:
                     self._enqueue(db, room_id, provider, "task", text, sender=source)

@@ -480,13 +480,14 @@ class TeamStoreTests(unittest.TestCase):
                          [("claude", "team_work"), ("codex", "team_work")])
         self.assertFalse(any(job["kind"] == "team_coordinate" for job in snapshot["jobs"]))
 
-    def test_user_supplement_is_idempotent_and_does_not_queue_busy_member(self):
+    def test_user_supplement_is_idempotent_and_queues_busy_members_for_direct_answers(self):
         room_id = self.plan()
         before = len(self.store.snapshot(room_id)["jobs"])
         self.assertTrue(self.store.send_message(room_id, "Clarification while both tasks are queued", "all", "clarification"))
         self.assertFalse(self.store.send_message(room_id, "Clarification while both tasks are queued", "all", "clarification"))
         snapshot = self.store.snapshot(room_id)
-        self.assertEqual(len(snapshot["jobs"]), before)
+        self.assertEqual(len(snapshot["jobs"]), before + 2)
+        self.assertEqual(sum(job["kind"] == "team_user" and job["status"] == "queued" for job in snapshot["jobs"]), 2)
         self.assertEqual(sum(event["kind"] == "message" and event.get("text") == "Clarification while both tasks are queued" for event in snapshot["events"]), 1)
 
     def test_user_supplement_can_explicitly_resume_blocked_owned_task(self):
