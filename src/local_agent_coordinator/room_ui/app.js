@@ -563,6 +563,30 @@ function closeTaskDecision({ restoreFocus = true } = {}) {
   state.decisionPrompt = null; prompt.dialog.remove(); syncModalInert();
   if (restoreFocus) $('message').focus({ preventScroll: true });
 }
+function directTaskDecisionOptions(snapshot, task, dialog) {
+  const row = element('div', '', 'quick-row decision-options');
+  const error = element('p', '', 'task-answer-error'); error.setAttribute('role', 'alert'); error.hidden = true;
+  const choices = quickAnswers(task); const structured = taskAsk(task).options.length > 0;
+  for (const [index, [choice, text]] of choices.entries()) {
+    const button = typeof choice === 'string' ? element('button', choice, 'btn sm') : decisionOptionButton(choice);
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      const controls = dialogControls(dialog);
+      for (const control of controls) control.disabled = true;
+      error.hidden = true;
+      const permission = task.block_cause === 'permission_required';
+      const typed = !structured && permission && index === 0 ? '' : typeof choice === 'string' ? text : '';
+      const answered = await submitTaskAnswer(snapshot.room.id, snapshot.current_run.id, task, permission, typed,
+        typeof choice === 'string' ? null : choice.label);
+      if (answered) { closeTaskDecision({ restoreFocus: false }); return; }
+      for (const control of controls) control.disabled = false;
+      error.textContent = state.taskAnswer?.taskId === task.id ? state.taskAnswer.error || '' : '';
+      error.hidden = !error.textContent;
+    });
+    row.append(button);
+  }
+  return [row, element('p', t("只放行这一项，其他任务照常进行。"), 'quick-note'), error];
+}
 function openTaskDecision(snapshot, task) {
   const fingerprint = taskDecisionFingerprint(snapshot, task);
   if (state.decisionPromptSeen.has(fingerprint)) return;
@@ -575,17 +599,24 @@ function openTaskDecision(snapshot, task) {
   heading.id = 'task-decision-title';
   const question = element('p', blockedTaskReason(task), 'task-decision-question');
   sheet.append(heading, element('p', task.title || '', 'detail-caption'), question);
-  const answers = fillingOptions(quickAnswers(task));
+  const direct = state.taskAnswerSupported && ['running', 'checkpoint'].includes(currentObjective(snapshot)?.status);
+  const answers = direct ? directTaskDecisionOptions(snapshot, task, dialog) : fillingOptions(quickAnswers(task));
   for (const node of answers) sheet.append(node);
   const actions = element('div', '', 'task-decision-actions');
   const later = element('button', t("稍后处理"), 'btn ghost'); later.type = 'button'; later.id = 'task-decision-later';
   later.addEventListener('click', () => closeTaskDecision());
   const answer = element('button', t("写回复"), 'btn pri'); answer.type = 'button'; answer.id = 'task-decision-answer';
-  answer.addEventListener('click', () => closeTaskDecision());
+  answer.addEventListener('click', () => {
+    closeTaskDecision();
+    if (direct) {
+      selectRoomTab('progress');
+      descendantsOf($('progress-pane')).find((node) => node.dataset?.answerTaskInput === task.id)?.focus({ preventScroll: true });
+    }
+  });
   actions.append(later, answer); sheet.append(actions); dialog.append(sheet);
   const prompt = { dialog, fingerprint, roomId: snapshot.room.id };
   state.decisionPrompt = prompt; document.body.append(dialog); syncModalInert();
-  for (const node of answers) for (const control of dialogControls(node)) {
+  if (!direct) for (const node of answers) for (const control of dialogControls(node)) {
     if (control.tagName === 'BUTTON') control.addEventListener('click', () => closeTaskDecision());
   }
   dialog.addEventListener('pointerdown', (event) => { if (event.target === dialog) closeTaskDecision(); });

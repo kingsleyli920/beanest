@@ -10777,6 +10777,66 @@ test('a real task decision opens one actionable dialog, fills the reply without 
   assert.equal(ui.posts().length, 0);
 });
 
+test('a running task decision answers the exact task option, reports refusal and clears the waiting count', async () => {
+  const saved = currentTaskBlockFixture();
+  saved.objective.status = 'running'; saved.objective.can_answer = false; saved.room.status = 'running'; saved.team.phase = 'working';
+  saved.team.tasks[0].blocked_reason = '误开 Demo 留下的空目录要删掉吗？';
+  saved.team.tasks[0].block_ask = { question: '误开 Demo 留下的空目录要删掉吗？', options: [
+    { label: '删掉', effect: '只删这一个目录。', recommended: true },
+    { label: '留着', effect: '保留目录。', recommended: false }] };
+  saved.collaboration.tasks = saved.team.tasks;
+  const sent = []; let refuse = true;
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, naturalContinuationSupport: true,
+    taskAnswerSupport: true, taskAnswerOptionsSupport: true, route(request) {
+      if (!request.path.endsWith('/answer-task')) return undefined;
+      sent.push(request.body);
+      if (refuse) return { error: 'task_answer_option_changed' };
+      saved.team.tasks[0] = { ...saved.team.tasks[0], status: 'assigned', blocked_reason: null, block_cause: null, block_ask: null };
+      saved.collaboration.tasks = saved.team.tasks;
+      return saved;
+    } });
+  const dialog = ui.document.getElementById('task-decision-dialog');
+  const remove = descendants(dialog).find((node) => node.tagName === 'BUTTON' && node.textContent.includes('删掉'));
+  assert.ok(remove, 'the actual option is actionable in the dialog');
+  remove.fire('click'); await settle();
+  assert.equal(ui.document.getElementById('task-decision-dialog'), dialog, 'a refused answer keeps the dialog open');
+  assert.equal(descendants(dialog).find((node) => node.className === 'task-answer-error').hidden, false);
+  assert.equal(remove.disabled, false, 'the user can retry after reading the refusal');
+  assert.match(ui.get('tab-progress-count').textContent, /1 项等你/);
+  refuse = false; remove.fire('click'); await settle();
+  assert.equal(ui.document.getElementById('task-decision-dialog'), null);
+  assert.equal(ui.get('tab-progress-count').textContent, '0/1');
+  assert.equal(sent.length, 2);
+  assert.deepEqual([sent[1].task_id, sent[1].run_id, sent[1].option, sent[1].text],
+    ['blocked-file', saved.current_run.id, '删掉', '']);
+  assert.equal(ui.posts().some((request) => request.path.endsWith('/messages')), false, 'a task answer is never an ordinary chat message');
+  await ui.poll();
+  assert.equal(ui.document.getElementById('task-decision-dialog'), null);
+});
+
+test('a running permission dialog approves only its bound task instead of filling the composer', async () => {
+  const saved = currentTaskBlockFixture();
+  saved.objective.status = 'running'; saved.objective.can_answer = false; saved.room.status = 'running'; saved.team.phase = 'working';
+  const sent = [];
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, naturalContinuationSupport: true,
+    taskAnswerSupport: true, route(request) {
+      if (!request.path.endsWith('/answer-task')) return undefined;
+      sent.push(request.body);
+      saved.team.tasks[0] = { ...saved.team.tasks[0], status: 'assigned', block_cause: null };
+      saved.collaboration.tasks = saved.team.tasks;
+      return saved;
+    } });
+  const dialog = ui.document.getElementById('task-decision-dialog');
+  const approve = descendants(dialog).find((node) => node.tagName === 'BUTTON' && node.textContent.includes('同意，按原计划做'));
+  approve.fire('click'); await settle();
+  assert.equal(sent.length, 1);
+  assert.deepEqual([sent[0].task_id, sent[0].run_id, sent[0].text, Object.hasOwn(sent[0], 'option')],
+    ['blocked-file', saved.current_run.id, '同意，按原计划做。', false]);
+  assert.equal(ui.get('message').value, '');
+  assert.equal(ui.document.getElementById('task-decision-dialog'), null);
+  assert.equal(ui.posts().some((request) => request.path.endsWith('/messages')), false);
+});
+
 test('a dismissed task decision stays closed when continuation starts a new run, but new evidence reopens it', async () => {
   const saved = currentTaskBlockFixture();
   saved.team.tasks[0].block_ask = { question: '需要确认当前密钥和费用吗？', options: [] };

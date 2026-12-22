@@ -190,11 +190,12 @@ function taskAnswerControl(snapshot, task) {
 }
 // option: the label of the option the user clicked. A service from before options gets it as their words.
 async function submitTaskAnswer(roomId, runId, task, permission, typed, option = null) {
-  if (state.taskAnswer?.busy || staleRoomShown()) return;
+  if (state.taskAnswer?.busy || staleRoomShown()) return false;
   let text = (typed || '').trim() || (permission && option === null ? t("同意，按原计划做。") : '');
   if (option !== null && !state.taskAnswerOptionsSupported) { text = [option, text].filter(Boolean).join('\n\n'); option = null; }
-  if (!text && option === null) { state.taskAnswer = { taskId: task.id, busy: false, error: t("先写下你的决定。") }; $('progress-pane').dataset.fingerprint = ''; renderProgressPane(); return; }
+  if (!text && option === null) { state.taskAnswer = { taskId: task.id, busy: false, error: t("先写下你的决定。") }; $('progress-pane').dataset.fingerprint = ''; renderProgressPane(); return false; }
   state.taskAnswer = { taskId: task.id, busy: true, error: '' }; $('progress-pane').dataset.fingerprint = ''; renderProgressPane();
+  let answered = false;
   try {
     let result = await api(`${roomPath(roomId)}/answer-task${state.roomPagingSupported ? '?response=ack' : ''}`, 'POST',
       { request_id: crypto.randomUUID(), run_id: runId, task_id: task.id, text, ...(option !== null ? { option } : {}) });
@@ -203,10 +204,12 @@ async function submitTaskAnswer(roomId, runId, task, permission, typed, option =
     if (state.taskAnswerDrafts) delete state.taskAnswerDrafts[task.id];
     if (state.selected === roomId && result?.room?.id === roomId) applySnapshot(result);
     showNotice(t("已答复「{p0}」，这一项接着做。", { p0: taskDisplayTitle(task.title) }));
+    answered = true;
   } catch (error) {
     state.taskAnswer = { taskId: task.id, busy: false, error: error.uncertain ? t("结果还没确认，先看看最新进展；不会自动重试。") : error.message };
   }
   $('progress-pane').dataset.fingerprint = ''; renderProgressPane();
+  return answered;
 }
 
 // The user may take an unfinished task out of the current round. A running call is never cut off:
