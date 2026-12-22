@@ -2,9 +2,10 @@
 
 Every automatic try the host makes on a task (continuing a stop it caused,
 reopening its block, retrying or handing over its failed call, asking for a
-corrected reply) counts against that task until the user speaks. The pause
-before the next try grows with that count, whatever else changed on the board
-meanwhile; after six tries the host stops trying and the room says why.
+corrected reply) counts against that task until the user speaks. A stop without
+a task uses its stop code as the same kind of scope. The pause before the next
+try grows with that count, whatever else changed on the board meanwhile; after
+six tries the host stops trying and the room says why.
 
 Fictional project, real SQLite and the real job loop; only the native transport
 is synthetic (see test_task_pool).
@@ -79,6 +80,42 @@ class TaskAutoBudget(pool.PoolService):
         self.assertEqual(self.failed, 7)
         self.assertIsNone(state["stop_kind"])
         self.assertEqual(state["auto_recovery"], {"code": state["team"]["stop_reason"], "attempts": 6, "limit": 6, "spent": True})
+        self.assertTrue(state["continuation"]["can_send"], "the user can still continue it")
+
+
+class StopWithoutTask(pool.PoolService):
+    locals().update({name: None for name in dir(pool.PoolService) if name.startswith("test_")})
+
+    continue_once = TaskAutoBudget.continue_once
+    kinds = TaskAutoBudget.kinds
+
+    async def test_repeated_checkpoints_without_a_task_share_the_same_six_try_limit(self):
+        base = self.fake.handler
+
+        async def handler(agent, context, cwd):
+            if context["job"]["job_phase"] == "checkpoint":
+                return pool.native_reply(context, [{"type": "checkpoint", "decision": "continue",
+                    "summary": "The project folder is still empty.", "next_goal": "Find the project files.",
+                    "scope_reference": context["objective"]["scope_reference"], "question": None}])
+            return await base(agent, context, cwd)
+
+        self.fake.handler = handler
+        self.plan = [plan("T1")]
+        await self.create(["claude"])
+        await self.settle()
+        stopped = await self.state()
+        self.assertEqual(stopped["team"]["stop_reason"], "objective_no_progress")
+        self.assertIsNone(stopped["auto_recovery"])
+
+        pauses = []
+        for attempt in range(1, 7):
+            self.assertTrue(await self.continue_once(pauses), attempt)
+        self.assertFalse(await self.continue_once(pauses), "no seventh automatic try without a task")
+        state = await self.state()
+        self.assertIsNone(state["stop_kind"])
+        self.assertEqual(state["auto_recovery"], {"code": "objective_no_progress", "attempts": 6, "limit": 6, "spent": True})
+        tries = [event for event in self.kinds(state, "auto_attempt") if event["scope"] == "stop:objective_no_progress"]
+        self.assertEqual([event["action"] for event in tries], ["continue"] * 6)
         self.assertTrue(state["continuation"]["can_send"], "the user can still continue it")
 
 

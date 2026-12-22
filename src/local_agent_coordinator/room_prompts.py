@@ -1204,7 +1204,9 @@ class RoomPromptMixin:
             "In review: inspect that task's exact result and acceptance, then review accept or changes_requested with evidence. "
             "A review response must contain exactly one review or block command for its task. "
             "Do not review yourself or request a review merely to reciprocate. Revisions follow the active policy and require real progress. "
-            "In user: answer the user's new clarification; you may claim your own blocked text/python task when this new information "
+            "In user: answer the user's new clarification. Directly answer the latest user question in message before any "
+            "block or new options; if an existing task still needs a decision, keep that separate from the answer. Never "
+            "substitute options for the answer. You may claim your own blocked text/python task when this new information "
             "resolves it, but never replay an unknown/failed invocation or reopen accepted work without new scope. "
             "When the user asks a particular partner to do a task nobody has taken, that partner claims it; it then waits for them "
             "instead of going to the next free partner. "
@@ -1554,13 +1556,17 @@ class RoomPromptMixin:
                 "Read and answer the concrete question without editing project files or claiming repairs were published. "
                 "If implementation is needed, identify the exact existing paths in your answer so the requester can use "
                 "structured request_help.repair_paths in its next work call. Only canonical-owner work and review publish repairs.\n")
+        if job["team"]["job_phase"] == "user":
+            discussion_instruction = ("Directly answer the latest user question in message before any block or new options. "
+                "If an existing task still needs a decision, keep that separate from the answer. Never substitute options "
+                "for the answer.\n")
         if job.get("native_readonly_discussion"):
-            discussion_instruction = ("This call is a read-only discussion of the current user request and retained private work. "
+            discussion_instruction += ("This call is a read-only discussion of the current user request and retained private work. "
                 "Do not implement, edit, run tests/engine, replay prior work or publish files. Keep commands, files, edits, "
                 "resolved_conflicts and unchanged_paths empty. Reply naturally in message, distinguishing existing evidence "
                 "from missing checks. Finishing this reply does not complete the implementation task or objective.\n")
         elif job["team"]["job_phase"] == "user" and read_only(job.get("work_mode"), job.get("runtime_settings")):
-            discussion_instruction = ("This call discusses the current user request using the provider's native plan/read-only capabilities. "
+            discussion_instruction += ("This call discusses the current user request using the provider's native plan/read-only capabilities. "
                 "Non-modifying native commands and checks are permitted where supported by that provider. Do not implement "
                 "project changes or publish files. Keep commands, files, edits, resolved_conflicts and unchanged_paths empty. "
                 "Reply naturally in message, distinguishing actual evidence from proposed checks. This discussion does not "

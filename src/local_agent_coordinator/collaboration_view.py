@@ -123,7 +123,7 @@ _REASONS = {
     "project_commit_unconfirmed": _system("文件提交是否完成尚待核对，没有自动重试。"),
     "team_cleanup_unconfirmed": _system("上一轮执行或清理尚未确认，暂不能开始新的尝试。"),
     "native_recovery_cleanup_unconfirmed": _system("上次本机执行的清理尚未确认，暂时不能继续。"),
-    "native_recovery_unpublished_changes": _system("上一步留下的现场暂时核对不上，这一步还没接着做；豆窝会自己再试。"),
+    "native_recovery_unpublished_changes": _system("上一步留下的现场暂时核对不上，这一步还没接着做；需要重新核对后才能继续。"),
     "cancelled": _system("任务已停止，已保留现有交付。"),
     "interrupted": _system("任务已中断，未确认的工作没有自动重跑。"),
     "native_no_progress": _system("同一工具失败反复出现，授权文件没有变化；工作副本已保留，任务暂停。"),

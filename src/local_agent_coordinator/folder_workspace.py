@@ -448,7 +448,7 @@ class FolderWorkspace(ProjectWorkspace):
         A changed blob is read and verified before replacing the cached digest;
         action snapshots continue to read and verify the full content afresh.
         """
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             manifest = self._manifest(room)
             index = self._index(revisions, manifest)
             blobs = _open_directory("blobs", parent=room)
@@ -612,7 +612,7 @@ class FolderWorkspace(ProjectWorkspace):
         names = [_path(path) for path in paths]
         if len(set(names)) != len(names):
             raise ProjectWorkspaceError("invalid_project_files")
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             index = self._index(revisions, self._manifest(room), revision)
             selected = set(names)
             return [{key: entry[key] for key in ("path", "sha256", "owner", "bytes", "text")}

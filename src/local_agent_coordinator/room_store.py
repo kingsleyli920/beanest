@@ -1573,7 +1573,8 @@ class RoomStore:
         stop_policy.TASK_AUTO_ATTEMPTS ends; continues only the host's
         continues, which set its growing pause. A stop restarts the whole
         board, so its most-tried task decides; blocks are reopened one by
-        one, so the least-tried one does. None when it is about no task.
+        one, so the least-tried one does. A stop with no task uses its own
+        stop scope. None only when no work-caused stop is being retried.
         """
         with self._connection() as db:
             team = self._team.team(db, room_id)
@@ -1597,7 +1598,15 @@ class RoomStore:
             else:
                 return None
             if not tasks:
-                return None
+                if team["stop_reason"] == "external_dependency_waiting":
+                    return None
+                code = ("task_block" if objective is not None and objective["status"] == "needs_user"
+                        and checkpoint.get("origin") == "task_block" else team["stop_reason"])
+                scope = "stop:" + code
+                attempts = self._auto_attempts(db, room_id, scope)
+                return {"code": code, "scopes": [scope], "attempts": len(attempts),
+                        "continues": sum(1 for attempt in attempts if attempt.get("action") in HOST_CONTINUES),
+                        "limit": TASK_AUTO_ATTEMPTS, "spent": len(attempts) >= TASK_AUTO_ATTEMPTS}
             since = self._latest_direct_user_seq(db, room_id)
             counts = {}
             for task in tasks:
@@ -7183,9 +7192,10 @@ class RoomStore:
                     "failed_jobs": counts.get('failed', 0) + counts.get('unknown', 0)}
 
     # The background watchdog visits every room every few seconds, so a cap
-    # by room count thrashes. Keep at most one oversized room plus this
-    # budget for ordinary rooms, so visiting a small room does not evict it.
+    # by room count thrashes. Keep the two most recently used oversized rooms
+    # plus this budget for ordinary rooms, so a small room does not evict them.
     _TIMELINE_EVENTS = 60_000
+    _TIMELINE_OVERSIZED_ROOMS = 2
 
     def events_of_kinds(self, room_id, kinds):
         """A room's events of the given kinds, oldest first, read through the
@@ -7260,7 +7270,7 @@ class RoomStore:
                     self._timelines.move_to_end(room_id)
                     oversized = [key for key, item in self._timelines.items()
                                  if len(item[0]) > self._TIMELINE_EVENTS]
-                    for key in oversized[:-1]:
+                    for key in oversized[:-self._TIMELINE_OVERSIZED_ROOMS]:
                         del self._timelines[key]
                     ordinary = [key for key, item in self._timelines.items()
                                 if len(item[0]) <= self._TIMELINE_EVENTS]

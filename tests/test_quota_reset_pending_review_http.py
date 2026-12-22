@@ -216,6 +216,37 @@ class QuotaResetPendingReviewHTTPTests(unittest.TestCase):
         code, unchanged = self.request("GET", f"/api/rooms/{self.room_id}")
         self.assertEqual(unchanged["current_run"]["id"], stopped["current_run"]["id"])
 
+    def test_unpublished_drift_routes_natural_continuation_through_audited_recovery(self):
+        stopped = self.stopped()
+        project = self.service._project(self.room_id)
+        current = project.snapshot()
+        project.apply("codex", "unpublished-drift", current["revision"], [{"path": "main.py",
+            "previous_sha256": project.files_for_paths(["main.py"])[0]["sha256"], "content": "VALUE = 3\n"}])
+        code, fresh = self.request("GET", f"/api/rooms/{self.room_id}")
+        self.assertEqual(code, 200, fresh)
+        self.assertTrue(fresh["current_run"]["can_restart_objective"])
+        self.assertIsNone(fresh["current_run"]["restart_objective_reason"])
+        self.assertTrue(fresh["continuation"]["can_send"], fresh["continuation"])
+        # Give this board the ordinary failed-call stop whose automatic continuation is under test.
+        with self.service.store._connection(write=True) as db:
+            db.execute("UPDATE teams SET stop_reason='invalid_native_resolution' WHERE room_id=?", (self.room_id,))
+            db.execute("UPDATE objectives SET stop_reason='invalid_native_resolution' WHERE id=?", (fresh["objective"]["id"],))
+
+        from local_agent_coordinator import room_service
+
+        async def tick():
+            await self.service.expire_tasks()
+            state = self.service._auto_continues.get(self.room_id)
+            if state and state["task"] is not None:
+                await state["task"]
+
+        with patch.object(room_service, "_auto_continue_delay", lambda attempts: 0):
+            self.server.runner.call(tick)
+            self.server.runner.call(tick)
+        final = self.settled(self.room_id)
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+        self.assertTrue(any(event["kind"] == "native_recovery_started" for event in final["events"]))
+
     def test_unpublished_canonical_drift_still_rejects_restart(self):
         stopped = self.stopped()
         project = self.service._project(self.room_id)

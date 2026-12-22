@@ -184,7 +184,7 @@ class ProjectWorkspace:
             raise
 
     @contextmanager
-    def _locked(self, *, create=False):
+    def _locked(self, *, create=False, shared=False):
         root = lock = room = revisions = None
         staging = None
         initial_rename_attempted = False
@@ -206,7 +206,7 @@ class ProjectWorkspace:
             deadline = time.monotonic() + LOCK_SECONDS
             while True:
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:

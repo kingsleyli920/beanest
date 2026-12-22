@@ -97,6 +97,24 @@ class StopKindTest(unittest.TestCase):
             value = service(); value.store.task_attempts = attempts
             self.assertEqual(value._stop_kind(snapshot(**block, tasks=[host]), None), expected, attempts)
 
+    def test_a_kept_scene_without_an_unknown_call_in_the_new_run_still_uses_audited_recovery(self):
+        value = RoomService.__new__(RoomService)
+        value.store = type("Store", (), {
+            "native_continuation_requires_recovery": lambda self, room_id: False,
+            "dispatchable_member_ids": lambda self, room_id: ["kimi"],
+            "kept_scene": lambda self, room_id: {"code": "native_recovery_unpublished_changes", "attempts": 0},
+            "task_budget": lambda self, room_id: None,
+        })()
+        value._generic_restart_available = lambda current: True
+        current = snapshot(reason="native_recovery_unpublished_changes")
+        current["room"].update(mode="native_project", status="needs_user")
+        current.update(jobs=[], executions=[], members=[])
+        current["current_run"] = {"id": "run", "revision": 3, "digest": "digest", "can_recover_native": False,
+                                  "native_recovery_reason": "native_recovery_unavailable", "can_restart_objective": True}
+        continuation = value._natural_continuation(current)
+        self.assertEqual((continuation["action"], continuation["can_send"]), ("recover-native", True))
+        self.assertEqual(value._stop_kind(current, continuation), "auto")
+
     def test_a_timed_out_call_and_repeated_results_are_continued_by_the_host(self):
         # Catches: one call running out of time, or the partners repeating themselves, being
         # presented as a stop the user must resolve.

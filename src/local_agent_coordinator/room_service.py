@@ -2348,7 +2348,7 @@ class RoomService(RoomPromptMixin):
     def _task_budget(self, snapshot):
         """The host's own tries on the tasks this stop or block is about (stop_policy.TASK_AUTO_ATTEMPTS).
 
-        Judged once per snapshot; None when it is about no task."""
+        Judged once per snapshot; a stop without a task has its own stop scope."""
         if "task_budget" not in snapshot:
             snapshot["task_budget"] = self.store.task_budget(snapshot["room"]["id"])
         return snapshot["task_budget"]
@@ -2422,6 +2422,7 @@ class RoomService(RoomPromptMixin):
         elif phase in {"stopped", "unknown", "interrupted", "cancelled"}:
             native_recovery = (snapshot["room"]["mode"] == "native_project" and (
                 run["can_recover_native"] or run.get("native_recovery_kind")
+                or continues_after_recovery_audit(snapshot["team"].get("stop_reason"))
                 or self.store.native_continuation_requires_recovery(snapshot["room"]["id"])))
             action = "recover-native" if native_recovery else "restart-objective"
             allowed = run["can_recover_native"] if native_recovery else run["can_restart_objective"]
@@ -5906,11 +5907,13 @@ class RoomService(RoomPromptMixin):
         try:
             return await self.objective_action(room_id, action, request_id, **binding, **extra)
         except RoomError as error:
-            # A restart whose own audit refused (private edits it cannot place,
-            # a session it cannot vouch for) falls back the same way a refused
-            # recovery does, instead of leaving the room where it was.
+            # A natural continue whose own audit refused (private edits it cannot
+            # place, a session it cannot vouch for, or delivered bytes that moved)
+            # uses the generic audited recovery. A direct restart request still
+            # keeps its binding conflict; neither path replays an old call.
             if (action not in {"restart-objective", "directed-objective"}
-                    or not (error.code.startswith("native_recovery_") or error.code in _GENERIC_RESTART_AFTER)):
+                    or not (error.code.startswith("native_recovery_") or error.code in _GENERIC_RESTART_AFTER
+                            or error.code == "objective_binding_changed")):
                 raise
             return await self._recover_native(room_id, request_id, **binding, **recover, _generic=True)
 

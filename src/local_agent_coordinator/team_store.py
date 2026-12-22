@@ -1354,7 +1354,7 @@ class TeamStore:
         if (not self.objectives.session_available(db, room_id, provider)
                 or is_lane(provider) and phase not in {"work", "review"}
                 or not (deferred_resume or self.objectives.can_dispatch(db, room_id))
-                or self._busy(db, room_id, provider) and not discussion):
+                or self._busy(db, room_id, provider) and phase != "user"):
             return False
         if not partner_inspection and not discussion and (phase != "work" or text is None):
             if self.partial_inspection_group_pending(db, room_id):
@@ -1574,24 +1574,24 @@ class TeamStore:
                                       "AND t.owner=? AND t.result_version=j.result_version AND t.status IN ('assigned','working','waiting_peer') "
                                       "AND json_extract(e.value_json,'$.kind')='native_partial_inspection_queued' LIMIT 1",
                                       (room_id, room_id, provider)).fetchone()
+        retired = json.loads(objective["retired_json"])
+        newly_retired = provider not in retired
+        retired.setdefault(provider, {"reason": reason, "at": self.store.clock(), "cleanup_confirmed": True})
+        db.execute("UPDATE objectives SET retired_json=? WHERE id=?", (json.dumps(retired), objective["id"]))
+        if newly_retired:
+            self.store._event(db, room_id, "partner_retired", sender="system", provider=provider,
+                              objective_id=objective["id"], code=reason)
         if correction or retained_partial:
             # Another provider's workspace contains the published version, not
             # this retained D. Ordinary owner transfer would replay its work.
             self.store._event(db, room_id, "native_metadata_correction_blocked", sender="system", provider=provider, code=reason)
             self.stop(db, room_id, "native_recovery_unpublished_changes")
             return True
-        retired = json.loads(objective["retired_json"])
-        newly_retired = provider not in retired
-        retired.setdefault(provider, {"reason": reason, "at": self.store.clock(), "cleanup_confirmed": True})
-        db.execute("UPDATE objectives SET retired_json=? WHERE id=?", (json.dumps(retired), objective["id"]))
         db.execute("UPDATE jobs SET status='cancelled',error=? WHERE room_id=? AND provider=? AND status='queued'",
                    (reason, room_id, provider))
         db.execute("UPDATE members SET status='needs_user',current_task=NULL WHERE room_id=? AND provider=?",
                    (room_id, provider))
         available = self.objectives.available_members(db, room_id)
-        if newly_retired:
-            self.store._event(db, room_id, "partner_retired", sender="system", provider=provider,
-                              objective_id=objective["id"], code=reason)
         if not available:
             self.stop(db, room_id, "all_partners_quota_exhausted")
             return True
@@ -4070,9 +4070,10 @@ class TeamStore:
             retained = any(self.pending_partial_inspection(db, room_id, task) is not None
                            for task in db.execute("SELECT * FROM shared_tasks WHERE run_id=? AND owner=? AND status='assigned'",
                                                   (team["current_run_id"], provider)).fetchall())
-            # The original work call receives this posted message in context.
-            # A separate build-mode chat call cannot publish/read a retained
-            # diff under the empty user-phase write scope.
+            # The running work call can read its inbox; the queued user call
+            # still guarantees a direct answer after that work ends. A separate
+            # build-mode chat call cannot publish/read a retained diff under the
+            # empty user-phase write scope.
             if retained and not limited:
                 continue
             if not self._queue(db, room_id, provider, "user", text=text) and held:

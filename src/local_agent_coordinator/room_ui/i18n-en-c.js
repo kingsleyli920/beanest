@@ -1381,4 +1381,11 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "「{p0}」：{p1}": "\"{p0}\": {p1}",
   "想补充的话（可不填），或不选上面的，直接写你的决定": "Anything to add (optional), or skip the options and write your own decision",
   "伙伴刚换了问题或选项，看看最新的再选。": "The partner just changed the question or its options. Check the latest ones and choose again.",
+  "有一步要你确认": "A step needs your confirmation",
+  "伙伴需要你决定": "A partner needs your decision",
+  "稍后处理": "Deal with it later",
+  "最近答复": "Latest answer",
+  "你问的：{p0}": "You asked: {p0}",
+  "阅读完整问题": "Read the full question",
+  "阅读完整答复": "Read the full answer",
 });

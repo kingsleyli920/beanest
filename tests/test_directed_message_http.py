@@ -84,7 +84,7 @@ class DirectedMessageHTTPTests(unittest.TestCase):
             time.sleep(0.005)
         self.fail("Temporary directed-message condition did not settle")
 
-    def test_busy_target_only_records_the_directed_supplement_without_an_extra_peer_call(self):
+    def test_busy_target_records_the_supplement_and_queues_its_direct_answer(self):
         snapshot = self.create_held_work()
         room, before = snapshot["room"]["id"], len(self.native.calls)
         body = self.body(snapshot)
@@ -99,7 +99,8 @@ class DirectedMessageHTTPTests(unittest.TestCase):
             release.set()
         final = self.settled(room)
         self.assertEqual(final["objective"]["status"], "complete")
-        self.assertEqual(self.user_calls, [])
+        self.assertEqual([call[0] for call in self.user_calls], ["claude"])
+        self.assertEqual(self.user_calls[0][1]["job"]["text"], body["text"])
         # Shared history remains visible, with the true addressee retained.
         review = next(call for call in self.native.calls if call["agent"] == "codex" and call["context"]["job"]["job_phase"] == "review")
         update = next(update for update in review["context"]["current_user_updates"] if update["text"] == body["text"])
@@ -122,7 +123,7 @@ class DirectedMessageHTTPTests(unittest.TestCase):
         self.releases["codex"].set()
         self.assertEqual(self.settled(room)["objective"]["status"], "complete")
 
-    def test_queued_target_uses_its_existing_job_without_adding_a_broadcast_job(self):
+    def test_queued_target_adds_only_its_own_direct_answer_job(self):
         released, queued = threading.Event(), threading.Event()
         original = self.service._guard_availability
         async def guard(members):
@@ -139,7 +140,7 @@ class DirectedMessageHTTPTests(unittest.TestCase):
             try:
                 code, value = self.request("POST", f"/api/rooms/{room}/messages", body)
                 self.assertEqual(code, 200, value)
-                self.assertEqual(len(value["jobs"]), count)
+                self.assertEqual(len(value["jobs"]), count + 1)
                 self.assertEqual(len(self.native.calls), 0)
                 self.assertEqual(next(event for event in reversed(value["events"]) if event["kind"] == "message")["recipient"], "codex")
             finally:
@@ -147,7 +148,7 @@ class DirectedMessageHTTPTests(unittest.TestCase):
                 for release in self.releases.values():
                     release.set()
             self.assertEqual(self.settled(room)["objective"]["status"], "complete")
-        self.assertEqual(self.user_calls, [])
+        self.assertEqual([call[0] for call in self.user_calls], ["codex"])
 
     def test_directed_resume_preserves_recipient_but_resumes_the_existing_whole_workflow(self):
         snapshot = self.create_held_work()

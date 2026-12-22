@@ -723,6 +723,18 @@ $('earlier-load').addEventListener('click', () => {
   else void loadEarlierDiscussion();
 });
 
+function renderLatestAnswer(snapshot) {
+  const card = $('latest-answer'); const latest = snapshot?.latest_answer || null;
+  const key = JSON.stringify([window.BeanestI18n.getLocale(), latest]);
+  if (card.dataset.fingerprint === key) return;
+  card.dataset.fingerprint = key; card.hidden = !latest; card.replaceChildren();
+  if (!latest) return;
+  card.append(element('h2', t("最近答复")),
+    element('p', t("你问的：{p0}", { p0: latest.question.text_preview || '' }), 'detail-caption'),
+    element('p', latest.answer.text_preview || '', 'latest-answer-preview'));
+  if (latest.question.text_truncated) appendBoundText(card, t("阅读完整问题"), latest.question.text_text_ref);
+  appendBoundText(card, t("阅读完整答复"), latest.answer.text_text_ref);
+}
 function renderEvents(snapshot, { preservePosition = false } = {}) {
   const roomId = snapshot?.room.id || null;
   const changedRoom = state.renderedRoom !== roomId;
@@ -736,6 +748,7 @@ function renderEvents(snapshot, { preservePosition = false } = {}) {
   renderEarlierDiscussion(snapshot);
   renderHistoryStatus(snapshot);
   renderFullGoal(snapshot);
+  renderLatestAnswer(snapshot);
   renderProgressRecords(snapshot, changedRoom);
   const collaborationChanged = renderCollaboration(snapshot);
   renderDocumentShortcuts(snapshot);

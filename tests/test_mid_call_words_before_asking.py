@@ -24,12 +24,18 @@ class WordsSaidDuringTheCall(pool.PoolService):
         self.spoken = asyncio.Event()
         self.blocks_left = 1
         self.resumed_with = []
+        self.direct_answers = []
 
     async def until_spoken(self):
         return self.spoken.is_set()
 
     async def handler(self, agent, context, cwd):
         task = context["task"]
+        if context["job"]["job_phase"] == "user":
+            self.direct_answers.append(context)
+            reply = native_reply(context, [])
+            reply["message"] = "Runware fits the remaining images; a Codex upgrade also covers general coding."
+            return reply
         if context["job"]["job_phase"] == "work" and task["id"] == "T1":
             self.works.append((context["self"], "T1"))
             if self.works.count((context["self"], "T1")) > 1:
@@ -126,6 +132,25 @@ class WordsSaidDuringTheCall(pool.PoolService):
         self.assertEqual(state["objective"]["status"], "needs_user", state["team"])
         self.assertEqual(self.resumed_with, [])
         self.assertEqual(len(self.events("objective_decision_required")), 1)
+
+    async def test_a_price_question_during_work_gets_a_direct_answer_before_the_existing_choice(self):
+        # Real regression: a busy partner only received the question in its inbox, then returned
+        # recharge options without ever completing a direct answer to the user's comparison.
+        self.plan = [pool.plan("T1")]
+        await self.create(["claude", "codex"])
+        owner = await self.owner_of_running_t1()
+        question = "Which is more economical, Runware or a Codex upgrade?"
+        await self.service.send_message(self.room_id, question, owner, "compare-prices", source="user")
+        queued = self.service.store.snapshot(self.room_id)["jobs"]
+        self.assertTrue(any(job["kind"] == "team_user" and job["status"] == "queued" and job["text"] == question
+                            for job in queued), "a busy partner leaves a real reply call queued")
+        self.spoken.set()
+        await self.settle()
+        self.assertTrue(self.direct_answers, "the question is answered by a real user-phase call")
+        self.assertTrue(any(event["sender"] not in {"user", "system"} and "Runware fits the remaining images" in event.get("text", "")
+                            and event["seq"] > self.events("task_blocked")[0]["seq"] for event in self.events("message")))
+        answering = [call for call in self.fake.calls if call["context"]["job"]["job_phase"] == "user"]
+        self.assertTrue(all("Directly answer the latest user question" in call["prompt"] for call in answering))
 
 
 if __name__ == "__main__":

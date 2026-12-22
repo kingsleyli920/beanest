@@ -148,7 +148,7 @@ const errorLabels = localizedLabels({
   native_recovery_unavailable: '这次恢复请求未完成，已有记录与成果保留。',
   native_recovery_cleanup_unconfirmed: '上次本机执行的清理尚未确认，暂时不能继续。',
   native_recovery_workspace_unavailable: '开发副本暂时无法安全核对，没有重新派发。',
-  native_recovery_unpublished_changes: '上一步留下的现场暂时核对不上，这一步还没接着做；豆窝会自己再试。',
+  native_recovery_unpublished_changes: '上一步留下的现场暂时核对不上，这一步还没接着做；需要重新核对后才能继续。',
   native_recovery_required: '上一步的结果还没核对完，要先接着原来的工作恢复。',
   no_available_partner: '现在没有能接活的伙伴：都停用了，或者正在调整。到“伙伴与额度”里启用一位，或邀请新的伙伴。',
   room_not_active: '这个任务现在不在进行中，还不能直接发消息。',
@@ -316,6 +316,16 @@ const workspaceApi = {
   projects: '/api/projects', partners: '/api/partners',
   partner: (id, action) => `/api/partners/${encodeURIComponent(id)}/${action}`,
 };
+const decisionSeenStorageKey = 'beanest:decision-seen-v1';
+function storedDecisionPromptSeen() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(decisionSeenStorageKey) || '[]');
+    return new Set(Array.isArray(saved) ? saved.filter((item) => typeof item === 'string') : []);
+  } catch { return new Set(); }
+}
+function preserveDecisionPromptSeen() {
+  try { localStorage.setItem(decisionSeenStorageKey, JSON.stringify([...state.decisionPromptSeen].slice(-256))); } catch { /* Memory still keeps this page's dismissal. */ }
+}
 const state = {
   rooms: [], selected: null, snapshot: null, target: 'all', targetExplicit: false, connected: false, connectionChecked: false,
   mode: 'text', modeExplicit: false, workMode: 'build', taskModes: ['text'], nativeProjectSupported: false, projectFingerprint: '', executionFingerprint: '',
@@ -346,7 +356,7 @@ const state = {
   drafts: new Map(), roomNodes: new Map(), eventNodes: new Map(), progressNodes: new Map(),
   renderedRoom: null, jobsFingerprint: '', collaborationFingerprint: '', unseen: 0,
   roomTabs: new Map(), nowFolded: new Set(), interruptingTool: null, deliveryPending: 0, earlierRuns: new Map(),
-  unfoldedTexts: new Set(), taskAnswerOptionsSupported: false,
+  unfoldedTexts: new Set(), taskAnswerOptionsSupported: false, decisionPrompt: null, decisionPromptSeen: storedDecisionPromptSeen(),
 };
 $('task-mode').value = 'text';
 
@@ -540,6 +550,65 @@ function fillingOptions(answers) {
     row.append(button);
   }
   return [row, element('p', t("点选项只会把回复填进输入框，确认后再发送。"), 'quick-note')];
+}
+function taskDecisionFingerprint(snapshot, task) {
+  return JSON.stringify([snapshot.room.id, task.id, task.result_version || 0,
+    task.block_cause, task.block_ask || task.blocked_reason || null]);
+}
+function closeTaskDecision({ restoreFocus = true } = {}) {
+  const prompt = state.decisionPrompt;
+  if (!prompt) return;
+  state.decisionPromptSeen.add(prompt.fingerprint);
+  preserveDecisionPromptSeen();
+  state.decisionPrompt = null; prompt.dialog.remove(); syncModalInert();
+  if (restoreFocus) $('message').focus({ preventScroll: true });
+}
+function openTaskDecision(snapshot, task) {
+  const fingerprint = taskDecisionFingerprint(snapshot, task);
+  if (state.decisionPromptSeen.has(fingerprint)) return;
+  closeNativeChangeDialog();
+  const dialog = element('section', '', 'lifecycle-confirm task-decision-dialog');
+  dialog.id = 'task-decision-dialog'; dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true');
+  dialog.setAttribute('aria-labelledby', 'task-decision-title');
+  const sheet = element('div', '', 'lifecycle-confirm-sheet task-decision-sheet');
+  const heading = element('h2', task.block_cause === 'permission_required' ? t("有一步要你确认") : t("伙伴需要你决定"));
+  heading.id = 'task-decision-title';
+  const question = element('p', blockedTaskReason(task), 'task-decision-question');
+  sheet.append(heading, element('p', task.title || '', 'detail-caption'), question);
+  const answers = fillingOptions(quickAnswers(task));
+  for (const node of answers) sheet.append(node);
+  const actions = element('div', '', 'task-decision-actions');
+  const later = element('button', t("稍后处理"), 'btn ghost'); later.type = 'button'; later.id = 'task-decision-later';
+  later.addEventListener('click', () => closeTaskDecision());
+  const answer = element('button', t("写回复"), 'btn pri'); answer.type = 'button'; answer.id = 'task-decision-answer';
+  answer.addEventListener('click', () => closeTaskDecision());
+  actions.append(later, answer); sheet.append(actions); dialog.append(sheet);
+  const prompt = { dialog, fingerprint, roomId: snapshot.room.id };
+  state.decisionPrompt = prompt; document.body.append(dialog); syncModalInert();
+  for (const node of answers) for (const control of dialogControls(node)) {
+    if (control.tagName === 'BUTTON') control.addEventListener('click', () => closeTaskDecision());
+  }
+  dialog.addEventListener('pointerdown', (event) => { if (event.target === dialog) closeTaskDecision(); });
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { event.preventDefault(); closeTaskDecision(); return; }
+    if (event.key !== 'Tab') return;
+    const controls = dialogControls(sheet).filter((control) => !control.disabled);
+    if (!controls.length) return;
+    event.preventDefault(); const index = controls.indexOf(document.activeElement);
+    controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus({ preventScroll: true });
+  });
+  later.focus({ preventScroll: true });
+}
+function maybePromptTaskDecision(snapshot) {
+  const tasks = (snapshot.team?.tasks || []).filter(taskNeedsUser);
+  if (state.decisionPrompt && (state.decisionPrompt.roomId !== snapshot.room.id
+      || !tasks.some((task) => taskDecisionFingerprint(snapshot, task) === state.decisionPrompt.fingerprint))) {
+    closeTaskDecision({ restoreFocus: false });
+  }
+  if (state.decisionPrompt || state.manager || state.taskOptions || state.runtimePopoverOpen || state.availabilityRecheck
+      || state.lifecycleConfirm || state.appearance || state.taskWithdraw || state.nativeChangeDialog) return;
+  const task = tasks.find((item) => !state.decisionPromptSeen.has(taskDecisionFingerprint(snapshot, item)));
+  if (task) openTaskDecision(snapshot, task);
 }
 // The question first, then what answers it (answer: the card's own control), then the background, folded.
 function blockedTaskBody(task, canAnswer, className, answer = null) {
@@ -2784,8 +2853,8 @@ async function refreshRuntimeOptions(id) {
   finally { state.runtimeRefreshId = null; renderRuntimeSettings(); }
 }
 function syncModalInert() {
-  document.querySelector('.app-shell').inert = !!(state.manager || state.taskOptions || state.runtimePopoverOpen || state.availabilityRecheck || state.lifecycleConfirm || state.appearance || state.taskWithdraw || state.nativeChangeDialog);
-  $('workspace-manager').inert = !!(state.lifecycleConfirm || state.availabilityRecheck || state.appearance || state.nativeChangeDialog);
+  document.querySelector('.app-shell').inert = !!(state.manager || state.taskOptions || state.runtimePopoverOpen || state.availabilityRecheck || state.lifecycleConfirm || state.appearance || state.taskWithdraw || state.nativeChangeDialog || state.decisionPrompt);
+  $('workspace-manager').inert = !!(state.lifecycleConfirm || state.availabilityRecheck || state.appearance || state.nativeChangeDialog || state.decisionPrompt);
 }
 function dialogControls(container) {
   const controls = [];
@@ -7250,6 +7319,7 @@ function applySnapshot(snapshot, { stale = false } = {}) {
   renderEvents(snapshot);
   renderControls();
   if (stale) return;
+  maybePromptTaskDecision(snapshot);
   void refreshRoomMedia();
   void refreshCodeStatus();
 }
@@ -7257,6 +7327,7 @@ function applySnapshot(snapshot, { stale = false } = {}) {
 async function selectRoom(id, { restoringLocation = false } = {}) {
   if (!uuidPattern.test(id) || state.deletedRooms.has(id) || state.busy && !canDetachPendingRequest()) return;
   detachMessageForNavigation();
+  if (state.decisionPrompt?.roomId !== id) closeTaskDecision({ restoreFocus: false });
   closeNativeChangeDialog();
   if (state.selected !== id) clearActionError();
   closeTaskOptions({ restoreFocus: false });
@@ -7272,6 +7343,16 @@ async function selectRoom(id, { restoringLocation = false } = {}) {
   state.forkSource = null;
   state.snapshot = null;
   state.staleRoom = null;
+  $('empty-room').hidden = true;
+  const remembered = rememberedSnapshot(id);
+  if (remembered) applySnapshot(remembered, { stale: true });
+  else {
+    $('events').replaceChildren(element('li', t("正在读取已保存的对话…"), 'detail-caption'));
+    state.renderedRoom = `loading:${id}`;
+    state.eventNodes.clear();
+    renderProgressRecords(null, true);
+    renderRooms(); renderMembers(null); renderControls();
+  }
   await loadComposerDraft(id);
   if (state.selected !== id || epoch !== state.epoch) return;
   const draft = state.drafts.get(id);
@@ -7284,16 +7365,7 @@ async function selectRoom(id, { restoringLocation = false } = {}) {
   state.target = unresolved?.request.body?.target || draft?.target || 'all';
   state.targetExplicit = draft?.targetExplicit ?? true;
   state.workMode = draft?.workMode || 'build';
-  $('empty-room').hidden = true;
-  const remembered = rememberedSnapshot(id);
-  if (remembered) applySnapshot(remembered, { stale: true });
-  else {
-    $('events').replaceChildren(element('li', t("正在读取已保存的对话…"), 'detail-caption'));
-    state.renderedRoom = `loading:${id}`;
-    state.eventNodes.clear();
-    renderProgressRecords(null, true);
-    renderRooms(); renderMembers(null); renderControls();
-  }
+  renderControls();
   try {
     const snapshot = await readRoomSnapshot(id);
     if (epoch !== state.epoch || state.selected !== id) return;

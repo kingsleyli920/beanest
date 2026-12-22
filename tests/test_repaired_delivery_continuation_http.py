@@ -138,7 +138,7 @@ class RepairedDeliveryContinuationHTTPTests(unittest.TestCase):
     def test_cancelled_after_accepted_same_path_repairs_continues_without_replaying_work(self):
         self.resume_and_complete(self.bootstrap_stopped())
 
-    def test_real_canonical_drift_still_rejects_continue_without_dispatch(self):
+    def test_real_canonical_drift_uses_audited_recovery_for_natural_continue(self):
         stopped = self.bootstrap_stopped()
         project = self.service._project(self.room_id)
         original = project.files_for_paths(["src/a.txt"])[0]
@@ -146,11 +146,17 @@ class RepairedDeliveryContinuationHTTPTests(unittest.TestCase):
             "path": "src/a.txt", "previous_sha256": original["sha256"], "content": "Later canonical bytes.\n"}])
         code, current = self.request("GET", f"/api/rooms/{self.room_id}")
         self.assertEqual(code, 200)
-        calls = len(self.native.calls)
-        code, rejected = self.request("POST", f"/api/rooms/{self.room_id}/messages", self.continue_body(current))
-        self.assertEqual((code, rejected.get("error")), (409, "objective_binding_changed"))
-        self.assertEqual(len(self.native.calls), calls)
-        self.assertEqual(current["current_run"]["id"], stopped["current_run"]["id"])
+        old_rows = self.job_rows([job["id"] for job in stopped["jobs"]])
+        code, response = self.request("POST", f"/api/rooms/{self.room_id}/messages", self.continue_body(current))
+        self.assertEqual(code, 200, {"error": response.get("error")})
+        self.resume_release.set()
+        final = self.settled(self.room_id)
+        self.assertEqual(final["objective"]["status"], "complete", final["team"])
+        self.assertNotEqual(final["current_run"]["id"], stopped["current_run"]["id"])
+        self.assertTrue(any(event["kind"] == "native_recovery_started" for event in final["events"]))
+        self.assertTrue(any(event["kind"] == "message" and event.get("sender") == "user"
+                            and event.get("text") == "继续" for event in final["events"]))
+        self.assertEqual(self.job_rows([job["id"] for job in stopped["jobs"]]), old_rows)
 
     def test_old_run_file_binding_stays_on_its_repaired_bytes_after_a_later_canonical_commit(self):
         first = self.resume_and_complete(self.bootstrap_stopped())

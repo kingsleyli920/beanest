@@ -91,10 +91,15 @@ class StoreSnapshotCostTests(unittest.TestCase):
             third = self.store.create_room("Another large fixture", "claude", str(uuid4()))[0]
             append(third, 130)
             timeline(third)
-            self.assertNotIn(self.room, self.store._timelines)
+            self.assertIn(self.room, self.store._timelines)
             self.assertIn(third, self.store._timelines)
+            fourth = self.store.create_room("One large fixture too many", "claude", str(uuid4()))[0]
+            append(fourth, 140)
+            timeline(fourth)
+            self.assertNotIn(self.room, self.store._timelines)
+            self.assertIn(fourth, self.store._timelines)
             sizes = [len(item[0]) for item in self.store._timelines.values()]
-            self.assertLessEqual(sum(size > 60 for size in sizes), 1)
+            self.assertLessEqual(sum(size > 60 for size in sizes), 2)
             self.assertLessEqual(sum(size for size in sizes if size <= 60), 60)
 
     def test_event_page_uses_one_indexed_range_without_per_event_queries(self):

@@ -342,6 +342,12 @@ async function browser({ language = 'zh-CN', languageStorage = new Map(), agents
     document, requests, storage, location,
     refresh: () => vm.runInContext("refresh()", context),
     remembers: (id) => vm.runInContext(`rememberedSnapshots.has(${JSON.stringify(id)})`, context),
+    holdDraft() {
+      const gate = deferred(); context.testDraftGate = gate;
+      context.testDraftOriginal = vm.runInContext('loadComposerDraft', context);
+      vm.runInContext('loadComposerDraft = async (id) => { await testDraftGate.promise; return testDraftOriginal(id); }', context);
+      return { release: async () => { gate.resolve(); await settle(); } };
+    },
     dispatchPending(request) { context.testPending = structuredClone(request); return vm.runInContext("state.pending = testPending; submitPending()", context); },
     async windowEvent(type) { for (const listener of windowEvents.get(type) || []) listener({ type }); await settle(); },
     expireDetachedReceipts() { vm.runInContext("for (const entry of state.sidelinedRequests.values()) if (entry.receipt === 'sending') entry.receipt = 'unknown';", context); },
@@ -6808,7 +6814,7 @@ test('a definitive native continuation rejection stays beside the composer acros
   } });
   ui.type('保留未发送的下一项要求'); await ui.click('recover-native');
   assert.equal(ui.get('pending-request').hidden, true); assert.equal(ui.get('action-error').hidden, false);
-  assert.equal(ui.get('action-error').textContent, '上一步留下的现场暂时核对不上，这一步还没接着做；豆窝会自己再试。');
+  assert.equal(ui.get('action-error').textContent, '上一步留下的现场暂时核对不上，这一步还没接着做；需要重新核对后才能继续。');
   assert.doesNotMatch(ui.get('action-error').textContent, /请先处理|副本|内部|审批/); assert.equal(ui.get('message').value, '保留未发送的下一项要求');
   await ui.poll(); await ui.poll();
   assert.equal(ui.get('action-error').hidden, false); assert.match(ui.get('action-error').textContent, /这一步还没接着做/); assert.equal(ui.posts().length, 1);
@@ -6859,6 +6865,18 @@ test('an exact room hash restores the same chat with GET only and explicit new t
   await ui.click('new-room'); assert.equal(ui.location.hash, '');
   saved.room.status = 'running'; const explicitNew = await browser({ rooms: [saved.room], saved, selectSaved: false, locationHash: ui.location.hash });
   assert.equal(explicitNew.get('room-title').textContent, '新任务'); assert.equal(explicitNew.posts().length, 0);
+});
+
+test('restoring a room hash keeps its current task decision open until the user dismisses it', async () => {
+  const saved = currentTaskBlockFixture();
+  const ui = await browser({ rooms: [saved.room], saved, selectSaved: false, locationHash: `#room=${roomId}`,
+    executionPolicySupport: true, naturalContinuationSupport: true });
+  assert.ok(ui.document.getElementById('task-decision-dialog'), 'cold restoration does not close the question it just opened');
+  await ui.click('task-decision-later');
+  assert.equal(ui.document.getElementById('task-decision-dialog'), null);
+  await ui.poll();
+  assert.equal(ui.document.getElementById('task-decision-dialog'), null);
+  assert.equal(ui.posts().length, 0);
 });
 
 test('an archived exact hash is readable without restore and invalid or absent UUID hashes never select another room', async () => {
@@ -10738,6 +10756,71 @@ test('current bound task block shows one actionable literal question with its st
   assert.match(ui.get('collaboration-outcome').textContent, /继续时沿用当前权限设置/);
   assert.equal(ui.posts().length, 0);
 });
+test('a real task decision opens one actionable dialog, fills the reply without sending, and stays dismissed on polling', async () => {
+  // Catches a real permission question buried under a long board with no visible way to answer it.
+  const saved = currentTaskBlockFixture();
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, naturalContinuationSupport: true });
+  const dialog = ui.document.getElementById('task-decision-dialog');
+  assert.ok(dialog, 'the current task question is visible immediately');
+  assert.equal(dialog.getAttribute('role'), 'dialog');
+  assert.match(dialog.textContent, /有一步要你确认/);
+  assert.match(dialog.textContent, /需要权限确认/);
+  const choices = descendants(dialog).filter((node) => node.tagName === 'BUTTON' && node.textContent.includes('同意，按原计划做'));
+  assert.equal(choices.length, 1);
+  choices[0].fire('click'); await settle();
+  assert.equal(ui.document.getElementById('task-decision-dialog'), null);
+  assert.match(ui.get('message').value, /同意「核对文件修改」需要的权限/);
+  assert.equal(ui.document.activeElement, ui.get('message'));
+  assert.equal(ui.posts().length, 0, 'choosing only fills the reply; it never submits by itself');
+  await ui.poll();
+  assert.equal(ui.document.getElementById('task-decision-dialog'), null, 'the same evidence does not nag again');
+  assert.equal(ui.posts().length, 0);
+});
+
+test('a dismissed task decision stays closed when continuation starts a new run, but new evidence reopens it', async () => {
+  const saved = currentTaskBlockFixture();
+  saved.team.tasks[0].block_ask = { question: '需要确认当前密钥和费用吗？', options: [] };
+  saved.team.tasks[0].blocked_reason = '最初背景。';
+  const languageStorage = new Map();
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, naturalContinuationSupport: true, languageStorage });
+  await ui.click('task-decision-later');
+  saved.current_run = { ...saved.current_run, id: '11111111-1111-4111-8111-111111111111' };
+  saved.team.tasks[0].assignment_epoch = (saved.team.tasks[0].assignment_epoch || 0) + 1;
+  saved.team.tasks[0].blocked_reason += '补充背景不改变问题。';
+  await ui.poll();
+  assert.equal(ui.document.getElementById('task-decision-dialog'), null, 'a new run, handoff or more background is not new question evidence');
+  const reopened = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, naturalContinuationSupport: true, languageStorage });
+  assert.equal(reopened.document.getElementById('task-decision-dialog'), null, 'reopening the page preserves the dismissal');
+  saved.team.tasks[0].block_ask.question = '需要主创确认新的费用上限吗？';
+  await ui.poll();
+  assert.ok(ui.document.getElementById('task-decision-dialog'), 'changed question evidence opens again');
+  assert.equal(ui.posts().length, 0);
+});
+
+test('the latest answer is visible outside an older paged timeline and reads its exact full text on demand', async () => {
+  const saved = snapshot();
+  const full = 'Runware 更适合剩下的图，Codex 升级则同时覆盖代码工作。'.repeat(20);
+  const ref = { kind: 'event_text', room_id: roomId, seq: 99, sha256: createHash('sha256').update(full).digest('hex') };
+  saved.latest_answer = {
+    question: { seq: 88, text_preview: 'Runware 和 Codex 哪个划算？', text_truncated: false },
+    answer: { seq: 99, provider: 'claude', text_preview: full.slice(0, 240), text_truncated: true, text_text_ref: ref },
+  };
+  const ui = await browser({ rooms: [saved.room], saved, route(request) {
+    if (request.path.startsWith(`/api/rooms/${roomId}/text?`)) return { room_id: roomId, ...ref, text: full, truncated: false };
+  } });
+  const card = ui.get('latest-answer');
+  assert.equal(card.hidden, false);
+  assert.match(card.textContent, /最近答复/);
+  assert.match(card.textContent, /Runware 和 Codex 哪个划算/);
+  assert.ok(card.textContent.includes(full.slice(0, 240)));
+  assert.equal(ui.get('events').textContent.includes(full.slice(0, 240)), false, 'the answer is not in the current event page');
+  const siblings = Array.from(card.parentNode.children);
+  assert.ok(siblings.indexOf(card) > siblings.indexOf(ui.get('events')), 'the answer follows the timeline and stays visible at the latest scroll position');
+  const details = descendants(card).find((node) => node.tagName === 'DETAILS' && node.textContent.includes('阅读完整答复'));
+  details.open = true; details.fire('toggle'); await settle();
+  assert.equal(descendants(details).find((node) => node.tagName === 'PRE').textContent, full);
+});
+
 test('a long list of decisions in the now card can be folded away and stays scrollable inside the card', async () => {
   // Catches the real 九烛 room: seven long decision cards (one with its technical details open) filled the window,
   // pushed the board and the send button out of view, and nothing could fold them.
@@ -13705,6 +13788,22 @@ test('switching back to a room seen before draws its last state at once, then it
   assert.equal(ui.posts().length, 0);
 });
 
+test('a remembered room is selected and drawn before its draft lookup finishes', async () => {
+  // Catches a click looking dead while IndexedDB is slow: selection and the saved room must paint first.
+  const { ui, hold, open } = await switchingBrowser();
+  if (ui.document.getElementById('task-decision-dialog')) await ui.click('task-decision-later');
+  await open(roomB);
+  const draft = ui.holdDraft(); const read = hold(roomId);
+  await open(roomId);
+  assert.equal(ui.get('room-title').textContent, '完成这份虚构的小工具');
+  assert.match(ui.get('events').textContent, /是否改用第 22 日阶段验收/);
+  assert.doesNotMatch(ui.get('events').textContent, /B 房间已有的回复/);
+  assert.equal(ui.get('room-refreshing').hidden, false);
+  await draft.release(); await read.release();
+  assert.equal(ui.get('room-refreshing').hidden, true);
+  assert.equal(ui.posts().length, 0);
+});
+
 test('while a remembered state is shown nothing that changes the room can be used, and all of it comes back with the fresh state', async () => {
   // Catches: sending, answering a task, picking an option, pausing or stopping on a state that may already be out of date.
   const { ui, hold, open } = await switchingBrowser();
@@ -13815,4 +13914,16 @@ test('a room deleted elsewhere is not drawn from its remembered state once the w
   remove(roomId); await ui.poll();
   assert.equal(ui.remembers(roomId), false);
   assert.equal(ui.posts().length, 0);
+});
+
+
+test('an exhausted scene recovery never promises another automatic try in its reason', async () => {
+  const saved = restartSnapshot();
+  saved.objective.stop_reason = 'native_recovery_unpublished_changes';
+  saved.team = { phase: 'stopped', stop_reason: 'native_recovery_unpublished_changes', tasks: [] };
+  saved.stop_kind = null; saved.auto_recovery = { code: 'native_recovery_unpublished_changes', attempts: 3, limit: 3, spent: true };
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true, continuousObjectiveSupport: true });
+  assert.match(ui.get('now-title').textContent, /同一处自动接着做了 3 次/);
+  assert.match(ui.get('now-text').textContent, /需要重新核对后才能继续/);
+  assert.doesNotMatch(ui.get('now-card').textContent, /会自己再试|稍后自动再试/);
 });

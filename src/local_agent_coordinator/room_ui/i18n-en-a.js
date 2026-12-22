@@ -139,7 +139,7 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "这次恢复请求未完成，已有记录与成果保留。": "This recovery request did not complete. Existing records and deliveries are preserved.",
   "上次本机执行的清理尚未确认，暂时不能继续。": "Cleanup of the previous local execution is unconfirmed. Work cannot continue yet.",
   "开发副本暂时无法安全核对，没有重新派发。": "The development copy cannot be safely checked yet. No work was redispatched.",
-  "上一步留下的现场暂时核对不上，这一步还没接着做；豆窝会自己再试。": "What the last step left behind does not match its records yet, so this step has not continued. Beanest will try again by itself.",
+  "上一步留下的现场暂时核对不上，这一步还没接着做；需要重新核对后才能继续。": "What the last step left behind does not match its records yet, so this step has not continued. The scene must be checked before work continues.",
   "上一步的结果还没核对完，要先接着原来的工作恢复。": "The last step's result is not checked yet; the original work has to be resumed first.",
   "现在没有能接活的伙伴：都停用了，或者正在调整。到“伙伴与额度”里启用一位，或邀请新的伙伴。": "No partner can take work right now: all are turned off or being changed. Turn one on under Partners & quota, or invite another.",
   "这个任务现在不在进行中，还不能直接发消息。": "This task is not in progress right now, so a message cannot be sent yet.",

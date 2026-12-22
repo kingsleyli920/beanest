@@ -447,3 +447,42 @@ class ScopeReferenceTests(unittest.TestCase):
                     self.assertEqual(proposal["scope"], "current_goal", case)
             finally:
                 store.close()
+
+
+class LatestAnswerProjectionTests(unittest.TestCase):
+    def test_latest_direct_answer_is_linked_to_its_question_and_exact_text_reference(self):
+        from local_agent_coordinator import room_projection
+        room_id, job_id = str(uuid4()), str(uuid4())
+        question = "Which option is more economical?"
+        answer = "Runware is cheaper for the remaining images. " * 30
+        events = [
+            {"seq": 1, "kind": "message", "sender": "user", "text": question},
+            {"seq": 2, "kind": "job_created", "job_id": job_id},
+            {"seq": 3, "kind": "message", "sender": "claude", "job_id": job_id, "text": answer},
+        ]
+        snapshot = {"room": {"id": room_id, "goal": "Fictional goal", "work_mode": "build", "runtime_settings": None}, "events": events,
+                    "jobs": [{"id": job_id, "provider": "claude", "kind": "team_user", "status": "completed",
+                              "text": question, "parent_id": None, "error": None}],
+                    "current_run": None, "runs": [], "team": {"tasks": []}, "objective": None,
+                    "native_executions": [], "executions": [], "members": []}
+        state = room_projection.room_state(snapshot, {}, lambda job: "read_only")
+        latest = state["latest_answer"]
+        self.assertEqual(latest["question"]["text_preview"], question)
+        self.assertEqual(latest["question"]["seq"], 1)
+        self.assertTrue(latest["answer"]["text_truncated"])
+        self.assertEqual(latest["answer"]["text_preview"], answer[:room_projection.TEXT_PREVIEW_CHARACTERS])
+        self.assertEqual(latest["answer"]["text_text_ref"],
+                         {"kind": "event_text", "room_id": room_id, "seq": 3,
+                          "sha256": hashlib.sha256(answer.encode()).hexdigest()})
+
+    def test_host_only_user_phase_text_is_not_mistaken_for_a_user_question(self):
+        from local_agent_coordinator import room_projection
+        room_id, job_id = str(uuid4()), str(uuid4())
+        events = [{"seq": 1, "kind": "job_created", "job_id": job_id},
+                  {"seq": 2, "kind": "message", "sender": "claude", "job_id": job_id, "text": "Host-generated update."}]
+        snapshot = {"room": {"id": room_id, "goal": "Fictional goal", "work_mode": "build", "runtime_settings": None}, "events": events,
+                    "jobs": [{"id": job_id, "provider": "claude", "kind": "team_user", "status": "completed",
+                              "text": "Host-generated prompt", "parent_id": None, "error": None}],
+                    "current_run": None, "runs": [], "team": {"tasks": []}, "objective": None,
+                    "native_executions": [], "executions": [], "members": []}
+        self.assertIsNone(room_projection.room_state(snapshot, {}, lambda job: "read_only")["latest_answer"])

@@ -146,7 +146,7 @@ class ObjectiveStore:
         subject). From the third the caller hands the task back to the team
         or, where there is no task to hand back, the objective stops with
         objective_no_progress, a stop the host continues by itself after a
-        growing pause.
+        growing pause, up to the same per-stop automatic-attempt limit.
         """
         objective = self.current(db, room_id)
         if objective is None or json.loads(objective["policy_json"])["mode"] != "autonomous":

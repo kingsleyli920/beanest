@@ -4,7 +4,7 @@ Anything the user's 继续 would fix is continued by the host. A stop that
 comes back with no new progress is continued again after a growing pause.
 Only the explicit lists below wait for the user; every other code, including
 ones added later, continues automatically, until the host has tried the same
-task TASK_AUTO_ATTEMPTS times since the user last spoke.
+task (or a stop without one) TASK_AUTO_ATTEMPTS times since the user last spoke.
 
 The host does not judge the partners' progress or scope for them: repeated
 identical results and a checkpoint that wants to keep going are theirs to
@@ -25,7 +25,7 @@ BY_HOST = contextvars.ContextVar("beanest_by_host", default=False)
 # result that met a conflict back to its partner. Then the
 # task waits for the user, who is told why; each continue the user presses is
 # one more try, and anything the user says starts the count again. Worst case
-# per stuck task: six tries in about two hours (the host's pauses grow 15 s, 1,
+# per stuck task or taskless stop: six tries in about two hours (pauses grow 15 s, 1,
 # 5, 15, 30, 60 min; a retry in place or a correction goes at once), each one
 # work call, at most with a read-only scene check before it and three resumes
 # after a model-service error: about 30 calls, where the host used to go on

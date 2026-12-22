@@ -44,6 +44,13 @@ class FolderDisplaySnapshotTests(unittest.TestCase):
         with patch.object(self.workspace, "_raw", side_effect=AssertionError("Warm display reloaded text")):
             self.assertEqual(self.workspace.display_snapshot(), (metadata, digest))
 
+    def test_display_and_path_metadata_use_shared_read_locks(self):
+        self.seed()
+        with patch.object(self.workspace, "_locked", wraps=self.workspace._locked) as locked:
+            self.workspace.display_snapshot()
+            self.workspace.metadata_for_paths(["report.txt"])
+        self.assertEqual([call.kwargs for call in locked.call_args_list], [{"shared": True}, {"shared": True}])
+
     def test_new_revision_and_owner_metadata_recompute_exact_binding(self):
         self.seed()
         self.edit("one")

@@ -1367,6 +1367,9 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         final = await self.service.read_room(room_id)
         self.assertEqual(final["team"]["stop_reason"], "native_recovery_unpublished_changes")
+        self.assertEqual(final["objective"]["retired_partners"]["claude"]["reason"], "subscription_limit_reached")
+        with self.service.store._connection() as db:
+            self.assertNotIn("claude", self.service.store._team.objectives.available_members(db, room_id))
         self.assertEqual(len(self.fake.calls[start:]), 1)
         self.assertEqual(self.fake.calls[-1]["agent"], "claude")
         self.assertEqual(self.service._project(room_id).snapshot()["revision"], 1)

@@ -92,6 +92,29 @@ class EventTimelineCacheTests(unittest.TestCase):
             self.assertIn(rooms[0], self.store._timelines)
         self.assertEqual(self.texts(self.store.snapshot(rooms[1])), ["event"])
 
+    def test_two_large_rooms_do_not_evict_each_other_and_the_cache_still_bounds_their_count(self):
+        # Catches the two working rooms on 2026-12-19: 183k and 70k events each,
+        # both over the ordinary budget, forcing a full decode on every other read.
+        other, _ = self.store.create_room("Second fictional large room", "claude", str(uuid4()))
+        third, _ = self.store.create_room("Third fictional large room", "claude", str(uuid4()))
+        for room in (self.room, other, third):
+            for index in range(7):
+                self.note(f"event {index}", room)
+
+        with patch.object(RoomStore, "_TIMELINE_EVENTS", 5):
+            self.store.snapshot(self.room)
+            self.store.snapshot(other)
+            self.assertEqual({self.room, other} - set(self.store._timelines), set())
+            with patch("local_agent_coordinator.room_store.json.loads", wraps=json.loads) as decode:
+                for room in (other, self.room, other, self.room):
+                    self.assertEqual(self.texts(self.store.snapshot(room)), [f"event {index}" for index in range(7)])
+                    self.assertEqual({self.room, other} - set(self.store._timelines), set())
+            self.assertEqual(decode.call_count, 0, "alternating large rooms decoded their retained history again")
+
+            self.store.snapshot(third)
+            self.assertNotIn(other, self.store._timelines)
+            self.assertEqual({self.room, third} - set(self.store._timelines), set())
+
     def test_a_display_read_shares_the_decoded_events_and_any_other_read_copies_them(self):
         # Catches: every rebuild of what the window shows copying each event of
         # a long room (156,000 dicts in one real room, a fifth of a second and

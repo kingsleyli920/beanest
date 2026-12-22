@@ -257,9 +257,8 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         """The held call has started and codex has no call queued or running.
 
         Work starts on the author's list while codex may still be planning. A
-        message to a partner busy with a call is not sent as a call of its own
-        (it is read in that partner's next call), so a question to codex is
-        asked once codex is free to answer it.
+        message to a busy partner leaves a queued user call, so the question is
+        answered directly once codex's current work ends.
         """
         await within(self.work_started.wait(), 5)
         await poll_async(lambda: any(job["provider"] == "codex" and job["status"] in {"queued", "working"}
@@ -282,6 +281,12 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         await self.watchdog(room_id, passes=6)
         final = await self.service.read_room(room_id)
+        if final["objective"]["status"] != "complete":
+            state = self.service._auto_continues.get(room_id)
+            self.assertIsNotNone(state, final["team"])
+            await self.service._auto_continue(room_id, *state["key"])
+            await self.settle()
+            final = await self.service.read_room(room_id)
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
         self.assertEqual(len(self.answered_by("codex", QUESTION)), 3)
 
@@ -344,6 +349,14 @@ class InterruptedUserMessages(unittest.IsolatedAsyncioTestCase):
     async def delivered_once(self, room_id):
         await self.settle()
         final = await self.service.read_room(room_id)
+        if final["objective"]["status"] != "complete":
+            # The direct answer can finish after the host already scheduled its recovery.
+            # Exercise that pending recovery without sleeping through its retry delay.
+            state = self.service._auto_continues.get(room_id)
+            self.assertIsNotNone(state, final["team"])
+            await self.service._auto_continue(room_id, *state["key"])
+            await self.settle()
+            final = await self.service.read_room(room_id)
         self.assertEqual(sum(event["kind"] == "message" and event.get("text") == NOTE for event in final["events"]), 1)
         self.assertTrue(any(NOTE in call["prompt"] for call in self.fake.calls))
         self.assertEqual(final["objective"]["status"], "complete", final["team"])

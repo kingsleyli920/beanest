@@ -332,6 +332,21 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.strip(), "blocked")
 
+    def test_shared_read_lock_allows_another_reader_and_still_excludes_a_writer(self):
+        script = (
+            "import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDWR)\n"
+            "try: fcntl.flock(fd,(fcntl.LOCK_SH if sys.argv[2]=='read' else fcntl.LOCK_EX)|fcntl.LOCK_NB)\n"
+            "except BlockingIOError: print('blocked')\n"
+            "else: print('acquired')\n"
+            "finally: os.close(fd)\n"
+        )
+        lock = str(self.root / ("." + self.room + ".lock"))
+        with self.workspace._locked(shared=True):
+            results = [subprocess.run([sys.executable, "-c", script, lock, mode],
+                                      capture_output=True, text=True, timeout=5) for mode in ("read", "write")]
+        self.assertEqual([result.returncode for result in results], [0, 0])
+        self.assertEqual([result.stdout.strip() for result in results], ["acquired", "blocked"])
+
     def test_batch_failure_has_no_partial_files_or_owner_claims(self):
         first = self.workspace.apply("claude", "first", 0, [file()])
         before = self.workspace.snapshot()

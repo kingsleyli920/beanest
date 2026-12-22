@@ -66,6 +66,34 @@ def replace_text(record, field, kind, room_id, **identity):
     return {key: value for key, value in record.items() if key != field} | text_fields(field, record.get(field), kind, room_id, **identity)
 
 
+def _latest_user_answer(snapshot):
+    room_id = snapshot["room"]["id"]
+    reply_jobs = {job["id"]: job for job in snapshot.get("jobs", []) if job.get("kind") == "team_user"}
+    questions, answered = {}, {}
+    latest_by_text = {}
+    for event in snapshot.get("events", []):
+        kind, job_id, sender = event.get("kind"), event.get("job_id"), event.get("sender")
+        text = event.get("text")
+        if kind == "message" and sender in {"user", "mcp"} and isinstance(text, str) and text:
+            latest_by_text[text] = event
+        elif kind == "job_created" and job_id in reply_jobs:
+            question = latest_by_text.get(reply_jobs[job_id].get("text"))
+            if question is not None:
+                answered[job_id] = question
+        elif kind == "message" and not event.get("native_progress") and sender not in {"user", "system"}:
+            question = answered.get(job_id)
+            if question is not None and isinstance(text, str) and text:
+                answered[job_id] = (question, event)
+    latest = max((item for item in answered.values() if isinstance(item, tuple)), key=lambda item: item[1]["seq"], default=None)
+    if latest is None:
+        return None
+    question, answer = latest
+    return {"question": {"seq": question["seq"], **text_fields("text", question["text"], "event_text", room_id, seq=question["seq"])},
+            "answer": {"seq": answer["seq"], "job_id": answer.get("job_id"), "provider": answer.get("sender"),
+                       "created_at": answer.get("created_at"), "run_id": answer.get("run_id"),
+                       **text_fields("text", answer["text"], "event_text", room_id, seq=answer["seq"])}}
+
+
 def compact_rooms(result):
     rooms = []
     for room in result["rooms"]:
@@ -118,6 +146,7 @@ def room_state(snapshot, roles, permission_for, *, job_ids=None):
     through = events[-1]["seq"] if events else 0
     result = {**snapshot, "projection": "room_state_v1", "through_seq": through,
               "event_count": len(events), "events": []}
+    result["latest_answer"] = _latest_user_answer(snapshot)
     result["room"] = replace_text(snapshot["room"], "goal", "room_goal", room_id)
     current = snapshot.get("current_run")
     referenced_runs = {current["id"]} if current else set()
