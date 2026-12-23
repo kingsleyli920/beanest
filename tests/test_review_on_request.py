@@ -4,6 +4,7 @@ Not asked: the task counts as done at once, marked as not shown to anyone. Asked
 reviews it, or, when there is none, another session of the same partner. Real SQLite task boards,
 private trees and the real native room service; provider transport is fake.
 """
+import json
 import unittest
 from uuid import uuid4
 
@@ -85,6 +86,31 @@ class ReviewOnRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(job["kind"], job["provider"]) for job in jobs if job["kind"] in {"team_work", "team_review"}],
                          [("team_work", "claude"), ("team_review", "claude~x2")])
         self.assertEqual(final["team"]["phase"], "ready_for_user")
+
+    async def test_the_only_partner_still_available_uses_a_fresh_session_for_a_requested_review(self):
+        calls = []
+        partner = self.partner(calls, {"T1": True})
+        def handler(agent, context, cwd):
+            if context["job"]["job_phase"] == "work":
+                with self.service.store._connection(write=True) as db:
+                    db.execute("UPDATE members SET status='needs_user' WHERE room_id=? AND provider='codex'", (created_room_id,))
+                    db.execute("UPDATE objectives SET retired_json=? WHERE room_id=?",
+                               (json.dumps({"codex": {"reason": "agent_quota_exhausted", "cleanup_confirmed": True}}), created_room_id))
+            return partner(agent, context, cwd)
+        self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}
+        created = await self.service.create_room(
+            "Update the existing value and preserve notes.", "claude", str(uuid4()), mode="native_project",
+            project_id=self.registration["project"]["id"], participants=["claude", "codex"], work_mode="build",
+            runtime_settings={"permission": "full_access", "members": {}}, execution_policy={"mode": "autonomous"})
+        created_room_id = created["room"]["id"]
+        await self.settle()
+        final = await self.service.read_room(created_room_id)
+        self.assertEqual([(task["status"], task["review_kind"]) for task in final["team"]["tasks"]],
+                         [("accepted", "clone_review")])
+        jobs = self.service.store.snapshot(created_room_id, events=False)["jobs"]
+        self.assertEqual([(job["kind"], job["provider"]) for job in jobs if job["kind"] in {"team_work", "team_review"}],
+                         [("team_work", "claude"), ("team_review", "claude~x2")])
 
     async def test_only_a_requested_review_goes_to_the_other_partner(self):
         # Catches every result being sent for review whatever its author asked, or a requested one skipped.
