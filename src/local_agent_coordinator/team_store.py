@@ -4560,6 +4560,14 @@ class TeamStore:
         choices = roles.prefer([provider for provider in members if provider != partner_of(task["owner"])], "review",
                                self._abilities(db, room_id))
         if choices:
+            failed = {row[0] for row in db.execute(
+                "SELECT DISTINCT j.provider FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
+                "WHERE t.room_id=? AND t.task_id=? AND t.phase='review' AND t.result_version=? "
+                "AND j.status='unknown' AND j.error='native_turn_unconfirmed'",
+                (room_id, task["id"], task["result_version"]))}
+            # An unconfirmed review of this exact result goes to another available peer first;
+            # if nobody else is here, the same partner remains a valid last resort.
+            choices = [provider for provider in choices if provider not in failed] + [provider for provider in choices if provider in failed]
             return choices, "independent_review"
         clone = self._clone_reviewer(db, room_id, task, probe=probe)
         if clone is not None:

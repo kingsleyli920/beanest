@@ -467,6 +467,30 @@ class TeamStoreTests(unittest.TestCase):
         warning = [event for event in self.store.snapshot(room_id)["events"] if event["kind"] == "warning" and event.get("task_id") == "docs"]
         self.assertEqual([event["code"] for event in warning], ["team_claim_conflict"])
 
+    def test_an_unconfirmed_review_of_this_result_goes_to_another_available_peer_first(self):
+        self.store.close()
+        self.store = RoomStore(self.path, clock=lambda: self.now,
+                               agents={"claude": "Claude", "codex": "Codex", "kimi": "Kimi"})
+        room_id = self.room()
+        plans = {provider: self.store.claim(room_id, provider) for provider in ("claude", "codex", "kimi")}
+        self.finish(plans["claude"], [proposal("main"), {"type": "claim", "task_id": "main"}, {"type": "plan_ready"}])
+        self.finish(plans["codex"], [])
+        self.finish(plans["kimi"], [])
+        work = self.store.claim(room_id, "claude")
+        self.finish(work, [{"type": "complete", "task_id": "main", "result": "Concrete result"}])
+        task = self.task(room_id, "main")
+        with self.store._connection(write=True) as db:
+            job_id = str(uuid4())
+            db.execute("INSERT INTO jobs(id,room_id,provider,kind,status,text,error,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                       (job_id, room_id, "kimi", "team_review", "unknown", "Review", "native_turn_unconfirmed", self.now))
+            db.execute("INSERT INTO team_jobs(job_id,room_id,run_id,phase,task_id,plan_revision,result_version,assignment_epoch) "
+                       "VALUES(?,?,?,?,?,?,?,?)", (job_id, room_id, task["run_id"], "review", "main", 0,
+                                                   task["result_version"], task["assignment_epoch"]))
+        with self.store._connection() as db:
+            choices, kind = self.store._team._review_choices(db, room_id, task, ["kimi", "codex", "claude"])
+        self.assertEqual(kind, "independent_review")
+        self.assertEqual(choices, ["codex", "kimi"], "Claude cannot review its own result; Codex goes before the failed reviewer")
+
     def test_planning_needs_no_coordination_call_at_all(self):
         # Catches any member being asked to confirm or coordinate once the author's list exists.
         room_id = self.room()
