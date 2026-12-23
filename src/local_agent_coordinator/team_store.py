@@ -1485,6 +1485,8 @@ class TeamStore:
         if member is None or member[0]:
             return False
         # Asked of every member on each poll of a finished room, so it cannot decode the whole log.
+        # A call the user's continue explicitly abandoned was settled by that recovery; its old receipt
+        # does not stop every later quota retirement. One never abandoned still keeps this gate closed.
         return db.execute("""
             SELECT 1 FROM events claimed
             WHERE claimed.room_id=? AND json_extract(claimed.value_json,'$.kind')='job_claimed'
@@ -1493,6 +1495,10 @@ class TeamStore:
                             WHERE receipt.room_id=claimed.room_id AND json_extract(receipt.value_json,'$.kind')='job_cleanup'
                               AND json_extract(receipt.value_json,'$.job_id')=json_extract(claimed.value_json,'$.job_id')
                             ORDER BY receipt.seq DESC LIMIT 1), 0) IS NOT 1
+              AND NOT EXISTS (SELECT 1 FROM events abandoned, json_each(abandoned.value_json,'$.job_ids') gone
+                              WHERE abandoned.room_id=claimed.room_id
+                                AND json_extract(abandoned.value_json,'$.kind')='native_unconfirmed_calls_abandoned'
+                                AND gone.value=json_extract(claimed.value_json,'$.job_id'))
             LIMIT 1""", (room_id, provider)).fetchone() is None
 
     @staticmethod

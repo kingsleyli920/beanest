@@ -116,6 +116,7 @@ class EarlierUnknownCall(Independent):
     planted = None
     held = None     # the task of this partner's that the planted call was working on, if any
     outcome = "unknown"
+    cleanup = True
     blocked_it = False  # the planted call ended by blocking the task it worked on
 
     def during(self, agent, context, cwd):
@@ -133,7 +134,7 @@ class EarlierUnknownCall(Independent):
                                (planted, room_id, run_id, "work", self.held))
                 store._event(db, room_id, "job_claimed", sender="claude", job_id=planted, session_id=session)
                 store._event(db, room_id, "job_cleanup", sender="system", job_id=planted, provider="claude",
-                             cleanup_confirmed=True)
+                             cleanup_confirmed=self.cleanup)
                 if self.blocked_it:
                     store._event(db, room_id, "task_blocked", sender="claude", job_id=planted, task_id=self.held,
                                  cause="external_dependency", reason="Waits for a drawing.")
@@ -154,6 +155,25 @@ class AbandonedCall(EarlierUnknownCall):
         await self.room()
         self.assertIsNotNone(self.planted, "the call of unknown outcome must have been planted during T1")
         self.assertIsNone(self.calls("claude", "work", "T2")[0]["session_id"])
+
+
+class AbandonedCallWithUnconfirmedCleanup(EarlierUnknownCall):
+    abandon = True
+    cleanup = False
+
+    async def test_an_abandoned_calls_old_cleanup_receipt_does_not_block_later_quota_retirement(self):
+        state = await self.room()
+        with self.service.store._connection() as db:
+            self.assertTrue(self.service.store._team.provider_clean(db, state["room"]["id"], "claude"))
+
+
+class UnsettledCallWithUnconfirmedCleanup(EarlierUnknownCall):
+    cleanup = False
+
+    async def test_an_unconfirmed_call_that_was_not_abandoned_still_blocks_quota_retirement(self):
+        state = await self.room()
+        with self.service.store._connection() as db:
+            self.assertFalse(self.service.store._team.provider_clean(db, state["room"]["id"], "claude"))
 
 
 class AbandonedCallOnATaskStillHeld(EarlierUnknownCall):

@@ -5941,7 +5941,7 @@ class RoomStore:
                             attempt=attempt, diagnostic=diagnostic if isinstance(diagnostic, dict) else None)
 
     def session_idle(self, room_id, member):
-        """No call of this session runs and none it made left anything unconfirmed."""
+        """No call runs; calls the user's recovery explicitly abandoned are settled, not left pending."""
         with self._connection() as db:
             return self._team.provider_clean(db, room_id, member)
 
