@@ -195,9 +195,8 @@ def response_schema(*, project: bool, member_ids: tuple[str, ...], provider: str
         if "request_review" in fields:
             command_properties["request_review"] = {
                 "type": ["boolean", "null"],
-                "description": ("For complete, your call: true asks another partner to review this result before it "
-                                "counts as done; ask when the change is risky or large or you are not sure of it. "
-                                "false or null and it counts as done now, shown as not reviewed by anyone. "
+                "description": ("Legacy hint retained for older replies. Every result is reviewed by another partner or "
+                                "a fresh session of its own before it counts as done; self-check alone never settles it. "
                                 "For every other command, use null."),
             }
         if "options" in fields:

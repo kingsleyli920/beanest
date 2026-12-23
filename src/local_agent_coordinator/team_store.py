@@ -1622,7 +1622,7 @@ class TeamStore:
                 continue
             if task["status"] == "blocked":
                 continue
-            if task["status"] == "review":
+            if task["status"] in {"review", "self_checked"}:
                 if task["reviewer"] in retired:
                     db.execute("UPDATE shared_tasks SET reviewer=NULL WHERE room_id=? AND run_id=? AND id=?",
                                (room_id, team["current_run_id"], task["id"]))
@@ -4286,7 +4286,12 @@ class TeamStore:
             if db.execute("SELECT 1 FROM team_jobs tj JOIN jobs j ON j.id=tj.job_id WHERE tj.room_id=? "
                           "AND tj.run_id=(SELECT current_run_id FROM teams WHERE room_id=tj.room_id) AND tj.task_id=? AND j.status IN ('queued','working')", (room_id, task["id"])).fetchone():
                 continue
-            if task["status"] == "review":
+            if task["status"] in {"review", "self_checked"}:
+                if task["status"] == "self_checked":
+                    db.execute("UPDATE shared_tasks SET status='review',reviewer=NULL,review_reason=NULL,"
+                               "assignment_epoch=assignment_epoch+1 WHERE room_id=? AND run_id=? AND id=?",
+                               (room_id, team["current_run_id"], task["id"]))
+                    task = self.task(db, room_id, task["id"])
                 choices, review_kind = self._review_choices(db, room_id, task, members)
                 self_check = review_kind != "independent_review"
                 order = self._fair_order(db, room_id, choices)
@@ -4577,6 +4582,8 @@ class TeamStore:
         clone = self._clone_reviewer(db, room_id, task, probe=probe)
         if clone is not None:
             return [clone], "clone_review"
+        if task["status"] == "self_checked":
+            return [], "self_check"  # Never finish by repeating the same session's self-check.
         if self.objectives.session_available(db, room_id, task["owner"]):
             return [task["owner"]], "self_check"
         return [], "independent_review"

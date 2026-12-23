@@ -1245,8 +1245,8 @@ class RoomPromptMixin:
                          "other or with original_goal (which branch to push, whether to package, what is in scope), the "
                          "most recent one wins. Requests already carried out need no repeating. " +
                          "Do not invent new work to keep busy. All selected available peers may own work; "
-                         "when only you remain, you take the required parts and use the explicitly marked self_check. "
-                         "host_authorized_transfer_paths are exact host grants allowing this task to change those retired-owner files; "
+                         "when only you remain, you take the required parts; another session of yours or an available peer reviews them. "
+                         "Self-check alone never completes a task. host_authorized_transfer_paths are exact host grants allowing this task to change those retired-owner files; "
                          "they do not authorize other paths. A task marked review_kind=self_check requires an honest self review, "
                          "never claiming an independent reviewer. ")
             carried = snapshot["objective"].get("continuation") or {}
@@ -1660,9 +1660,8 @@ class RoomPromptMixin:
             "Do not edit tasks in checkpoints; a continue adds the remaining work as propose commands next to it, and one allocate may go with it. A complete decision ends the goal without the host accepting for the user. "
             "Never continue a goal only to change who did the work: who implemented is the host's call and does not make work unfinished. "
             "For single-member self_check, clearly label it as your own check, never independent peer review. "
-            "On complete, request_review is your call: true when the change is risky or large or you are not sure of it, "
-            "and another partner (or, with nobody else, another session of yours) reviews it before it counts as done; "
-            "otherwise false, and it counts as done now, shown as not reviewed by anyone. "
+            "Every completed result is reviewed by another partner or a fresh session of yours before it counts as done; "
+            "request_review is only a legacy hint, and self-check alone never settles a task. "
             "Keep chat natural, specific and brief in the user's language. No internal IDs, hashes, quota or tool logs in chat. "
             "Put implementation/check evidence in complete.result; put review findings in review.reason, never result or summary. "
             "A review command is exactly {type,task_id,verdict,reason}; a block fills type/task_id/reason/cause, and question/options "

@@ -65,21 +65,21 @@ def seconds_available(deadline, now):
     return max(0, deadline - now) if deadline else None
 
 
-DELIVERED = ("accepted", "self_checked")
+DELIVERED = ("accepted",)
 # The user removed this task from the round. It ends the task for scheduling,
 # but it is never a delivery: no files, preview, review count or acceptance.
 WITHDRAWN = "withdrawn"
 
 
 def task_finished(task):
-    """Self-check can unblock work, but is never an independent acceptance."""
+    """Only independent acceptance ships a result; self-check remains a transitional state."""
     return task["status"] in DELIVERED
 
 
 def task_settled(task):
-    """Nothing more will happen to this task in its round: delivered or withdrawn.
+    """Independent acceptance ends a task; self-check alone is always a transitional state.
 
-    Use this for "is the round done" and "may a dependent start"; use
-    task_finished for anything that counts or ships a result.
+    Withdrawn work ends without becoming a delivery. Self-checked results remain
+    in the task history, but cannot complete a round or satisfy a dependency.
     """
-    return task["status"] in DELIVERED or task["status"] == WITHDRAWN
+    return task["status"] == "accepted" or task["status"] == WITHDRAWN

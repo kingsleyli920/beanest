@@ -20,10 +20,8 @@ class RoomError(RuntimeError):
 COMMAND_FIELDS = {
     "propose": {"type", "id", "title", "description", "acceptance", "dependencies", "write_paths", "capability"},
     "claim": {"type", "task_id"},
-    # request_review: the partner that did the work asks another partner (or, with nobody
-    # else, another session of its own) to look at the result before it counts as done.
-    # false or null settles it at once; a command without the field asks, as every
-    # result used to.
+    # request_review is retained for replies written before every result moved to review.
+    # A partner or a fresh session of its own checks the result; self-check alone never settles it.
     "complete": {"type", "task_id", "result", "request_review"},
     # question and options: what a block that waits for the user asks, apart from the
     # background in reason (block_contract.decision_ask). Optional: an older reply has neither.

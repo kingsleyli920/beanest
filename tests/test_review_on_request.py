@@ -58,16 +58,19 @@ class ReviewOnRequestTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         return await self.service.read_room(created["room"]["id"])
 
-    async def test_a_lone_partner_without_a_goal_settles_a_task_nobody_was_asked_to_review(self):
-        # Catches the stuck review: in a room with no goal and nobody else to review, every finished
-        # task sat in review forever because only a goal allowed a self-check.
+    async def test_a_lone_partner_without_a_goal_also_moves_self_check_to_a_fresh_review(self):
+        # Self-check is never the final state, even without a goal or an explicit review request.
         calls = []
         self.fake.handler = self.partner(calls, {"T1": None})
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         final = await self.room(["claude"], objective=False)
         self.assertIsNone(final["objective"])
         self.assertEqual([(task["id"], task["status"], task["review_kind"]) for task in final["team"]["tasks"]],
-                         [("T1", "self_checked", "not_requested")])
-        self.assertEqual([call for call in calls if call[0] == "review"], [])
+                         [("T1", "accepted", "clone_review")])
+        self.assertEqual([call[0] for call in calls if call[0] in {"work", "review"}], ["work", "review"])
+        jobs = self.service.store.snapshot(final["room"]["id"], events=False)["jobs"]
+        self.assertEqual([(job["kind"], job["provider"]) for job in jobs if job["kind"] in {"team_work", "team_review"}],
+                         [("team_work", "claude"), ("team_review", "claude~x2")])
         self.assertEqual(final["team"]["phase"], "ready_for_user")
 
     async def test_a_lone_partner_that_asks_for_a_review_gets_another_session_of_its_own(self):
@@ -112,19 +115,17 @@ class ReviewOnRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(job["kind"], job["provider"]) for job in jobs if job["kind"] in {"team_work", "team_review"}],
                          [("team_work", "claude"), ("team_review", "claude~x2")])
 
-    async def test_only_a_requested_review_goes_to_the_other_partner(self):
-        # Catches every result being sent for review whatever its author asked, or a requested one skipped.
+    async def test_every_result_gets_an_independent_review_whether_or_not_the_author_asked(self):
         calls = []
         self.fake.handler = self.partner(calls, {"T1": True, "T2": False})
         final = await self.room(["claude", "codex"], objective=True)
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
         tasks = {task["id"]: task for task in final["team"]["tasks"]}
         self.assertEqual({key: (task["status"], task["review_kind"]) for key, task in tasks.items()},
-                         {"T1": ("accepted", "independent_review"), "T2": ("self_checked", "not_requested")})
+                         {"T1": ("accepted", "independent_review"), "T2": ("accepted", "independent_review")})
         reviews = [call for call in calls if call[0] == "review"]
-        self.assertEqual([call[2] for call in reviews], ["T1"])
-        self.assertNotEqual(reviews[0][1], tasks["T1"]["owner"])
-        self.assertIn(reviews[0][1], {"claude", "codex"})
+        self.assertEqual({call[2] for call in reviews}, {"T1", "T2"})
+        self.assertTrue(all(call[1] != tasks[call[2]]["owner"] for call in reviews))
 
 
 if __name__ == "__main__":

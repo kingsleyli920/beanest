@@ -228,7 +228,7 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
     tasks = [task for task in tasks if task["status"] != WITHDRAWN]
     if not verified_execution and tasks and all(task_finished(task) for task in tasks):
         self_checks = sum(task["status"] == "self_checked" for task in tasks)
-        # A task its partner did not ask anyone to look at counts as done without any review.
+        # Historical not_requested labels stay readable, but self-check alone no longer ends a task.
         not_asked = sum(task.get("review_kind") == "not_requested" for task in tasks)
         validation.update(scope="self_check" if self_checks == len(tasks) else "mixed_review" if self_checks else "static_review",
                           summary=_system("有子任务完成时伙伴没请别人看，不能当作独立互审；组合结果仍需实际验收。") if not_asked else
