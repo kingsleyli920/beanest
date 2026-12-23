@@ -728,11 +728,21 @@ $('earlier-load').addEventListener('click', () => {
 
 function renderLatestAnswer(snapshot) {
   const card = $('latest-answer'); const latest = snapshot?.latest_answer || null;
-  const key = JSON.stringify([window.BeanestI18n.getLocale(), latest]);
+  const answerKey = latest ? `${snapshot.room.id}:${latest.answer.seq}` : '';
+  const dismissed = !!answerKey && state.dismissedAnswers.has(answerKey);
+  const key = JSON.stringify([window.BeanestI18n.getLocale(), latest, dismissed]);
   if (card.dataset.fingerprint === key) return;
-  card.dataset.fingerprint = key; card.hidden = !latest; card.replaceChildren();
-  if (!latest) return;
-  card.append(element('h2', t("最近答复")),
+  card.dataset.fingerprint = key; card.hidden = !latest || dismissed; card.replaceChildren();
+  if (!latest || dismissed) return;
+  const heading = element('header', '', 'latest-answer-heading');
+  const close = element('button', '×', 'quiet-button'); close.type = 'button'; close.id = 'latest-answer-dismiss';
+  close.setAttribute('aria-label', t("关闭")); close.title = t("关闭");
+  close.addEventListener('click', () => {
+    state.dismissedAnswers.add(answerKey);
+    try { localStorage.setItem(latestAnswerStorageKey, JSON.stringify([...state.dismissedAnswers].slice(-256))); } catch { /* Memory keeps this page's dismissal. */ }
+    renderLatestAnswer(snapshot);
+  });
+  heading.append(element('h2', t("最近答复")), close); card.append(heading,
     element('p', t("你问的：{p0}", { p0: latest.question.text_preview || '' }), 'detail-caption'),
     element('p', latest.answer.text_preview || '', 'latest-answer-preview'));
   if (latest.question.text_truncated) appendBoundText(card, t("阅读完整问题"), latest.question.text_text_ref);

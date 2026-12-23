@@ -490,6 +490,11 @@ class TeamStoreTests(unittest.TestCase):
             choices, kind = self.store._team._review_choices(db, room_id, task, ["kimi", "codex", "claude"])
         self.assertEqual(kind, "independent_review")
         self.assertEqual(choices, ["codex", "kimi"], "Claude cannot review its own result; Codex goes before the failed reviewer")
+        with self.store._connection() as db:
+            probe, probe_kind = self.store._team._review_choices(db, room_id, {"owner": "claude", "dependencies_json": "[]"},
+                ["kimi", "codex", "claude"], probe=True)
+        self.assertEqual((probe, probe_kind), (["codex", "kimi"], "independent_review"),
+                         "a review-capability probe has no task id and never reads review history")
         with self.store._connection(write=True) as db:
             db.execute("INSERT INTO members(room_id,provider,name,status,adapter,bean_style) VALUES(?,?,?,'idle','claude','sprout')",
                        (room_id, "claude~x2", "Claude Code"))

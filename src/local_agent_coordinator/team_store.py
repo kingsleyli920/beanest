@@ -4560,7 +4560,7 @@ class TeamStore:
         choices = roles.prefer([provider for provider in members if provider != partner_of(task["owner"])], "review",
                                self._abilities(db, room_id))
         if choices:
-            failed = {row[0] for row in db.execute(
+            failed = set() if probe else {row[0] for row in db.execute(
                 "SELECT DISTINCT j.provider FROM jobs j JOIN team_jobs t ON t.job_id=j.id "
                 "WHERE t.room_id=? AND t.task_id=? AND t.phase='review' AND t.result_version=? "
                 "AND j.status='unknown' AND j.error='native_turn_unconfirmed'",

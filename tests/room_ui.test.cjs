@@ -10865,7 +10865,8 @@ test('the latest answer is visible outside an older paged timeline and reads its
     question: { seq: 88, text_preview: 'Runware 和 Codex 哪个划算？', text_truncated: false },
     answer: { seq: 99, provider: 'claude', text_preview: full.slice(0, 240), text_truncated: true, text_text_ref: ref },
   };
-  const ui = await browser({ rooms: [saved.room], saved, route(request) {
+  const languageStorage = new Map();
+  const ui = await browser({ rooms: [saved.room], saved, languageStorage, route(request) {
     if (request.path.startsWith(`/api/rooms/${roomId}/text?`)) return { room_id: roomId, ...ref, text: full, truncated: false };
   } });
   const card = ui.get('latest-answer');
@@ -10879,6 +10880,15 @@ test('the latest answer is visible outside an older paged timeline and reads its
   const details = descendants(card).find((node) => node.tagName === 'DETAILS' && node.textContent.includes('阅读完整答复'));
   details.open = true; details.fire('toggle'); await settle();
   assert.equal(descendants(details).find((node) => node.tagName === 'PRE').textContent, full);
+  await ui.click('latest-answer-dismiss');
+  assert.equal(card.hidden, true, 'the current long answer no longer covers the conversation');
+  await ui.poll(); assert.equal(card.hidden, true, 'polling does not reopen the dismissed answer');
+  const reopened = await browser({ rooms: [saved.room], saved, languageStorage });
+  assert.equal(reopened.get('latest-answer').hidden, true, 'reopening the page preserves the dismissal');
+  saved.latest_answer = { ...saved.latest_answer, answer: { ...saved.latest_answer.answer, seq: 100 } };
+  await ui.poll();
+  assert.equal(card.hidden, false, 'a new answer is shown even when the older one was dismissed');
+  assert.equal(ui.posts().length, 0);
 });
 
 test('a long list of decisions in the now card can be folded away and stays scrollable inside the card', async () => {

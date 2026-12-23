@@ -316,6 +316,13 @@ const workspaceApi = {
   projects: '/api/projects', partners: '/api/partners',
   partner: (id, action) => `/api/partners/${encodeURIComponent(id)}/${action}`,
 };
+const latestAnswerStorageKey = 'beanest:latest-answer-dismissed-v1';
+function storedDismissedAnswers() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(latestAnswerStorageKey) || '[]');
+    return new Set(Array.isArray(saved) ? saved.filter((item) => typeof item === 'string') : []);
+  } catch { return new Set(); }
+}
 const decisionSeenStorageKey = 'beanest:decision-seen-v1';
 function storedDecisionPromptSeen() {
   try {
@@ -357,6 +364,7 @@ const state = {
   renderedRoom: null, jobsFingerprint: '', collaborationFingerprint: '', unseen: 0,
   roomTabs: new Map(), nowFolded: new Set(), interruptingTool: null, deliveryPending: 0, earlierRuns: new Map(),
   unfoldedTexts: new Set(), taskAnswerOptionsSupported: false, decisionPrompt: null, decisionPromptSeen: storedDecisionPromptSeen(),
+  dismissedAnswers: storedDismissedAnswers(),
 };
 $('task-mode').value = 'text';
 

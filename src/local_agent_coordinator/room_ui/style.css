@@ -317,6 +317,9 @@ h1 { max-width: 40vw; overflow: hidden; margin: 0; color: var(--ink); font-size:
 .events { margin: 0; padding: 0; list-style: none; }
 .collaboration-card { margin: 0 0 24px; padding: 16px 18px; border: 1px solid var(--line-strong); border-radius: 16px; background: var(--hover); color: var(--ink); overflow-wrap: anywhere; }
 .collaboration-card h2 { margin: 0 0 10px; font-size: 14px; }
+.latest-answer-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.latest-answer-heading h2 { margin: 0; }
+.latest-answer-heading .quiet-button { flex: none; padding: 2px 8px; font-size: 16px; line-height: 1.2; }
 .collaboration-card h3 { margin: 15px 0 7px; font-size: 12px; }
 .collaboration-card p { margin: 7px 0; font-size: 12px; line-height: 1.8; white-space: pre-wrap; }
 .collaboration-card .detail-caption, .collaboration-context { color: var(--muted); font-size: 10px; }
