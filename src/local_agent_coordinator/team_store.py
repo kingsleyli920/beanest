@@ -4566,8 +4566,13 @@ class TeamStore:
                 "AND j.status='unknown' AND j.error='native_turn_unconfirmed'",
                 (room_id, task["id"], task["result_version"]))}
             # An unconfirmed review of this exact result goes to another available peer first;
-            # if nobody else is here, the same partner remains a valid last resort.
-            choices = [provider for provider in choices if provider not in failed] + [provider for provider in choices if provider in failed]
+            # a fresh session of its owner is next. The failed reviewer is only the last resort.
+            healthy = [provider for provider in choices if provider not in failed]
+            if healthy:
+                return healthy + [provider for provider in choices if provider in failed], "independent_review"
+            clone = self._clone_reviewer(db, room_id, task, probe=probe)
+            if clone is not None:
+                return [clone], "clone_review"
             return choices, "independent_review"
         clone = self._clone_reviewer(db, room_id, task, probe=probe)
         if clone is not None:
