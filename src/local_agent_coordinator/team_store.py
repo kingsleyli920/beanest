@@ -4288,9 +4288,22 @@ class TeamStore:
                 continue
             if task["status"] in {"review", "self_checked"}:
                 if task["status"] == "self_checked":
+                    # Only someone other than the session that made it reviews a self-checked result. With
+                    # nobody (no other partner here, no second session to open) the self-check stands:
+                    # sent back to review, the only choice was that same self-check again, without end.
+                    if not self._review_choices(db, room_id, task, members, probe=True)[0]:
+                        continue
+                    # The owner keeps the task and the files handed to it with it. Each of those grants
+                    # names the assignment it was given under, so it moves on with the number: left behind,
+                    # the review that follows is refused as team_assignment_changed and the room stops.
+                    grants = json.loads(task["ownership_grant_json"]) if task["ownership_grant_json"] else None
+                    if isinstance(grants, dict):
+                        grants = {path: {**grant, "assignment_epoch": task["assignment_epoch"] + 1} if isinstance(grant, dict) else grant
+                                  for path, grant in grants.items()}
                     db.execute("UPDATE shared_tasks SET status='review',reviewer=NULL,review_reason=NULL,"
-                               "assignment_epoch=assignment_epoch+1 WHERE room_id=? AND run_id=? AND id=?",
-                               (room_id, team["current_run_id"], task["id"]))
+                               "assignment_epoch=assignment_epoch+1,ownership_grant_json=? WHERE room_id=? AND run_id=? AND id=?",
+                               (json.dumps(grants) if grants is not None else task["ownership_grant_json"],
+                                room_id, team["current_run_id"], task["id"]))
                     task = self.task(db, room_id, task["id"])
                 choices, review_kind = self._review_choices(db, room_id, task, members)
                 self_check = review_kind != "independent_review"

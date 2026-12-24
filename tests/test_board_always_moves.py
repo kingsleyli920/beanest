@@ -19,14 +19,14 @@ import test_task_pool as pool
 CAN = {"claude": {"text", "python"}, "third": {"text", "python"}, "codex": {"text", "python", "image"},
        "scribe": {"text"}}
 SEEDS = range(24)
-# Boards the host does leave stuck today, each with what happens. A board that starts to pass fails
-# here as an unexpected success, so the entry is taken out with the fix.
+# Boards the host is known to leave stuck, each with what happens. A board that starts to pass fails
+# here as an unexpected success, so its entry is taken out with the fix.
 KNOWN_STUCK = {
-    # One partner is left after the other ran out of quota and no second session of it can be
-    # opened. Its own accepted self-check puts the result back in review, where the only choice
-    # is the same self-check again: review calls without end (60 in ten seconds here).
-    14: "self-check repeats without end when one partner is left",
-    19: "self-check repeats without end when one partner is left",
+    # One partner is left after the other ran out of quota and no second session of it can be opened.
+    # Its self-checked result needs a review by someone else and there is nobody: the round neither
+    # ends nor stops with a reason. (Before, the same self-check was asked for again without end.)
+    14: "a self-checked result with no one else to review it leaves the round open",
+    19: "a self-checked result with no one else to review it leaves the round open",
 }
 
 

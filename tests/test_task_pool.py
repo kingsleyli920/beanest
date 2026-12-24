@@ -50,6 +50,7 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
         self.holds = {}       # task id -> async condition that releases its work call
         self.works = []       # (partner, task id) in the order work calls started
         self.user_claims = {}
+        self.request_review = None  # set False for partners that finish without asking for a review
         self.room_id = None
 
     async def create(self, participants, *, members=None, objective=True):
@@ -90,7 +91,8 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
                     self.fail(f"{task['id']} was held past its condition")
             for path in task["write_paths"]:
                 (cwd / path).write_text(f"# {task['id']} by {member}\n")
-            return native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Written."}])
+            return native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Written.",
+                                           **({} if self.request_review is None else {"request_review": self.request_review})}])
         if phase == "review":
             return native_reply(context, [{"type": "review", "task_id": task["id"], "verdict": "accept", "reason": "Read the exact tree."}])
         if phase == "user":
@@ -315,6 +317,26 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(event["kind"] == "partner_retired" and event["provider"] == "codex" for event in state["events"]))
         shared = next(file for file in state["project"]["files"] if file["path"] == "shared.py")
         self.assertEqual(shared["owner"], "claude")
+
+    async def test_a_result_on_files_taken_from_a_partner_out_of_quota_still_gets_its_review(self):
+        # The real stop: Claude took a task on files a Codex out of quota had written, finished it without
+        # asking for a review, and the review the host then requires was refused as team_assignment_changed
+        # the moment it was claimed. Sending the result to review moved the assignment number on and left
+        # the file handover stamped with the old one. The finished work was kept; the room stopped.
+        self.request_review = False
+        self.plan = [plan("T1"), plan("T0", paths=["shared.py"]), plan("T2", dependencies=["T0"], paths=["shared.py"])]
+        async def guard(members):
+            if ("codex" in members and self.room_id is not None
+                    and (await self.statuses()).get("T0") == "accepted"):
+                raise RoomError("agent_quota_exhausted")
+        self.service._guard_availability = guard
+        self.holds["T1"] = self.until_statuses(("T0",), "review")
+        await self.create(["claude", "codex", "third"])
+        state = await self.finished()
+        self.assertTrue(any(event["kind"] == "partner_retired" and event["provider"] == "codex" for event in state["events"]))
+        self.assertEqual([event["code"] for event in state["events"] if event["kind"] == "warning"], [])
+        self.assertEqual({task["id"]: task["status"] for task in state["team"]["tasks"]},
+                         {"T1": "accepted", "T0": "accepted", "T2": "accepted"})
 
     async def test_a_partner_is_only_given_tasks_it_can_do(self):
         # Catches the pool handing a Python task to a text-only partner just because it is free.
