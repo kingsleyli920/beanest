@@ -137,6 +137,35 @@ _REASONS = {
 }
 
 
+_CAPABILITY_NAMES = {"image": "出图", "python": "运行代码", "text": "写文字"}
+
+
+def _untakeable(snapshot, run_id):
+    """(reason, next action) naming the ready tasks nobody could take and why, or None.
+
+    From the host's own record of that stop. Without it the user read one sentence that
+    covered three different causes and had to work out which from the task list."""
+    event = next((event for event in reversed(snapshot.get("events") or [])
+                  if event.get("kind") == "warning" and event.get("code") == "team_plan_stalled"
+                  and event.get("run_id") == run_id), None)
+    causes = (event or {}).get("unowned_causes") or {}
+    if not causes:
+        return None
+    titles = {task["id"]: task["title"] for task in (snapshot.get("team") or {}).get("tasks") or []}
+    named = [titles.get(task_id, task_id) for task_id in causes]
+    shown = _listed(named[:3]) + (_system(" 等 {p0} 个任务", len(named)) if len(named) > 3 else "")
+    if all(cause == "role" for cause in causes.values()):
+        return (_system("「") + shown + _system("」没人能领：能做的伙伴都设成了不动手的角色。"),
+                _system("在任务选项里让至少一位伙伴负责开发，再点“继续”。"))
+    needs = sorted({(event.get("unowned_capabilities") or {}).get(task_id) for task_id, cause in causes.items()
+                    if cause == "capability"} - {None})
+    wanted = _SystemText("", [])
+    for index, value in enumerate(needs):
+        wanted = (wanted + _system("、") if index else wanted) + (_system(_CAPABILITY_NAMES[value]) if value in _CAPABILITY_NAMES else value)
+    return (_system("「") + shown + _system("」没人能领：需要") + wanted + _system("，房间里没有伙伴做得了。"),
+            _system("把做得了的伙伴加进房间，或告诉伙伴把这些任务改成现有伙伴能做的，再点“继续”。"))
+
+
 def collaboration_view(snapshot: dict, *, active=False) -> dict:
     room, project = snapshot["room"], snapshot.get("project") or {}
     team = snapshot.get("team")
@@ -243,6 +272,9 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
         next_action = (_system("不用你操作；有伙伴额度恢复后会自动继续。") if reason_code == "all_partners_quota_exhausted"
                        else _system("点“继续”再试一次；没有发出的工作不会重复。") if reason_code == "native_preflight_failed"
                        else _system("先核对停止原因和现有交付；未确认结果不会自动重跑。"))
+        stalled = _untakeable(snapshot, current_run_id) if reason_code == "team_plan_stalled" else None
+        if stalled:
+            reason, next_action = stalled
         refused_by = snapshot.get("account_refused_by")
         if refused_by:
             # One partner's own account refused its call and nobody else can carry on: say whose.

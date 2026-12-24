@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from local_agent_coordinator.collaboration_view import collaboration_view
+
 from local_agent_coordinator.agent_registry import AgentRegistry, default_registry
 from local_agent_coordinator.room_store import RoomError, RoomStore
 from tests import test_native_room_service as native
@@ -513,6 +515,30 @@ class PoolStore(unittest.TestCase):
         self.assertEqual((snapshot["team"]["phase"], snapshot["team"]["stop_reason"]), ("stopped", "team_plan_stalled"))
         warning = next(event for event in snapshot["events"] if event["kind"] == "warning" and event["code"] == "team_plan_stalled")
         self.assertEqual(warning["unowned_task_ids"], ["A", "B", "D"])
+
+    def test_a_stop_over_tasks_nobody_can_do_names_them_and_says_what_they_need(self):
+        # Catches the stop reading as one sentence for three different causes ("no partner can take
+        # them, or the list was never written; check dependencies, capabilities and roles"), which
+        # left the user to find the tasks and the cause in the task list.
+        self.store.task_capabilities = lambda provider: ()
+        self.propose()
+        snapshot = self.store.snapshot(self.room_id)
+        warning = next(event for event in snapshot["events"] if event["kind"] == "warning" and event["code"] == "team_plan_stalled")
+        self.assertEqual(warning["unowned_causes"], {"A": "capability", "B": "capability", "D": "capability"})
+        outcome = collaboration_view(snapshot)["outcome"]
+        self.assertEqual(outcome["reason"], "「Deliver A、Deliver B、Deliver D」没人能领：需要写文字，房间里没有伙伴做得了。")
+        self.assertEqual(outcome["next_action"], "把做得了的伙伴加进房间，或告诉伙伴把这些任务改成现有伙伴能做的，再点“继续”。")
+
+    def test_a_stop_over_tasks_only_non_building_roles_could_do_says_so(self):
+        # Catches the role case told as a missing capability: the partners can do the work, their roles keep them from it.
+        self.store.task_capabilities = lambda provider: ()
+        self.propose()
+        snapshot = self.store.snapshot(self.room_id)
+        warning = next(event for event in snapshot["events"] if event["kind"] == "warning" and event["code"] == "team_plan_stalled")
+        warning["unowned_causes"] = {"A": "role", "B": "role", "C": "role", "D": "role"}
+        outcome = collaboration_view(snapshot)["outcome"]
+        self.assertEqual(outcome["reason"], "「Deliver A、Deliver B、Deliver C 等 4 个任务」没人能领：能做的伙伴都设成了不动手的角色。")
+        self.assertEqual(outcome["next_action"], "在任务选项里让至少一位伙伴负责开发，再点“继续”。")
 
 
 if __name__ == "__main__":

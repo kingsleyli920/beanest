@@ -4508,8 +4508,14 @@ class TeamStore:
         if not changed and not self.pending(db, room_id) and not any(
                 able(task, member) for task in ready for member in members):
             # Ready work that no partner in the room has the capability or role for would otherwise wait forever.
+            # Why nobody can, per task, for the words the user reads: nobody in the room has what the
+            # task needs, or everyone who has it holds a role that does not build.
+            everyone = self.store.member_ids_in_transaction(db, room_id)
+            causes = {task["id"]: "role" if any(task["capability"] in self.store.task_capabilities(member)
+                                                for member in everyone) else "capability" for task in ready}
             self.store._event(db, room_id, "warning", sender="system", code="team_plan_stalled",
-                              unowned_task_ids=[task["id"] for task in ready], unconfirmed_members=[])
+                              unowned_task_ids=[task["id"] for task in ready], unowned_causes=causes,
+                              unowned_capabilities={task["id"]: task["capability"] for task in ready}, unconfirmed_members=[])
             self.stop(db, room_id, "team_plan_stalled")
         return changed
 
