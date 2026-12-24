@@ -4422,8 +4422,8 @@ class TeamStore:
     def _pool_takers(self, db, room_id, members):
         """(able, can_take): who could ever do a pool task, and who may take it now, busy or not.
 
-        able: the member has the capability and a role that builds (when
-        anyone in the room builds). can_take adds one rule: a member held back
+        able: the member has the capability (or the room has it but none of
+        these members does) and a role that builds (when anyone in the room builds). can_take adds one rule: a member held back
         (see _held_back) takes it only when no one else could. Files the task
         lists that another partner's unfinished task lists too keep nobody from
         taking it: each works in its own private copy, and the later result to
@@ -4433,9 +4433,15 @@ class TeamStore:
         builders = [member for member in members if roles.can(abilities, member, "work")]
         reserved = self._held_back(db, room_id)
         run_id, aside = self.team(db, room_id)["current_run_id"], {}
+        everyone = self.store.member_ids_in_transaction(db, room_id)
 
         def able(task, member):
-            return task["capability"] in self.store.task_capabilities(member) and (member in builders or not builders)
+            # A capability the room has, but none of these members: its partner is out of quota. The task
+            # then goes the way a task that partner already held does, to one who is here. A capability
+            # nobody in the room has still keeps everyone out.
+            has = lambda other: task["capability"] in self.store.task_capabilities(other)
+            away = not any(has(other) for other in members) and any(has(other) for other in everyone)
+            return (has(member) or away) and (member in builders or not builders)
 
         def apart(task, member):
             if member not in aside:
