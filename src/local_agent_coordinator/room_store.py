@@ -87,6 +87,12 @@ _LATER_FROM_SENDER = ("SELECT max(seq) FROM events NOT INDEXED WHERE seq>? "
                       "AND json_extract(value_json,'$.sender')=?")
 
 
+# How long one database call waits for another to let go before it gives up as
+# storage_unavailable. Giving up loses a finished call's result, so it waits well past
+# what a machine under load needs.
+_LOCK_WAIT_SECONDS = 30
+
+
 class RoomStore:
     def __init__(self, path: Path, *, clock=time.time, agents: dict[str, str] | None = None,
                  agent_adapters=None, agent_bean_styles=None):
@@ -147,6 +153,7 @@ class RoomStore:
                 os.fchmod(descriptor, 0o600)
             finally:
                 os.close(descriptor)
+            self._let_reads_and_writes_overlap()
             with self._connection() as db:
                 db.executescript("""
                     CREATE TABLE IF NOT EXISTS rooms (
@@ -373,13 +380,31 @@ class RoomStore:
             os.close(self._lock)
             self._lock = None
 
+    def _let_reads_and_writes_overlap(self):
+        """Keep a slow read from failing the write that lands during it.
+
+        With the journal SQLite starts with, a write cannot commit while any
+        read is open. On a machine short of memory one display read of a long
+        room took minutes instead of a second, a partner's finished call waited
+        the few seconds it was allowed and was recorded as storage_unavailable,
+        and the room stopped with its work thrown away. A write-ahead log lets
+        both go on at once. A failure here leaves the old journal in place."""
+        try:
+            db = sqlite3.connect(self.path, timeout=_LOCK_WAIT_SECONDS, isolation_level=None)
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+            finally:
+                db.close()
+        except sqlite3.Error:
+            pass
+
     @contextmanager
     def _connection(self, *, write=False):
         db = None
         try:
             if self._closed:
                 raise RoomError("service_stopping")
-            db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+            db = sqlite3.connect(self.path, timeout=_LOCK_WAIT_SECONDS, isolation_level=None)
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -7042,7 +7067,7 @@ class RoomStore:
         a third of a second, hundreds of times a minute. A failure here costs
         only speed, so it never stops the service starting."""
         try:
-            db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+            db = sqlite3.connect(self.path, timeout=_LOCK_WAIT_SECONDS, isolation_level=None)
             try:
                 db.execute("ANALYZE")
             finally:
