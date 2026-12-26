@@ -210,7 +210,7 @@ class KimiContextRecoveryHTTPTests(unittest.TestCase):
         self.assertFalse(any(call['agent'] == 'kimi' for call in later))
         self.assertEqual({job['id']: (job['status'], job['error']) for job in final['jobs'] if job['id'] in old_jobs}, old_jobs)
         self.assertEqual(fixture.failed_wire.read_bytes(), old_wire)
-        self.assertTrue(all(task['status'] in {'accepted', 'self_checked'} for task in final['team']['tasks']))
+        self.assertTrue(all(task['status'] == 'accepted' for task in final['team']['tasks']))
         self.assertTrue({'T3', 'T4'} <= {task['id'] for task in final['team']['tasks']})
 
     def test_compaction_quota_recovery_resumes_invalid_target_board_with_owner_private_work(self):
@@ -244,7 +244,7 @@ class KimiContextRecoveryHTTPTests(unittest.TestCase):
         self.assertEqual(seen, [('claude', retained)])
         self.assertFalse(any(call['agent'] == 'kimi' for call in fixture.calls[prior_calls:]))
         self.assertEqual({task['id']: task['status'] for task in final['team']['tasks']},
-                         {'T1': 'accepted', 'T2': 'accepted', 'T3': 'self_checked'})
+                         {'T1': 'accepted', 'T2': 'accepted', 'T3': 'accepted'})
         published = fixture.service._project(fixture.room_id).files_for_paths(['final.md'])
         self.assertEqual([(file['owner'], file['content']) for file in published], [('claude', retained.decode())])
 

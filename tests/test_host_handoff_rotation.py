@@ -37,6 +37,7 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await native.NativeRoomServiceTests.asyncSetUp(self)
         native.planned_owners(self.service)
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}  # a fresh session reviews when one partner is alone
         self.fake.handler = self.handler
         self.task_ids = ["T1", "T2"]
         self.handoff_on, self.handoff_value, self.reject_once, self.record_once = set(), None, set(), set()
@@ -64,24 +65,24 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
     async def test_codex_moves_to_a_new_session_between_tasks_with_a_record_the_host_wrote(self):
         # Catches the measured cost: Codex sessions were never replaced, so one session read ~160M tokens a day.
         state = await self.run_room()
-        self.assertEqual(self.rotations(state), [("codex", "task")])
+        # Its reviewing session moves the same way before a task it has not seen.
+        self.assertEqual(self.rotations(state), [("codex", "task"), ("codex~x2", "task")])
         first, second = self.calls("work", "T1", "codex")[0], self.calls("work", "T2", "codex")[0]
         self.assertIsNotNone(first["session_id"])
         self.assertIsNone(second["session_id"], "the next task starts in a new session")
         self.assertEqual(second["context"]["round_handoff"], {
             "source_run_id": state["current_run"]["id"], "goal": GOAL,
-            "done": ['T1 "Deliver T1" (self_checked): Updated the file.'],
+            "done": ['T1 "Deliver T1" (accepted): Updated the file.'],
             "decisions": [], "unverified": [NOTE], "key_files": ["T1.py"]})
         self.assertIn("the record the earlier session left when it finished its last task or round", second["prompt"])
         recorded = self.events(state, "task_handoff_recorded")
-        self.assertEqual([(event["provider"], event["written_by"]) for event in recorded], [("codex", "host")])
-        # Mid-task the session stays: the review of T2 resumes the session that did T2.
-        review = self.calls("review", "T2", "codex")[0]
-        self.assertIsNotNone(review["session_id"])
-        self.assertNotEqual(review["session_id"], first["session_id"])
-        self.assertNotIn("round_handoff", review["context"])
+        self.assertEqual([(event["provider"], event["written_by"]) for event in recorded], [("codex", "host"), ("codex~x2", "host")])
+        # Never the session that did the work.
+        reviews = [self.calls("review", task, "codex")[0]["session_id"] for task in ("T1", "T2")]
+        self.assertEqual(reviews, [None, None], "each review starts fresh")
         checkpoint = self.calls("checkpoint", agent="codex")[0]
-        self.assertEqual(checkpoint["session_id"], review["session_id"], "a checkpoint never starts a new session")
+        self.assertIsNotNone(checkpoint["session_id"], "a checkpoint never starts a new session")
+        self.assertNotEqual(checkpoint["session_id"], first["session_id"])
 
     async def test_rework_of_a_task_keeps_the_session_that_did_it(self):
         # Catches a correction being made by a session that no longer remembers the attempt it corrects.
@@ -90,7 +91,7 @@ class HostHandoffRotation(unittest.IsolatedAsyncioTestCase):
         attempts = self.calls("work", "T1", "codex")
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[1]["session_id"], attempts[0]["session_id"])
-        self.assertEqual(self.rotations(state), [("codex", "task")])
+        self.assertEqual(self.rotations(state), [("codex", "task"), ("codex~x2", "task")])
         self.assertIsNone(self.calls("work", "T2", "codex")[0]["session_id"])
 
     async def test_a_reviewer_moves_before_a_task_it_has_not_seen(self):

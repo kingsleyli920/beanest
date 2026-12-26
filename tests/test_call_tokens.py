@@ -13,6 +13,7 @@ from uuid import uuid4
 from tests import test_native_room_service as native
 from tests import test_round_handoff as handoff_tests
 from local_agent_coordinator import workload
+from local_agent_coordinator.parallel_sessions import partner_of
 
 GOAL = "Update the existing value and preserve notes."
 
@@ -29,13 +30,14 @@ class CallTokens(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await native.NativeRoomServiceTests.asyncSetUp(self)
         native.planned_owners(self.service)
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}  # a fresh session reviews when one partner is alone
         self.fake.handler = self.handler
         self.task_ids = ["T1", "T2"]
         self.handoff_on, self.handoff_value, self.reject_once, self.record_once = set(), None, set(), set()
         self.independent = False
         # Tokens one Codex call reads (half of them from cache) and writes, by phase and task.
         self.spent = lambda phase, task_id: (0, 0)
-        self.silent = set()        # (phase, task_id) of calls whose result carries no usage
+        self.silent = set()        # (phase, task_id) whose first call's result carries no usage
         self.extra = lambda agent, phase, task_id: {}
         self.claude_usage = lambda phase, task_id: None
         totals = {}
@@ -51,7 +53,9 @@ class CallTokens(unittest.IsolatedAsyncioTestCase):
                 before = totals.get(result["session_id"], (0, 0))
                 totals[result["session_id"]] = (before[0] + read, before[1] + written)
                 # The tool spent the tokens either way; only the report is missing.
-                if (phase, task_id) not in self.silent:
+                if (phase, task_id) in self.silent:
+                    self.silent.discard((phase, task_id))
+                else:
                     result["usage"] = {"input_tokens": totals[result["session_id"]][0],
                                        "cached_input_tokens": totals[result["session_id"]][0] // 2,
                                        "output_tokens": totals[result["session_id"]][1]}
@@ -70,7 +74,7 @@ class CallTokens(unittest.IsolatedAsyncioTestCase):
         return state
 
     def call_tokens(self, state, provider="codex"):
-        return [event["usage"].get("call_tokens", "absent") for event in self.events(state, "usage") if event["sender"] == provider]
+        return [event["usage"].get("call_tokens", "absent") for event in self.events(state, "usage") if partner_of(event["sender"]) == provider]
 
     def task_tokens(self, state):
         return {task["id"]: task.get("tokens") for task in state["collaboration"]["tasks"]}
@@ -104,12 +108,15 @@ class CallTokens(unittest.IsolatedAsyncioTestCase):
         # Catches the next call's running total being dropped (counted as an average call) after a call
         # without usage, so a day of Codex work showed as a handful of calls' worth.
         self.spent = lambda phase, task_id: (10_000, 100)
-        # The silent call and the next one share a session: T2 starts a new one once T1 is reviewed.
+        # The silent call and the rework after it share a session; the review has one of its own.
         self.silent = {("work", "T1")}
+        self.reject_once = {"T1"}
         state = await self.run_room()
         reported = self.call_tokens(state)
-        # plan, (work T1 says nothing), review T1: the difference covers both calls; work T2 counts from zero.
-        self.assertEqual(reported[:3], [
+        # plan, (work T1 says nothing), review T1 in its own session, rework T1: the difference covers both
+        # work calls; the second review reads its own total.
+        self.assertEqual(reported[:4], [
+            {"input": 5_000, "output": 100, "cache_read": 5_000, "cache_write": 0},
             {"input": 5_000, "output": 100, "cache_read": 5_000, "cache_write": 0},
             {"input": 10_000, "output": 200, "cache_read": 10_000, "cache_write": 0},
             {"input": 5_000, "output": 100, "cache_read": 5_000, "cache_write": 0}])

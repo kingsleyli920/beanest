@@ -257,6 +257,28 @@ class RoomStoreTests(unittest.TestCase):
         self.assertEqual(names, {"claude": "Claude Code", "codex": "Codex", "retired": "retired"})
         self.assertCode("agent_unavailable", lambda: self.store.send_message(room_id, "No rerouting", "retired", "retired-new"))
 
+    def test_a_write_lands_while_a_read_of_the_database_is_still_open(self):
+        # Catches a slow read throwing away the write that lands during it: on a machine
+        # short of memory a display read stayed open for minutes, a finished call could
+        # not be recorded within its wait and the room stopped as storage_unavailable.
+        import sqlite3, time
+        self.room()
+        reader = sqlite3.connect(self.path, isolation_level=None)
+        try:
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT count(*) FROM rooms").fetchone()[0], 1)
+            started = time.monotonic()
+            second = self.room()
+            self.assertLess(time.monotonic() - started, 3)
+            self.assertEqual(reader.execute("SELECT count(*) FROM rooms").fetchone()[0], 1)
+        finally:
+            reader.close()
+        after = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(after.execute("SELECT count(*) FROM rooms WHERE id=?", (second,)).fetchone()[0], 1)
+        finally:
+            after.close()
+
 
 if __name__ == "__main__":
     unittest.main()

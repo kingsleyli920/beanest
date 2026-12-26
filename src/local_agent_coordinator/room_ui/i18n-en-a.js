@@ -105,6 +105,7 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "文件提案格式不符合要求，改动未保存。": "The file proposal has an invalid format. Changes were not saved.",
   "文件提案包含疑似敏感内容，未保存或转交。": "The file proposal may contain sensitive content. It was not saved or forwarded.",
   "后续停止或管理操作已取代这条发送意图，未重新发送。": "A later stop or management action superseded this send request. It was not resent.",
+  "这条没有发出去：等它发送时，任务已经往下走了。原文放回了输入框。": "This was not sent: the task had moved on by the time it could be. The text is back in the box.",
   "发送记录尚不能结束，原文仍由豆窝保留。": "This send record cannot yet be closed. Beanest preserves the original text.",
   "原请求的执行结果尚未确认，原文保留。": "The original request's outcome is unconfirmed. Its text is preserved.",
   "原请求仍在处理中，正在核对结果，不会重复发送。": "The original request is still processing. Its outcome is being checked without sending a duplicate.",

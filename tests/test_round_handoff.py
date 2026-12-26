@@ -465,6 +465,7 @@ class TaskHandoffService(unittest.IsolatedAsyncioTestCase):
         return self.calls("work")
 
     async def run_room(self, participants=None):
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}  # a fresh session reviews when one partner is alone
         created = await self.create(participants=participants)
         await self.settle()
         state = await self.service.read_room(created["room"]["id"])
@@ -558,12 +559,13 @@ class TaskHandoffService(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(second["session_id"])
         self.assertEqual(second["context"]["round_handoff"]["unverified"], [round_handoff.HOST_HANDOFF_NOTE])
 
-    async def test_self_check_keeps_the_author_session_then_the_next_task_moves(self):
-        # Catches a self-check losing the work it reviews, and the accepted review's record going unused.
+    async def test_a_lone_partners_review_is_a_fresh_session_then_the_next_task_moves(self):
+        # Catches the author's own session reviewing its work, and the accepted review's record going unused.
         self.handoff_on = {"T1"}
         state = await self.run_room(participants=["claude"])
         work, review = self.calls("work", "T1")[0], self.calls("review", "T1")[0]
-        self.assertEqual(review["session_id"], work["session_id"])
+        self.assertIsNotNone(work["session_id"])
+        self.assertIsNone(review["session_id"])
         self.assertIsNone(self.calls("work", "T2")[0]["session_id"])
         self.assertEqual(self.events(state, "task_handoff_recorded")[-1]["task_id"], "T1")
 

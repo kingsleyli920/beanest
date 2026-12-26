@@ -45,7 +45,7 @@ class CollaborationI18nTests(unittest.TestCase):
         value['team']['tasks'][0]['dependencies'] = ['t1', 't2']
         parts = collaboration_view(value)['tasks'][0]['waiting_for_i18n']['parts']
         self.assertEqual(parts, [{'key': '等待依赖：', 'params': {}}, {'text': 't1'}, {'key': '、', 'params': {}}, {'text': 't2'}])
-        for status, key in (('accepted', '子任务已交付并互审，等待你验收。'), ('self_checked', '子任务已交付并自检，等待你验收。')):
+        for status, key in (('accepted', '子任务已交付并互审，等待你验收。'), ('self_checked', '任务清单还有未确认的交付，尚不能验收。')):
             done = snapshot(status=status, phase='ready_for_user')
             done['team']['tasks'][0]['result_version'] = 1
             reason = collaboration_view(done)['outcome']

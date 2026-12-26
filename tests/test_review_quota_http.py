@@ -80,7 +80,7 @@ class ReviewQuotaHTTPTests(unittest.TestCase):
         job = next(job for job in final['jobs'] if job['id'] == fixture.failed_review['job_id'])
         self.assertEqual(job['error'], 'subscription_limit_reached')
         tasks = {task['id']: task for task in final['team']['tasks']}
-        self.assertTrue(all(task['status'] in {'accepted', 'self_checked'} for task in tasks.values()), tasks)
+        self.assertTrue(all(task['status'] == 'accepted' for task in tasks.values()), tasks)
         self.assertTrue(any(event['kind'] == 'partner_retired' and event.get('provider') == 'kimi'
                             and event.get('code') == 'subscription_limit_reached' for event in final['events']))
 

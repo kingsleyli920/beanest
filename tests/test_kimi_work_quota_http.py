@@ -347,7 +347,7 @@ class KimiWorkQuotaHTTPTests(unittest.TestCase):
         self.assertTrue(any(event['kind'] == 'native_recovery_started' and event['sender'] == 'system' for event in final['events']))
         second = next(task for task in final['team']['tasks'] if task['id'] == 'T2')
         self.assertNotEqual(second['owner'], 'kimi')
-        self.assertIn(second['status'], {'accepted', 'self_checked'})
+        self.assertEqual(second['status'], 'accepted')
 
     def test_a_coordination_block_elsewhere_does_not_stop_the_quota_handoff(self):
         # Catches the real 九烛 stop: Kimi ran out of quota while Codex's R4 waited for the room to re-split
@@ -444,6 +444,7 @@ class KimiWorkQuotaHTTPTests(unittest.TestCase):
 
     def assert_source_takes_task_back(self, legacy):
         fixture = self.fixture(legacy=legacy, peers_exhausted=True)
+        fixture.service.store.parallel_limits = lambda: {'kimi': 3}  # alone, a fresh session of it reviews
         fixture.kimi_used = 10  # Usage read before the call failed.
         code, value = fixture.request('POST', '/api/partners/kimi/account/refresh', {})
         self.assertEqual(code, 200, value.get('error'))

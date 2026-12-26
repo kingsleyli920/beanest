@@ -101,6 +101,7 @@ class StopWithoutTask(pool.PoolService):
 
         self.fake.handler = handler
         self.plan = [plan("T1")]
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         await self.create(["claude"])
         await self.settle()
         stopped = await self.state()

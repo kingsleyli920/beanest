@@ -1185,8 +1185,9 @@ class RoomPromptMixin:
             "When only part of a task needs another task's result, split off the part that does not into its own task so a partner can start it now. "
             "The order or numbering in which the user lists things is not a dependency, nor is wording like \"first\" or \"if it works\" unless the later part really needs the earlier result; only an explicit user instruction that one must come after another, or a real need for another task's output, makes one. Before proposing, check every dependency against that. "
             + SHARED_FILE_RULE +
-            "A delivered task is reviewed only when the partner who did it asks for that on its complete; do not add "
-            "review-only tasks. " + IMPLEMENTER_RULE + "Nobody claims tasks while planning: the proposed tasks form a shared pool, "
+            "Every delivered task gets independent review by another partner or a fresh session of its own; "
+            "request_review is only a legacy hint and never skips it. Do not add review-only tasks. "
+            + IMPLEMENTER_RULE + "Nobody claims tasks while planning: the proposed tasks form a shared pool, "
             "and whenever a member is free the host hands it the next task whose dependencies are done, by whoever did them. "
             "So independent tasks run in parallel and a chain is done step by step; do not divide the list between members. "
             "The plan author proposes the whole list in one response. "
@@ -1247,8 +1248,8 @@ class RoomPromptMixin:
                          "Do not invent new work to keep busy. All selected available peers may own work; "
                          "when only you remain, you take the required parts; another session of yours or an available peer reviews them. "
                          "Self-check alone never completes a task. host_authorized_transfer_paths are exact host grants allowing this task to change those retired-owner files; "
-                         "they do not authorize other paths. A task marked review_kind=self_check requires an honest self review, "
-                         "never claiming an independent reviewer. ")
+                         "they do not authorize other paths. A legacy task marked review_kind=self_check only returns to review "
+                         "after its same-session check; another partner or a fresh session must still accept the exact result. ")
             carried = snapshot["objective"].get("continuation") or {}
             if carried.get("carried_user_request"):
                 protocol += (" Before the previous run stopped, the user added the request in "
@@ -1659,7 +1660,7 @@ class RoomPromptMixin:
             "and available environment instead. Report a specific remaining dependency, permission or execution blocker honestly. "
             "Do not edit tasks in checkpoints; a continue adds the remaining work as propose commands next to it, and one allocate may go with it. A complete decision ends the goal without the host accepting for the user. "
             "Never continue a goal only to change who did the work: who implemented is the host's call and does not make work unfinished. "
-            "For single-member self_check, clearly label it as your own check, never independent peer review. "
+            "A same-session self-check is only a transition, never independent peer review or final acceptance. "
             "Every completed result is reviewed by another partner or a fresh session of yours before it counts as done; "
             "request_review is only a legacy hint, and self-check alone never settles a task. "
             "Keep chat natural, specific and brief in the user's language. No internal IDs, hashes, quota or tool logs in chat. "

@@ -4,7 +4,7 @@ const { app, BrowserWindow, dialog, Menu, ipcMain, nativeTheme, powerSaveBlocker
 const { spawn } = require('node:child_process');
 const { mkdirSync, chmodSync, readFileSync, existsSync, statSync, truncateSync, appendFileSync } = require('node:fs');
 const path = require('node:path');
-const { parseServerUrl, stopOwnedChild, startWithRetry, startupFailureRecord } = require('./lifecycle');
+const { letWindowClose, parseServerUrl, stopOwnedChild, startWithRetry, startupFailureRecord } = require('./lifecycle');
 const { APP_NAME, DISPLAY_NAME, menuTemplate } = require('./menu');
 const { installProjectPicker } = require('./project-picker');
 const { createPowerGuard, readOwnedActivity } = require('./power-guard');
@@ -170,6 +170,7 @@ async function openWindow(url) {
   });
   mainWindow = window;
   window.on('closed', () => { mainWindow = null; });
+  letWindowClose(window.webContents);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', (event, target) => {
     if (!isOwnOrigin(target)) event.preventDefault();

@@ -119,19 +119,19 @@ class ExecutionPolicyTests(unittest.TestCase):
 
 
 class TaskFinishedTests(unittest.TestCase):
-    def test_self_checked_unblocks_without_becoming_an_independent_acceptance(self):
-        for status in ("accepted", "self_checked"):
+    def test_only_independent_acceptance_unblocks_dependencies(self):
+        for status, expected in (("accepted", True), ("self_checked", False)):
             with self.subTest(status=status):
                 task = {"status": status, "owner": "claude", "reviewer": None,
                         "result": {"validation": "not_run"}}
                 before = copy.deepcopy(task)
-                self.assertTrue(task_finished(task))
+                self.assertIs(task_finished(task), expected)
                 self.assertEqual(task, before)
                 self.assertIsNone(task["reviewer"])
                 self.assertEqual(task["status"], status)
 
-    def test_only_the_two_finished_states_unblock_dependencies(self):
-        for status in ("open", "assigned", "working", "review", "waiting_peer", "blocked",
+    def test_unfinished_and_lookalike_states_do_not_unblock_dependencies(self):
+        for status in ("open", "assigned", "working", "review", "waiting_peer", "blocked", "self_checked",
                        "unknown", "interrupted", "cancelled", "completed", "done",
                        "ready_for_user", "Self_checked", "accepted ", "", None, [], {}):
             with self.subTest(status=repr(status)):
@@ -140,7 +140,7 @@ class TaskFinishedTests(unittest.TestCase):
     def test_database_rows_remain_compatible_without_dict_only_methods(self):
         with sqlite3.connect(":memory:") as db:
             db.row_factory = sqlite3.Row
-            for status, expected in (("self_checked", True), ("accepted", True), ("review", False)):
+            for status, expected in (("self_checked", False), ("accepted", True), ("review", False)):
                 with self.subTest(status=status):
                     row = db.execute("SELECT ? AS status", (status,)).fetchone()
                     self.assertIs(task_finished(row), expected)

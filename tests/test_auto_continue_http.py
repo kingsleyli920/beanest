@@ -69,7 +69,7 @@ class AutoContinueHTTPTests(unittest.TestCase):
         self.assertEqual(final['objective']['status'], 'complete', final['team'])
         self.assertTrue(any(event['kind'] == 'objective_stopped' for event in final['events']))
         self.assertEqual(sum(event['kind'] == 'objective_auto_continued' for event in final['events']), 1)
-        self.assertTrue(all(task['status'] in {'accepted', 'self_checked'} for task in final['team']['tasks']))
+        self.assertTrue(all(task['status'] == 'accepted' for task in final['team']['tasks']))
 
     def test_a_crash_that_keeps_repeating_is_continued_again_and_again_with_a_growing_pause(self):
         # Catches: the host giving a repeated stop up to the user after one

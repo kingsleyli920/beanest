@@ -320,6 +320,7 @@ class NativeProjectCases(ServiceCase):
     async def test_a_sole_partner_stops_with_a_clear_reason_and_can_continue(self):
         # Catches: the only partner leaving a dead room, or waiting on quota
         # that was never the problem, instead of a stop the user can press through.
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         for phase in (None, "work"):
             with self.subTest(phase=phase):
                 self.fake.faults = [Fault("claude", 2, phase=phase, raises=True)]

@@ -362,8 +362,11 @@ class KilledHostTests(unittest.IsolatedAsyncioTestCase):
         # The database exactly as a killed process leaves it: a call still working.
         database = self.root / "rooms.sqlite3"
         frozen = sqlite3.connect(":memory:")
-        with sqlite3.connect(database) as live:
+        live = sqlite3.connect(database)
+        try:
             live.backup(frozen)
+        finally:
+            live.close()   # an open handle would keep the log files the restore below replaces
         await self.service.shutdown()
         for suffix in ("-wal", "-shm"):
             Path(str(database) + suffix).unlink(missing_ok=True)

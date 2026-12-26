@@ -67,6 +67,7 @@ class OnDemandService(pool.PoolService):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}
         self.seen = {}  # phase -> what the T13 call of that phase saw while it ran
 
     async def handler(self, agent, context, cwd):
@@ -87,7 +88,7 @@ class OnDemandService(pool.PoolService):
             for path in task["write_paths"]:
                 (cwd / path).parent.mkdir(parents=True, exist_ok=True)
                 (cwd / path).write_text(f"# {task['id']} by {member}\n")
-            # Only T13 asks for a review, so the board settles without a review of every task.
+            # request_review is a legacy hint; every result still gets independently reviewed.
             return native.native_reply(context, [{"type": "complete", "task_id": task["id"], "result": result_text(task["id"]),
                                                   "request_review": task["id"] == "T13"}])
         return await pool.PoolService.handler(self, agent, context, cwd)
@@ -132,7 +133,7 @@ class OnDemandService(pool.PoolService):
         lines = {item["id"]: item for item in context["team"]["tasks"]}
         for task_id in OTHERS[1:]:
             self.assertEqual(lines[task_id]["title"], "Deliver " + task_id)
-            self.assertEqual(lines[task_id]["status"], "self_checked")  # done without a review
+            self.assertEqual(lines[task_id]["status"], "accepted")
             self.assertNotIn(f"DESC-{task_id}-START", prompt)
             self.assertNotIn(f"RESULT-{task_id}-START", prompt)
         self.assertEqual(set(lines["T5"]), INDEX_FIELDS)

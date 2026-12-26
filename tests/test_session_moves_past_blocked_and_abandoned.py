@@ -36,6 +36,7 @@ class Independent(milestones.Milestones):
         return None
 
     async def room(self):
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         created = await self.create(participants=["claude"])
         await self.settle()
         return await self.service.read_room(created["room"]["id"])
@@ -191,7 +192,8 @@ class AbandonedCallOnATaskStillHeld(EarlierUnknownCall):
         state = await self.room()
         self.assertIsNotNone(self.planted)
         self.assertIsNone(self.calls("claude", "work", "T2")[0]["session_id"])
-        self.assertEqual(next(task["status"] for task in state["team"]["tasks"] if task["id"] == "T3"), "self_checked")
+        self.assertEqual(next((task["status"], task["review_kind"]) for task in state["team"]["tasks"] if task["id"] == "T3"),
+                         ("accepted", "clone_review"))
 
 
 class EarlierCallOnATaskStillHeld(EarlierUnknownCall):

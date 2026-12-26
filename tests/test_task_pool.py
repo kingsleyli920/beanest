@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from local_agent_coordinator.collaboration_view import collaboration_view
+
 from local_agent_coordinator.agent_registry import AgentRegistry, default_registry
 from local_agent_coordinator.room_store import RoomError, RoomStore
 from tests import test_native_room_service as native
@@ -48,6 +50,7 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
         self.holds = {}       # task id -> async condition that releases its work call
         self.works = []       # (partner, task id) in the order work calls started
         self.user_claims = {}
+        self.request_review = None  # set False for partners that finish without asking for a review
         self.room_id = None
 
     async def create(self, participants, *, members=None, objective=True):
@@ -88,7 +91,8 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
                     self.fail(f"{task['id']} was held past its condition")
             for path in task["write_paths"]:
                 (cwd / path).write_text(f"# {task['id']} by {member}\n")
-            return native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Written."}])
+            return native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Written.",
+                                           **({} if self.request_review is None else {"request_review": self.request_review})}])
         if phase == "review":
             return native_reply(context, [{"type": "review", "task_id": task["id"], "verdict": "accept", "reason": "Read the exact tree."}])
         if phase == "user":
@@ -308,11 +312,32 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
         self.service._guard_availability = guard
         self.holds["T1"] = self.until_statuses(("T0",), "review")
         await self.create(["claude", "codex"])
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         state = await self.finished()
         self.assertEqual(self.workers(), {"T1": "claude", "T0": "codex", "T2": "claude"})
         self.assertTrue(any(event["kind"] == "partner_retired" and event["provider"] == "codex" for event in state["events"]))
         shared = next(file for file in state["project"]["files"] if file["path"] == "shared.py")
         self.assertEqual(shared["owner"], "claude")
+
+    async def test_a_result_on_files_taken_from_a_partner_out_of_quota_still_gets_its_review(self):
+        # The real stop: Claude took a task on files a Codex out of quota had written, finished it without
+        # asking for a review, and the review the host then requires was refused as team_assignment_changed
+        # the moment it was claimed. Sending the result to review moved the assignment number on and left
+        # the file handover stamped with the old one. The finished work was kept; the room stopped.
+        self.request_review = False
+        self.plan = [plan("T1"), plan("T0", paths=["shared.py"]), plan("T2", dependencies=["T0"], paths=["shared.py"])]
+        async def guard(members):
+            if ("codex" in members and self.room_id is not None
+                    and (await self.statuses()).get("T0") == "accepted"):
+                raise RoomError("agent_quota_exhausted")
+        self.service._guard_availability = guard
+        self.holds["T1"] = self.until_statuses(("T0",), "review")
+        await self.create(["claude", "codex", "third"])
+        state = await self.finished()
+        self.assertTrue(any(event["kind"] == "partner_retired" and event["provider"] == "codex" for event in state["events"]))
+        self.assertEqual([event["code"] for event in state["events"] if event["kind"] == "warning"], [])
+        self.assertEqual({task["id"]: task["status"] for task in state["team"]["tasks"]},
+                         {"T1": "accepted", "T0": "accepted", "T2": "accepted"})
 
     async def test_a_partner_is_only_given_tasks_it_can_do(self):
         # Catches the pool handing a Python task to a text-only partner just because it is free.
@@ -513,6 +538,30 @@ class PoolStore(unittest.TestCase):
         self.assertEqual((snapshot["team"]["phase"], snapshot["team"]["stop_reason"]), ("stopped", "team_plan_stalled"))
         warning = next(event for event in snapshot["events"] if event["kind"] == "warning" and event["code"] == "team_plan_stalled")
         self.assertEqual(warning["unowned_task_ids"], ["A", "B", "D"])
+
+    def test_a_stop_over_tasks_nobody_can_do_names_them_and_says_what_they_need(self):
+        # Catches the stop reading as one sentence for three different causes ("no partner can take
+        # them, or the list was never written; check dependencies, capabilities and roles"), which
+        # left the user to find the tasks and the cause in the task list.
+        self.store.task_capabilities = lambda provider: ()
+        self.propose()
+        snapshot = self.store.snapshot(self.room_id)
+        warning = next(event for event in snapshot["events"] if event["kind"] == "warning" and event["code"] == "team_plan_stalled")
+        self.assertEqual(warning["unowned_causes"], {"A": "capability", "B": "capability", "D": "capability"})
+        outcome = collaboration_view(snapshot)["outcome"]
+        self.assertEqual(outcome["reason"], "「Deliver A、Deliver B、Deliver D」没人能领：需要写文字，房间里没有伙伴做得了。")
+        self.assertEqual(outcome["next_action"], "把做得了的伙伴加进房间，或告诉伙伴把这些任务改成现有伙伴能做的，再点“继续”。")
+
+    def test_a_stop_over_tasks_only_non_building_roles_could_do_says_so(self):
+        # Catches the role case told as a missing capability: the partners can do the work, their roles keep them from it.
+        self.store.task_capabilities = lambda provider: ()
+        self.propose()
+        snapshot = self.store.snapshot(self.room_id)
+        warning = next(event for event in snapshot["events"] if event["kind"] == "warning" and event["code"] == "team_plan_stalled")
+        warning["unowned_causes"] = {"A": "role", "B": "role", "C": "role", "D": "role"}
+        outcome = collaboration_view(snapshot)["outcome"]
+        self.assertEqual(outcome["reason"], "「Deliver A、Deliver B、Deliver C 等 4 个任务」没人能领：能做的伙伴都设成了不动手的角色。")
+        self.assertEqual(outcome["next_action"], "在任务选项里让至少一位伙伴负责开发，再点“继续”。")
 
 
 if __name__ == "__main__":

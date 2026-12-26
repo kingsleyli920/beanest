@@ -247,6 +247,7 @@ class ContinuousObjectiveTests(unittest.IsolatedAsyncioTestCase):
                 return reply(context,commands=[{'type':'complete','task_id':context['task']['id'],'result':'The unchanged evidence.'}])
             return original(agent,context)
         self.fake.handler=handler
+        self.service.store.parallel_limits = lambda: {'claude': 3}
         created=await self.service.create_room('Deliver all original acceptance items.', 'claude', str(uuid4()),
             participants=['claude'],work_mode='build',execution_policy={'mode':'autonomous'})
         await self.settle()

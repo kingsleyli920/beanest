@@ -59,8 +59,11 @@ class KilledServiceTests(RestartCase):
         # The database exactly as a killed process leaves it: a call still working.
         database = self.root / "rooms.sqlite3"
         snapshot = sqlite3.connect(":memory:")
-        with sqlite3.connect(database) as live:
+        live = sqlite3.connect(database)
+        try:
             live.backup(snapshot)
+        finally:
+            live.close()   # an open handle would keep the log files the restore below replaces
         self.provider.held = {}
         await self.service.shutdown()
         for suffix in ("-wal", "-shm"):

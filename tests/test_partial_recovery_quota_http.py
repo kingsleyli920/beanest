@@ -97,6 +97,7 @@ class PartialRecoveryQuotaHTTPTests(unittest.TestCase):
 
     def recover_with_unavailable_peer(self, before):
         room, current = before["room"]["id"], before["current_run"]
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         self.recovery_start = len(self.native.calls)
         body = {"request_id": str(uuid4()), "run_id": current["id"],
                 "revision": current["revision"], "digest": current["digest"]}
@@ -124,8 +125,8 @@ class PartialRecoveryQuotaHTTPTests(unittest.TestCase):
         self.release_inspection.set()
         final = self.settled(before["room"]["id"])
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
-        self.assertEqual({task["id"]: task["status"] for task in final["team"]["tasks"]},
-                         {"T1": "self_checked", "T2": "self_checked"})
+        self.assertEqual({task["id"]: (task["status"], task["review_kind"]) for task in final["team"]["tasks"]},
+                         {"T1": ("accepted", "clone_review"), "T2": ("accepted", "clone_review")})
         calls = self.native.calls[self.recovery_start:]
         self.assertTrue(all(call["agent"] == "codex" for call in calls))
         ordinary = [call for call in calls if call["context"]["job"]["job_phase"] == "work"

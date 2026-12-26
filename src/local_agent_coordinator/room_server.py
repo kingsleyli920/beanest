@@ -62,7 +62,7 @@ ERROR_STATUS = {
     "media_access_expired":403, "media_range_invalid":416,
     "user_outbox_required": 403, "outbox_not_found": 404, "outbox_scope_conflict": 409,
     "outbox_in_flight": 409, "outbox_unconfirmed": 409, "outbox_retire_unavailable": 409,
-    "outbox_intervening_control": 409, "outbox_preparation_unconfirmed": 409,
+    "outbox_intervening_control": 409, "outbox_superseded": 409, "outbox_preparation_unconfirmed": 409,
     "outbox_legacy_unconfirmed": 409, "outbox_cleanup_unconfirmed": 409, "outbox_receipt_unconfirmed": 409,
     "message_too_large": 413, "invalid_event_cursor": 400, "text_reference_conflict": 409,
     "text_reference_not_found": 404, "event_too_large": 413, "room_state_too_large": 413,
