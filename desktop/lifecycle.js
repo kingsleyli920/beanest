@@ -73,4 +73,11 @@ function startupFailureRecord(error, attempt, now) {
   })}\n`;
 }
 
-module.exports = { parseServerUrl, stopOwnedChild, startWithRetry, startupFailureRecord };
+// The page asks to stay open while a send is unconfirmed. A browser turns that into a question;
+// Electron shows nothing and just refuses to close, so quitting stopped the service and left a
+// dead window that ignored Cmd-Q. The send is on record in the service: closing loses nothing.
+function letWindowClose(webContents) {
+  webContents.on('will-prevent-unload', (event) => event.preventDefault());
+}
+
+module.exports = { parseServerUrl, stopOwnedChild, letWindowClose, startWithRetry, startupFailureRecord };

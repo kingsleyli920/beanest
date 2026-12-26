@@ -97,3 +97,14 @@ test('the record of a failed start says when, which try, why and what the server
   assert.deepEqual(JSON.parse(startupFailureRecord(new Error('late'), 1, 0)),
     { at: '1970-01-01T00:00:00.000Z', attempt: 1, reason: 'late', exit_code: null, server_said: '' });
 });
+
+test('a page that asks to stay open cannot keep the desktop window from closing', () => {
+  // Catches: quitting while a send was unconfirmed stopped the service but left a dead window that ignored Cmd-Q.
+  const { letWindowClose } = require('./lifecycle');
+  const contents = new EventEmitter(); let overridden = 0;
+  letWindowClose(contents);
+  contents.emit('will-prevent-unload', { preventDefault() { overridden += 1; } });
+  assert.equal(overridden, 1);
+  const main = require('node:fs').readFileSync(require('node:path').join(__dirname, 'main.js'), 'utf8');
+  assert.match(main, /new BrowserWindow\([\s\S]*letWindowClose\(window\.webContents\);[\s\S]*loadURL/);
+});
