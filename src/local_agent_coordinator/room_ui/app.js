@@ -111,6 +111,7 @@ const executionLabels = localizedLabels({
 });
 const errorLabels = localizedLabels({
   outbox_intervening_control: '后续停止或管理操作已取代这条发送意图，未重新发送。',
+  outbox_superseded: '这条没有发出去：等它发送时，任务已经往下走了。原文放回了输入框。',
   outbox_retire_unavailable: '发送记录尚不能结束，原文仍由豆窝保留。',
   outbox_unconfirmed: '原请求的执行结果尚未确认，原文保留。',
   outbox_in_flight: '原请求仍在处理中，正在核对结果，不会重复发送。',
@@ -7684,8 +7685,27 @@ function settleHostDelivery(request, entry) {
     rememberPending();
     return true;
   }
+  if (entry.delivery.state === 'conflict' && entry.delivery.reason === 'outbox_superseded' && request.kind === 'message') {
+    dropSupersededMessage(request); return true;
+  }
   if (entry.delivery.state === 'conflict' && entry.delivery.can_retire) queueHostRetirement(request, 'abandoned');
   return false;
+}
+// The room moved on before this message was sent, so it never will be. A bare "continue" has
+// nothing left to say; anything the user wrote goes back to the box of its room.
+function dropSupersededMessage(request) {
+  const text = request.body.text; const shown = state.selected === request.roomId;
+  state.hostOutboxRequests.delete(request.body.request_id);
+  if (!isContinueCommand(text)) {
+    rejectUndeliveredMessage(request, { message: errorLabels.outbox_superseded });
+    if (shown && !$('message').value.trim()) $('message').value = text;
+    return;
+  }
+  retireOutboxRequest(request, 'abandoned');
+  if (state.pending === request) state.pending = null;
+  state.sidelinedRequests.delete(request.body.request_id);
+  if (shown && $('message').value.trim() === text.trim()) { $('message').value = ''; forgetComposerDraft(request.roomId); }
+  rememberPending();
 }
 async function openRecoveredCreation(request, entry, navigationEpoch) {
   // A recovered create may finish the untouched welcome flow. Navigation and

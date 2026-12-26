@@ -2220,6 +2220,21 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((codex[0]["context"]["job"]["id"], codex[1]["session_id"]), (failed[0], None))
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
 
+    async def test_a_finished_room_takes_a_follow_up_after_a_call_was_given_up_on(self):
+        # Catches a finished room refusing every further message with "cleanup unconfirmed" because of a call
+        # its own recovery had already given up on: no receipt for that call will ever come.
+        state, _ = await self.cleanup_unconfirmed_once(2)
+        self.assertEqual(state["objective"]["status"], "complete", state["team"])
+        self.assertEqual((state["continuation"]["can_send"], state["continuation"]["reason"]), (True, None))
+        calls = len(self.fake.calls)
+        await self.service.send_message(state["room"]["id"], "Also check the notes once more.", "all", str(uuid4()),
+                                        intent="continue", binding=state["continuation"]["binding"])
+        await self.settle()
+        after = await self.service.read_room(state["room"]["id"])
+        self.assertNotEqual(after["current_run"]["id"], state["current_run"]["id"])
+        self.assertGreater(len(self.fake.calls), calls)
+        self.assertEqual(after["objective"]["status"], "complete", after["team"])
+
     async def test_conflicting_native_cleanup_receipts_do_not_confirm_cleanup(self):
         self.fake.failure = {"cleanup_confirmed": True, "native_execution": {"cleanup_confirmed": False, "permission": "full_access"}}
         created = await self.create()

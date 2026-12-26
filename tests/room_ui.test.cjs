@@ -7835,6 +7835,23 @@ async function hostRoomBrowser(peer, options = {}) {
     } });
 }
 
+// Catches: a message cut off by a crash, whose room has since moved on, leaving "checking the send result" on screen for good.
+for (const [text, kept] of [['继续', ''], ['把第三张图的边缘再修一下', '把第三张图的边缘再修一下']]) {
+  test(`an unsent message the room moved past leaves no pending panel: ${text}`, async () => {
+    const peer = hostOutboxPeer(); const key = 'dededede-dede-4ede-8ede-dededededede';
+    const body = { text, target: 'all', request_id: key, intent: 'continue', binding: { run_id: jobId, revision: 1, digest: 'a'.repeat(64) } };
+    await peer.route({ path: '/api/outbox', method: 'POST', body: { scope: peer.scope, request_id: key, kind: 'message', room_id: roomId, source_seq: 0, body } });
+    const row = peer.rows.get(key); row.attempt_count = 1;
+    row.delivery = { ...row.delivery, state: 'unconfirmed', can_send: false, can_retire: true, reason: 'outbox_cleanup_unconfirmed' };
+    const ui = await hostRoomBrowser(peer, { storage: new Map(), token: 'reopened-token' }); await ui.poll(); await ui.poll();
+    assert.equal(ui.get('pending-request').hidden, false); assert.equal(ui.get('message').value, text);
+    row.delivery = { ...row.delivery, state: 'conflict', reason: 'outbox_superseded' };
+    await ui.poll(); await ui.poll();
+    assert.equal(ui.get('pending-request').hidden, true); assert.equal(ui.get('message').value, kept);
+    assert.equal(row.status, 'retired'); assert.equal(peer.dispatchCalls, 0);
+  });
+}
+
 test('host outbox commits the original body before dispatch despite unavailable browser storage and retires only confirmed receipt', async () => {
   const peer = hostOutboxPeer(); const ui = await hostRoomBrowser(peer, { idbFailure: { open: true } });
   ui.type('通过宿主保存再发送'); await ui.submit(); await ui.poll();

@@ -80,6 +80,9 @@ def checked_id(value: object) -> str:
 # repeat: private folders thrown away unless the receipt commits with them,
 # or (a new attempt) the stop of the old one, which sending again only asks
 # for again.
+# A message that only says "go on"; the page reads the same words (isContinueCommand in app.js).
+_BARE_CONTINUE = re.compile(r"(?:请)?继续(?:工作|推进|吧)?[。！!\s]*"
+                            r"|(?:please\s+)?(?:continue|keep going|resume)(?:\s+(?:working|please))?[.!\s]*", re.IGNORECASE)
 _DISCARDABLE_PREPARATION = frozenset({"message", "native_recovery", "run"})
 
 
@@ -1142,16 +1145,13 @@ class RoomStore:
                 # A precommit attempt has not crossed the receipt barrier. Every
                 # work/capture path either commits that receipt or marks preparing.
                 state, can_send, can_retire = "staged", True, True
-                if row["attempt_count"] and row["last_instance_id"] != instance_id and row["room_id"]:
-                    claimed = db.execute("SELECT json_extract(value_json,'$.job_id') FROM events WHERE room_id=? "
-                        "AND json_extract(value_json,'$.kind')='job_claimed'", (row["room_id"],))
-                    for job in claimed:
-                        cleanup = db.execute("SELECT json_extract(value_json,'$.cleanup_confirmed') FROM events WHERE room_id=? "
-                            "AND json_extract(value_json,'$.kind')='job_cleanup' AND json_extract(value_json,'$.job_id')=? "
-                            "ORDER BY seq DESC LIMIT 1", (row["room_id"], job[0])).fetchone()
-                        if cleanup is None or cleanup[0] != 1:
-                            state, reason, can_send = "unconfirmed", "outbox_cleanup_unconfirmed", False
-                            break
+                if self._continue_superseded(db, row):
+                    # Sending it now is always refused (team_run_conflict), so it is
+                    # over: neither "being checked" nor "being sent" for good.
+                    state, reason, can_send = "conflict", "outbox_superseded", False
+                elif (row["attempt_count"] and row["last_instance_id"] != instance_id and row["room_id"]
+                        and self._claims_unsettled(db, row["room_id"])):
+                    state, reason, can_send = "unconfirmed", "outbox_cleanup_unconfirmed", False
         value = {key: row[key] for key in ("seq", "scope", "request_id", "kind", "room_id", "fingerprint", "status",
                                           "created_at", "updated_at", "source_instance_id", "source_seq", "attempt_count")}
         value["delivery"] = {"state": state, "reason": reason, "can_send": can_send, "can_retire": can_retire,
@@ -1159,6 +1159,21 @@ class RoomStore:
         if body:
             value["body"] = json.loads(row["body_json"]) if row["body_json"] else None
         return value
+
+    def _continue_superseded(self, db, row):
+        """Whether the room has moved on from the run an unsent continue was written
+        against. The user's words still reach a run the host's own automatic continue
+        started (send_message delivers them); a bare "continue" does not need to: the
+        room did continue, and sent later it would start a round nobody asked for."""
+        if row["kind"] != "message" or not row["room_id"] or not row["body_json"]:
+            return False
+        body = json.loads(row["body_json"])
+        binding = body.get("binding")
+        team = self._team.team(db, row["room_id"]) if isinstance(binding, dict) else None
+        if team is None or team["current_run_id"] == binding.get("run_id"):
+            return False
+        bare = _BARE_CONTINUE.fullmatch(body["text"].strip()) and not {"work_mode", "runtime_settings"} & set(body)
+        return bool(bare) or not self._host_continued_from(db, row["room_id"], binding)
 
     def existing_outbox(self, scope, request_id, fingerprint, *, instance_id=None, active=False):
         with self._connection() as db:
@@ -1531,26 +1546,29 @@ class RoomStore:
         if not isinstance(binding, dict):
             return False
         with self._connection() as db:
-            team = self._team.team(db, room_id)
-            if team is None:
-                return False
-            current = team["current_run_id"]
-            for row in db.execute("SELECT value_json FROM events WHERE room_id=? AND seq>? "
-                                  "AND json_extract(value_json,'$.kind')='objective_auto_continued' ORDER BY seq DESC",
-                                  (room_id, self._latest_direct_user_seq(db, room_id))).fetchall():
-                event = json.loads(row[0])
-                if event.get("run_id") != current:
-                    return False
-                source = event.get("source_run_id")
-                if source == binding.get("run_id"):
-                    if source == current:
-                        return True
-                    run = db.execute("SELECT artifact_revision,artifact_digest FROM team_runs WHERE id=? AND room_id=?",
-                                     (source, room_id)).fetchone()
-                    return (run is not None and run["artifact_revision"] == binding.get("revision")
-                            and run["artifact_digest"] == binding.get("digest"))
-                current = source
+            return self._host_continued_from(db, room_id, binding)
+
+    def _host_continued_from(self, db, room_id, binding):
+        team = self._team.team(db, room_id)
+        if team is None:
             return False
+        current = team["current_run_id"]
+        for row in db.execute("SELECT value_json FROM events WHERE room_id=? AND seq>? "
+                              "AND json_extract(value_json,'$.kind')='objective_auto_continued' ORDER BY seq DESC",
+                              (room_id, self._latest_direct_user_seq(db, room_id))).fetchall():
+            event = json.loads(row[0])
+            if event.get("run_id") != current:
+                return False
+            source = event.get("source_run_id")
+            if source == binding.get("run_id"):
+                if source == current:
+                    return True
+                run = db.execute("SELECT artifact_revision,artifact_digest FROM team_runs WHERE id=? AND room_id=?",
+                                 (source, room_id)).fetchone()
+                return (run is not None and run["artifact_revision"] == binding.get("revision")
+                        and run["artifact_digest"] == binding.get("digest"))
+            current = source
+        return False
 
     def _auto_attempts(self, db, room_id, scope, kinds=None, *, since=None):
         """The host's own attempts on one scope since the user last spoke, oldest first.
@@ -2322,22 +2340,31 @@ class RoomStore:
         db.execute("UPDATE rooms SET pending_runtime_json=? WHERE id=?", (json.dumps(value), room_id))
         self._event(db, room_id, "runtime_configuration_requested", sender="user", **value)
 
+    @staticmethod
+    def _given_up_calls(db, room_id):
+        """The calls a continue gave up on (native_unconfirmed_calls_abandoned). They are settled: new
+        calls start after them whatever the settings are, and no receipt for them will ever come. A
+        check that still waits for one holds the room for good: it refused changed settings, then a
+        message to a finished room, then the answer to whether an interrupted message was sent."""
+        return {row[0] for row in db.execute("SELECT gone.value FROM events a, json_each(a.value_json,'$.job_ids') gone "
+            "WHERE a.room_id=? AND json_extract(a.value_json,'$.kind')='native_unconfirmed_calls_abandoned'", (room_id,))}
+
+    def _claims_unsettled(self, db, room_id):
+        """Whether a call that started was neither seen to be gone nor given up on."""
+        claimed = {row[0] for row in db.execute("SELECT json_extract(value_json,'$.job_id') FROM events WHERE room_id=? "
+            "AND json_extract(value_json,'$.kind')='job_claimed'", (room_id,))}
+        cleanup = {row[0]: row[1] for row in db.execute("SELECT json_extract(value_json,'$.job_id'), "
+            "json_extract(value_json,'$.cleanup_confirmed') FROM events WHERE room_id=? "
+            "AND json_extract(value_json,'$.kind')='job_cleanup' ORDER BY seq", (room_id,))}
+        return any(cleanup.get(job_id) != 1 for job_id in claimed - self._given_up_calls(db, room_id))
+
     def _runtime_drain_reason(self, db, room, *, continuing=False):
         if db.execute("SELECT 1 FROM jobs WHERE room_id=? AND status='working' UNION "
                       "SELECT 1 FROM executions WHERE room_id=? AND status='working' LIMIT 1", (room["id"], room["id"])).fetchone():
             return "waiting_for_calls"
-        claimed = {row[0] for row in db.execute("SELECT json_extract(value_json,'$.job_id') FROM events WHERE room_id=? "
-            "AND json_extract(value_json,'$.kind')='job_claimed'", (room["id"],))}
-        cleanup = {row[0]: row[1] for row in db.execute("SELECT json_extract(value_json,'$.job_id'), "
-            "json_extract(value_json,'$.cleanup_confirmed') FROM events WHERE room_id=? "
-            "AND json_extract(value_json,'$.kind')='job_cleanup' ORDER BY seq", (room["id"],))}
-        # A call the user's continue gave up on (native_unconfirmed_calls_abandoned) is settled: new calls
-        # start after it whatever the settings are, so it no longer holds changed settings back. Without
-        # this, continuing such a room with any changed setting was refused as a whole.
-        given_up = {row[0] for row in db.execute("SELECT gone.value FROM events a, json_each(a.value_json,'$.job_ids') gone "
-            "WHERE a.room_id=? AND json_extract(a.value_json,'$.kind')='native_unconfirmed_calls_abandoned'", (room["id"],))}
-        if any(cleanup.get(job_id) != 1 for job_id in claimed - given_up):
+        if self._claims_unsettled(db, room["id"]):
             return "team_cleanup_unconfirmed"
+        given_up = self._given_up_calls(db, room["id"])
         if any(row[0] not in given_up for row in db.execute("SELECT job_id FROM native_executions WHERE room_id=? "
                 "AND json_extract(metadata_json,'$.cleanup_confirmed') IS NOT 1", (room["id"],))):
             return "team_cleanup_unconfirmed"
@@ -4085,7 +4112,7 @@ class RoomStore:
         return None
 
     @staticmethod
-    def _native_cleanups_confirmed(db, room_id):
+    def _native_cleanups_confirmed(db, room_id, *, excepting=frozenset()):
         """Every native call's processes are known to be gone: by its own
         observation, or, for a call cut off at shutdown before it reported
         any, by the receipt that later confirmed its cleanup. An observation
@@ -4102,7 +4129,7 @@ class RoomStore:
             # its own observation still shows no tool, which is what makes that basis hold.
             return (job_id in toolless and latest.get(job_id) is True
                     and observation.get("tool_calls") == 0 and observation.get("tool_results") == 0)
-        return all(confirmed is True or confirmed is None and latest.get(job_id) is True or settled(job_id, observation)
+        return all(job_id in excepting or confirmed is True or confirmed is None and latest.get(job_id) is True or settled(job_id, observation)
                    for job_id, observation, confirmed in ((row[0], json.loads(row[1]), json.loads(row[1]).get("cleanup_confirmed"))
                        for row in db.execute("SELECT job_id,metadata_json FROM native_executions WHERE room_id=?", (room_id,))))
 
@@ -4122,7 +4149,7 @@ class RoomStore:
         members = self.member_ids_in_transaction(db, room_id)
         if (self._team.pending(db, room_id) or room["stop_confirmed"] == 0
                 or not all(self._continuation_provider_clean(db, room_id, member) for member in members)
-                or not self._native_cleanups_confirmed(db, room_id)):
+                or not self._native_cleanups_confirmed(db, room_id, excepting=self._given_up_calls(db, room_id))):
             return "team_cleanup_unconfirmed"
         policy = json.loads(objective["policy_json"])
         if policy["max_calls"] is not None and objective["used"] >= policy["max_calls"]:

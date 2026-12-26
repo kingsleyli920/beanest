@@ -220,6 +220,53 @@ class HostOutboxHTTPTests(unittest.TestCase):
         self.assertEqual(self.retire(item, "abandoned")[0], 200)
         self.assertEqual(self.calls, [])
 
+    def test_a_call_the_user_gave_up_on_does_not_hold_an_interrupted_message(self):
+        # Catches: a message cut off by a crash reading "checking the send result" for good because an old
+        # call never got a cleanup record, though the user's continue had already given that call up.
+        room, _ = self.service.store.create_room("An unrelated previously claimed request.", "claude", str(uuid4()))
+        claim = self.service.store.claim(room, "claude")
+        body, _ = self.stage("message", room, {"text": "New unsent followup.", "target": "claude", "request_id": str(uuid4())})
+        self.service.store.begin_outbox_submission(self.scope, body["request_id"], self.server.instance_id)
+        self.service.store.record_job_cleanup(claim["id"], confirmed=False)
+        self.restart()
+        self.assertEqual(self.exact(body["request_id"])[0]["delivery"]["reason"], "outbox_cleanup_unconfirmed")
+        with self.service.store._connection(write=True) as db:
+            self.service.store._event(db, room, "native_unconfirmed_calls_abandoned", sender="user", job_ids=[claim["id"]])
+        after, _ = self.exact(body["request_id"])
+        self.assertEqual((after["delivery"]["state"], after["delivery"]["reason"], after["delivery"]["can_send"]), ("staged", None, True))
+
+    def test_an_unsent_continue_is_over_once_the_room_moved_on_to_another_run(self):
+        # Catches: a continue written against an earlier run offered for sending again, though the service
+        # refuses it every time (team_run_conflict): the window said "sending" or "checking" for good.
+        room, _ = self.service.store.create_room("Finish the original task.", "claude", str(uuid4()),
+            collaboration=True, execution_policy={"mode": "autonomous"})
+        run = self.service.store.snapshot(room)["current_run"]
+        def body(run_id):
+            return {"text": "继续", "target": "all", "request_id": str(uuid4()), "intent": "continue",
+                    "binding": {"run_id": run_id, "revision": run["revision"], "digest": run["digest"]}}
+        current, _ = self.stage("message", room, body(run["id"]))
+        self.assertEqual(self.exact(current["request_id"])[0]["delivery"]["state"], "staged")
+        old, item = self.stage("message", room, body(str(uuid4())))
+        seen, _ = self.exact(old["request_id"])
+        self.assertEqual((seen["delivery"]["state"], seen["delivery"]["reason"], seen["delivery"]["can_send"], seen["delivery"]["can_retire"]),
+                         ("conflict", "outbox_superseded", False, True))
+        code, refused, _ = self.submit(f"/api/rooms/{room}/messages", old)
+        self.assertEqual((code, refused["error"]), (409, "outbox_superseded"))
+        self.assertEqual(self.retire(item, "abandoned")[0], 200)
+
+    def test_a_bare_continue_is_over_once_the_host_continued_by_itself_but_words_still_go(self):
+        # Catches: yesterday's stuck "继续" sent by itself into a room that has since continued and finished,
+        # starting a round nobody asked for; and the opposite, dropping what the user actually wrote.
+        room, _ = self.service.store.create_room("Finish the original task.", "claude", str(uuid4()),
+            collaboration=True, execution_policy={"mode": "autonomous"})
+        self.service.store._host_continued_from = lambda db, room_id, binding: True
+        states = []
+        for text in ("继续", "请继续吧。", "Continue", "继续，但先修第三张图"):
+            body, _ = self.stage("message", room, {"text": text, "target": "all", "request_id": str(uuid4()), "intent": "continue",
+                "binding": {"run_id": str(uuid4()), "revision": None, "digest": "a" * 64}})
+            states.append(self.exact(body["request_id"])[0]["delivery"]["state"])
+        self.assertEqual(states, ["conflict", "conflict", "conflict", "staged"])
+
     def test_a_new_attempt_refused_while_stopping_the_old_one_is_not_left_unconfirmed(self):
         # Catches: "new attempt" marking preparation, failing to confirm the
         # old run's stop, and leaving its request unconfirmed for good.
