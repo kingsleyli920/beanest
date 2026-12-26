@@ -12125,6 +12125,22 @@ test('changing the workload shows a short saved note that clears itself', async 
   assert.equal(status().hidden, true, 'the note goes away by itself');
 });
 
+test('a result nobody here may review says so instead of reading as progress', async () => {
+  // Catches a lone partner's finished work showing "伙伴正在推进" for good, with no word on what would move it.
+  const saved = objectiveSnapshot({ status: 'running' });
+  saved.team = { phase: 'working', tasks: [{ id: 'a', title: '一', owner: 'claude', reviewer: null, status: 'review', review_kind: 'independent_review' }] };
+  saved.collaboration = teamCollaboration({ state: 'in_progress', tasks: saved.team.tasks });
+  const reason = '「一」做完了，但现在没人能检查。', next = '邀请一位伙伴。';
+  Object.assign(saved.collaboration.outcome, { waiting_on: 'reviewer', reason, next_action: next,
+    reason_i18n: { parts: [{ text: reason }] }, next_action_i18n: { parts: [{ text: next }] } });
+  const ui = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  assert.equal(ui.get('now-title').textContent, '有成果做完了，没人能检查');
+  assert.equal(ui.get('now-text').textContent, reason + next);
+  delete saved.collaboration.outcome.waiting_on;
+  const moving = await browser({ rooms: [saved.room], saved, executionPolicySupport: true });
+  assert.equal(moving.get('now-title').textContent, '伙伴正在推进');
+});
+
 test('peer review wording is plain and says when nothing was run', async () => {
   // Catches A14/B14: "1 项里 0 项互审通过，1 项仅自检" and "检查：未执行验证" next to "2 项都已互审通过".
   const saved = objectiveSnapshot({ status: 'complete' });

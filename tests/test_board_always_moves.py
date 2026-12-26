@@ -21,13 +21,7 @@ CAN = {"claude": {"text", "python"}, "third": {"text", "python"}, "codex": {"tex
 SEEDS = range(24)
 # Boards the host is known to leave stuck, each with what happens. A board that starts to pass fails
 # here as an unexpected success, so its entry is taken out with the fix.
-KNOWN_STUCK = {
-    # One partner is left after the other ran out of quota and no second session of it can be opened.
-    # Its self-checked result needs a review by someone else and there is nobody: the round neither
-    # ends nor stops with a reason. (Before, the same self-check was asked for again without end.)
-    14: "a self-checked result with no one else to review it leaves the round open",
-    19: "a self-checked result with no one else to review it leaves the round open",
-}
+KNOWN_STUCK = {}
 
 
 def board(seed):
@@ -77,6 +71,17 @@ class BoardAlwaysMoves(pool.PoolService):
         if team.get("stop_reason") == "all_partners_quota_exhausted":
             # Catches a room that calls everyone gone while a partner is still here.
             self.assertEqual(here, [], said)
+            return
+        outcome = state["collaboration"]["outcome"]
+        if outcome.get("waiting_on") == "reviewer":
+            # One partner is left and no second session of it can be opened: its result waits for someone
+            # else, and the room says so. Catches that said while another partner here could review.
+            self.assertEqual(len(here), 1, said)
+            unreviewed = [task for task in tasks.values() if task["status"] == "review"]
+            self.assertTrue(unreviewed, said)
+            for task in unreviewed:
+                self.assertEqual((task["owner"], task["reviewer"]), (here[0], None), said)
+                self.assertIn(task["title"], outcome["reason"], said)
             return
         # Catches every other end: a board frozen under a reason that names nothing to wait for.
         self.assertEqual(team.get("stop_reason"), "team_plan_stalled", said)

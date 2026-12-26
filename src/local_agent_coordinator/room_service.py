@@ -130,6 +130,8 @@ def _visible(text: str) -> str:
 # A room whose partners all ran out of quota rechecks this often; a check
 # refreshes account usage but never calls a model while still exhausted.
 _QUOTA_WAIT_RECHECK_SECONDS = 300
+# A result nobody could review is offered again this often (local reads only, no model call).
+_REVIEWER_RECHECK_SECONDS = 20
 # The host's own continue was turned away because no partner has quota (or a
 # readable login) to take it. The room is then waiting for quota, whatever
 # code it stopped on; it is not "about to continue".
@@ -815,6 +817,7 @@ class RoomService(RoomPromptMixin):
         self._user_lifted = {}      # room -> partners whose quota hold the user's continue lifted
         self._signature_paths = {}
         self._late_cleanup_checks = {}
+        self._reviewer_checks = {}   # room -> when a result nobody could review was last looked at
         self._task_leftovers = {}
         self._tree_readers = {}     # (room, provider) -> private-tree reads under way for a tidy task
         self._stranded_scans = {}   # (room, provider) -> (what the scan read, files found outside every task)
@@ -6704,6 +6707,22 @@ class RoomService(RoomPromptMixin):
         self._quota_handoff_tasks[room_id] = task
         task.add_done_callback(self._worker_done)
 
+    def _look_for_reviewer(self, room_id, snapshot):
+        """A result nobody here could review: see again whether somebody can now.
+
+        Nothing in the room moves then, so nothing else would hand the review out once the user adds
+        a partner, lets this one work on more at once, or its account has room again."""
+        team = snapshot.get("team") or {}
+        if (team.get("phase") != "working" or (snapshot.get("objective") or {}).get("status") == "paused"
+                or any(item["status"] in {"queued", "working"} for item in snapshot["jobs"] + snapshot["executions"])
+                or not any(task["status"] == "review" and not task.get("reviewer") for task in team["tasks"])):
+            self._reviewer_checks.pop(room_id, None)
+            return
+        last = self._reviewer_checks.get(room_id)
+        if last is None or self.clock() - last >= _REVIEWER_RECHECK_SECONDS:
+            self._reviewer_checks[room_id] = self.clock()
+            self._wake(room_id)
+
     async def _refresh_quota_handoff_partners(self, providers):
         try:
             await self.partner_manager.refresh_availability(providers)
@@ -9301,8 +9320,12 @@ class RoomService(RoomPromptMixin):
             for lane in self.store.idle_parallel_sessions(room_id, provider):
                 self.store.retire_quota(room_id, lane, reason, files=project["files"] if project else (),
                                         revision=project["revision"] if project else None)
-        elif handled and reason == PARTNER_ACCOUNT_REFUSED and self.store.session_idle(room_id, partner_of(provider)):
-            # The account refused one parallel session: the partner and its other sessions share it.
+        elif (handled and self.store.session_idle(room_id, partner_of(provider))
+              and (reason == PARTNER_ACCOUNT_REFUSED or reason in {"agent_quota_exhausted", "subscription_limit_reached"}
+                   and not self.store.others_available(room_id, partner_of(provider)))):
+            # Parallel sessions share the account. One it refused is refused for them all. Out of quota, the
+            # partner's own session still answers for itself while others are here: it may be the only one
+            # who can review them. Alone, its result would wait for a review nobody can give, not for quota.
             return self._retire_quota(room_id, partner_of(provider), reason)
         return handled
 
@@ -9907,6 +9930,7 @@ class RoomService(RoomPromptMixin):
                     self._schedule_quota_handoff(
                         room["id"], snapshot if self.store.write_generation == generation else None)
                     self._schedule_quota_wait(room["id"], snapshot)
+                    self._look_for_reviewer(room["id"], snapshot)
             self._confirm_late_cleanup(room["id"], snapshot or watch)
             if active:
                 # However the room got going again (a button, another client).

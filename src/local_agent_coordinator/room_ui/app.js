@@ -682,6 +682,10 @@ function nowSummary(snapshot) {
   const done = tasks.filter((task) => ['accepted', 'self_checked'].includes(task.status)).length;
   if (!activeEntry(room)) return { tone: 'stop', label: lifecycleLabels[lifecycleState(room)], title: t("这份任务{p0}", { p0: lifecycleLabels[lifecycleState(room)] }),
     text: t("聊天和交付仍可阅读。要继续，先在右上角“···”的“管理任务”里恢复。") };
+  // Finished work nobody here may review: the round stands still until the user changes something.
+  const waits = snapshot.collaboration?.outcome;
+  if (waits?.waiting_on === 'reviewer') return { tone: 'stop', label: label(t("等人检查")), title: t("有成果做完了，没人能检查"),
+    text: [boundPlatformDisplayText(waits.reason, waits.reason_i18n), boundPlatformDisplayText(waits.next_action, waits.next_action_i18n)].filter(Boolean).join(interfaceWordSpace()) };
   const autoBlocked = tasks.filter(taskAutoBlocked);
   const autoNote = autoBlocked.length ? t("有 {p0} 项需要重新安排，点“继续推进”后会自动处理。", { p0: autoBlocked.length }) : '';
   if (status === 'needs_user' || !objective && outcome === 'needs_user') {

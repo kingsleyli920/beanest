@@ -106,6 +106,7 @@ class ReplyOnlyCrashes(ServiceCase):
         self.provider.faults = [Fault("claude", 1, phase="work", result=failed)]
         # One partner, so no sibling call is cut off mid-flight: that would leave its session identity unknown,
         # a separate and still-guarded case.
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         room_id = await self.create(["claude"])
         stopped = await self.final(room_id)
         self.assertEqual((stopped["team"]["phase"], stopped["team"]["stop_reason"]), ("unknown", "unknown_provider_error"))

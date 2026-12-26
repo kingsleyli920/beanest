@@ -473,27 +473,33 @@ class StrandedPrivateFiles(Tidying, conflicts.PublishConflictHoldsTask):
         short = {"id": "objective", "continuation": {"previous_stop": {"unowned_private_changes": [{"provider": "codex", "paths": ["a.txt"]}]}}}
         self.assertIs(room_prompts._bounded_objective(short), short)
 
-    async def test_a_partner_out_of_quota_is_not_handed_its_files(self):
-        # Codex plans, then finds its quota gone when its first work call is about to start. Catches a
-        # tidy task handed to a partner nobody may call: it would wait on that partner and keep the goal
-        # from completing. Nor do they go to claude: with codex gone nobody else could review what claude
-        # keeps of them, and another partner's files are not published on claude's own check. They wait
-        # in codex's copy, and the room completes.
+    async def test_a_partner_out_of_quota_hands_files_over_only_with_a_fresh_review(self):
+        # Codex plans, then finds its quota gone before work. Nothing is dispatched to that account.
+        # Claude may sort its files because a fresh Claude session can independently review the result.
         self.plan = [plan("T1"), plan("T2")]
         self.leave_in_plan("codex", self.LEFT)
         self.tidy_by()
         self.retire_at_work("codex")
         await self.create(["claude", "codex"])
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         await self.settle()
         state = await self.state()
         self.assertEqual(state["objective"]["retired_partners"]["codex"]["reason"], "agent_quota_exhausted")
-        self.assertEqual(self.scheduled(state), [])
-        self.assertEqual(self.tidy_calls, [])
+        scheduled = self.scheduled(state)
+        self.assertEqual(len(scheduled), 1)
+        receiver, paths = scheduled[0]
+        self.assertEqual((receiver.split("~x")[0], paths),
+                         ("claude", ["drafts/outline.md", "drafts/todo.txt", "tools/probe.py"]))
+        tidy, = self.tidy_tasks(state)
+        self.assertEqual((tidy["owner"], tidy["status"], tidy["review_kind"]), (receiver, "accepted", "clone_review"))
+        self.assertNotEqual(tidy["reviewer"], tidy["owner"])
+        self.assertEqual([call["member"] for call in self.tidy_calls], [receiver])
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
         self.assertEqual(self.private(self.room_id, "codex", "tools/probe.py"), b"print('probe')\n")
-        self.assertEqual(self.shared("tools/probe.py"), [])
-        self.assertEqual(self.service._stranded_private_changes(self.room_id, "codex"),
-                         ["drafts/outline.md", "drafts/todo.txt", "tools/probe.py"])
+        self.assertEqual([(file["content"], file["owner"]) for file in
+                          self.service._project(self.room_id).files_for_paths(["tools/probe.py"])],
+                         [("print('probe')\n", receiver)])
+        self.assertEqual(self.service._stranded_private_changes(self.room_id, "codex"), [])
 
     async def test_files_a_partner_out_of_quota_left_go_to_another_partners_copy_and_what_it_keeps_is_reviewed(self):
         # The reported dead end: codex's sessions ran out of quota with files their cut-off calls had left in
@@ -837,16 +843,21 @@ class ParallelSessionLeftovers(Tidying, parallel.ParallelSessions):
         state = await self.state()
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
         self.assertEqual(state["objective"]["retired_partners"]["codex"]["reason"], "agent_quota_exhausted")
-        self.assertEqual([(event["provider"], event["source"], event["paths"]) for event in kinds(state, "private_tidy_scheduled")],
-                         [("claude", "codex", ["drafts/outline.md", "tools/probe.py"])])
-        self.assertEqual([(task["owner"], task["reviewer"], task["review_kind"], task["status"], task["write_paths"])
-                          for task in self.tidy_tasks(state)],
-                         [("claude", "claude~x2", "clone_review", "accepted", ["tools/probe.py"])])
-        self.assertEqual([call["member"] for call in self.tidy_calls], ["claude"])
+        scheduled = [(event["provider"], event["source"], event["paths"]) for event in kinds(state, "private_tidy_scheduled")]
+        self.assertEqual(len(scheduled), 1)
+        receiver, source, paths = scheduled[0]
+        self.assertEqual((receiver.split("~x")[0], source, paths),
+                         ("claude", "codex", ["drafts/outline.md", "tools/probe.py"]))
+        tidy, = self.tidy_tasks(state)
+        self.assertEqual((tidy["owner"], tidy["review_kind"], tidy["status"], tidy["write_paths"]),
+                         (receiver, "clone_review", "accepted", ["tools/probe.py"]))
+        self.assertNotEqual(tidy["reviewer"], tidy["owner"])
+        self.assertEqual(tidy["reviewer"].split("~x")[0], "claude")
+        self.assertEqual([call["member"] for call in self.tidy_calls], [receiver])
         project = self.service._project(self.room_id)
         self.assertEqual(project.metadata_for_paths(["drafts/outline.md"]), [])
         self.assertEqual([(file["path"], file["content"], file["owner"]) for file in project.files_for_paths(["tools/probe.py"])],
-                         [("tools/probe.py", "print('probe')\n", "claude")])
+                         [("tools/probe.py", "print('probe')\n", receiver)])
         self.assertEqual(self.service._stranded_private_changes(self.room_id, "codex"), [])
 
     async def test_a_session_its_partner_may_no_longer_run_has_its_note_sorted_out_by_that_partner_once(self):

@@ -166,6 +166,16 @@ def _untakeable(snapshot, run_id):
             _system("把做得了的伙伴加进房间，或告诉伙伴把这些任务改成现有伙伴能做的，再点“继续”。"))
 
 
+def _waiting_for_reviewer(snapshot, active):
+    """Titles of results nobody here may review now, when nothing else moves the round either.
+
+    The partner that made a result never reviews it. With no other partner, and no second session
+    of it to open, the result waits: without this the room read as "making progress" for good."""
+    if active or any(job["status"] in {"queued", "working"} for job in snapshot.get("jobs") or []):
+        return []
+    return [task["title"] for task in snapshot["team"]["tasks"] if task["status"] == "review" and not task.get("reviewer")]
+
+
 def collaboration_view(snapshot: dict, *, active=False) -> dict:
     room, project = snapshot["room"], snapshot.get("project") or {}
     team = snapshot.get("team")
@@ -263,6 +273,7 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
                           summary=_system("有子任务完成时伙伴没请别人看，不能当作独立互审；组合结果仍需实际验收。") if not_asked else
                                   _system("包含伙伴自检，不能当作独立互审；组合结果仍需实际验收。") if self_checks else
                                   _system("各子任务已记录独立静态互审；组合结果仍需实际验收。"))
+    waiting_on = None
     reason_code = team.get("stop_reason")
     reason = _REASONS.get(reason_code, "")
     phase = team["phase"]
@@ -330,6 +341,13 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
         if replanning:
             reason = _listed(list(replanning.values())) + _system("：需要调整文件分工。手头的工作做完后，伙伴会重新分配，不用你操作。")
         next_action = _system("可以继续补充信息；需要你决定时会在这里说明。")
+    if phase == "working" and not stale and not any(task["status"] == "blocked" and task["id"] not in replanning for task in tasks):
+        unreviewed = _waiting_for_reviewer(snapshot, active)
+        if unreviewed:
+            waiting_on = "reviewer"
+            shown = _listed(unreviewed[:3]) + (_system(" 等 {p0} 个任务", len(unreviewed)) if len(unreviewed) > 3 else "")
+            reason = _system("「") + shown + _system("」做完了，但现在没人能检查：做它的伙伴不能检查自己的成果，房间里没有别的伙伴有空，它也开不了第二个会话。")
+            next_action = _system("邀请一位伙伴，或在“伙伴与额度”里把它的“最多同时做”调到 2 以上。能检查了会自动接着做。")
     objective = snapshot.get("objective")
     if objective and objective["status"] == "paused":
         state, reason = "paused", _system("当前调用结束后暂停。") if objective["pause_requested"] else _system("目标已暂停，现有成果和分工保留。")
@@ -379,4 +397,5 @@ def collaboration_view(snapshot: dict, *, active=False) -> dict:
     return _with_display_i18n({"mode": "team", "phase": phase,
             "summary": summary,
             "tasks": tasks_in_scope, "outcome": {"state": state, "reason": reason, "next_action": next_action,
+                **({"waiting_on": waiting_on} if waiting_on and state in {"in_progress", "needs_user"} else {}),
                 "validation": validation, "artifacts": artifacts, "remaining": remaining}})

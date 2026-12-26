@@ -687,6 +687,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.fake.failure = {"status": "failed", "failure_code": failure_code}
             return result
         self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}  # a fresh session reviews when one partner is alone
         created = await self.create(participants=participants)
         await self.settle()
         if failure_code == "unmapped_historical_error":
@@ -711,7 +712,13 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
     def legacy_receipt(self, snapshot, *, session_id=None, subtype="background_tasks_changed", tools=1):
         directory = self.service.workspace.parent / "native-receipts" / snapshot["room"]["id"]
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        session_id = session_id or next(member["session_id"] for member in snapshot["members"] if member["id"] == "claude")
+        if session_id is None:
+            # The session whose call failed: with one partner that is its reviewing session, not the author's.
+            failed = next(job for job in self.service.store.snapshot(snapshot["room"]["id"], events=False)["jobs"]
+                          if job["error"] == "provider_failed")
+            with self.service.store._connection() as db:
+                session_id = db.execute("SELECT session_id FROM members WHERE room_id=? AND provider=?",
+                                        (snapshot["room"]["id"], failed["provider"])).fetchone()[0]
         data = [{"type": "system", "subtype": "init", "session_id": session_id}]
         for index in range(tools):
             data.extend([
@@ -1393,6 +1400,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
                     unchanged=[] if context.get("native_partial_inspection") else [{"path": "notes.md", "reason": "Original notes remain accurate."}])
             return original(agent, context, cwd)
         self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}  # a fresh session reviews when one partner is alone
         await self.service.recover_native(room_id, "partial-former-explicit-budget", **binding)
         await self.settle()
         final = await self.service.read_room(room_id)
@@ -1461,7 +1469,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
         self.assertEqual(final["team"]["tasks"][0]["result_version"], 1)
 
-    async def test_available_peer_takes_retained_partial_tree_then_self_checks_without_source_invoke(self):
+    async def test_available_peer_takes_retained_partial_tree_then_fresh_reviews_without_source_invoke(self):
         from types import SimpleNamespace
         before, binding = await self.partial_work_failure(new_files=True)
         room_id, start = before["room"]["id"], len(self.fake.calls)
@@ -1499,10 +1507,11 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
                 return native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Completed remaining work from inspected retained files."}],
                                     unchanged=unchanged)
             if phase == "review":
-                self.assertEqual(task["review_kind"], "self_check")
-                return native_reply(context, [{"type": "review", "task_id": task["id"], "verdict": "accept", "reason": "Own exact result checked; no independent peer is available."}])
+                self.assertEqual(task["review_kind"], "clone_review")
+                return native_reply(context, [{"type": "review", "task_id": task["id"], "verdict": "accept", "reason": "A fresh session checked the exact result."}])
             return original(agent, context, cwd)
         self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         async def quota(members, policy):
             return ["claude"]
         with patch.object(self.service, "_guard_objective_availability", side_effect=quota):
@@ -1510,7 +1519,8 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.settle()
         final = await self.service.read_room(room_id)
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
-        self.assertTrue(all(task["owner"] == "codex" and task["status"] == "self_checked" for task in final["team"]["tasks"]))
+        self.assertTrue(all(task["owner"] == "codex" and task["status"] == "accepted" and task["review_kind"] == "clone_review"
+                            for task in final["team"]["tasks"]))
         published = {entry["path"] for entry in final["team"]["tasks"][0]["result_files"]}
         self.assertEqual(published, {"runner.py", "runner.txt", "pilot.py"})
         self.assertTrue(all(call["agent"] == "codex" for call in self.fake.calls[start:]))
@@ -1569,9 +1579,10 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
                 return native_reply(context, [{"type": "complete", "task_id": "T1", "result": "Finished the retained correction."}],
                     unchanged=[{"path": "notes.md", "reason": "The original notes remain accurate."}])
             if context["job"]["job_phase"] == "review":
-                return native_reply(context, [{"type": "review", "task_id": "T1", "verdict": "accept", "reason": "Self-checked the exact corrected version."}])
+                return native_reply(context, [{"type": "review", "task_id": "T1", "verdict": "accept", "reason": "A fresh session checked the exact corrected version."}])
             return original(agent, context, cwd)
         self.fake.handler = resumed
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         async def quota(members, policy):
             return ["claude"]
         with patch.object(self.service, "_guard_objective_availability", side_effect=quota):
@@ -1579,7 +1590,8 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.settle()
         final = await self.service.read_room(room_id)
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
-        self.assertEqual(final["team"]["tasks"][0]["status"], "self_checked")
+        self.assertEqual((final["team"]["tasks"][0]["status"], final["team"]["tasks"][0]["review_kind"]),
+                         ("accepted", "clone_review"))
         published = self.service._project(room_id).files_for_paths(["main.py"])[0]
         self.assertEqual(published["content"], "VALUE = 3\n")
         self.assertEqual(published["owner"], "codex")
@@ -2124,13 +2136,15 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
                          "T1 rewrote the peer's notes\n")
         self.assertFalse(any(job["error"] == "native_changes_not_imported" for job in result["jobs"]))
 
-    async def test_single_member_is_self_check_and_plan_permission_is_effectively_read_only(self):
+    async def test_single_member_uses_fresh_review_and_plan_permission_is_effectively_read_only(self):
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         created = await self.create(participants=["claude"])
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
         self.assertEqual(result["objective"]["status"], "complete")
-        self.assertEqual(result["team"]["tasks"][0]["status"], "self_checked")
-        self.assertEqual(result["collaboration"]["outcome"]["validation"]["scope"], "self_check")
+        self.assertEqual((result["team"]["tasks"][0]["status"], result["team"]["tasks"][0]["review_kind"]),
+                         ("accepted", "clone_review"))
+        self.assertEqual(result["collaboration"]["outcome"]["validation"]["scope"], "native_review")
         self.assertEqual(self.service._native_permission({"work_mode": "plan", "runtime_settings": None}), "read_only")
 
     async def test_cancel_awaits_native_cleanup_and_stops_dispatch(self):
@@ -2456,6 +2470,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         metadata = project.metadata_for_paths(["third.py"])[0]
         project.assign_baseline_owners({"third.py": {"owner": "codex", "sha256": metadata["sha256"]}},
                                       allowed_owners=["claude", "codex"])
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}  # a fresh session reviews when one partner is alone
         self.service._wake(created["room"]["id"])
         await self.settle()
         room_id = created["room"]["id"]
@@ -2467,7 +2482,7 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reviews, 1)
             self.assertEqual(sum(event["kind"] == "format_correction_queued" for event in before["events"]), 1)
             self.assertTrue(all(call["permission"] == "full_access" for call in self.fake.calls))
-            self.assertTrue(all(task["status"] in {"accepted", "self_checked"} for task in before["team"]["tasks"]))
+            self.assertTrue(all(task["status"] == "accepted" for task in before["team"]["tasks"]))
             self.assertEqual(project.metadata_for_paths(["third.py"])[0]["owner"], "claude")
             self.assertFalse(any(member["identity_uncertain"] for member in before["members"]))
             return
@@ -2495,8 +2510,9 @@ class NativeRoomServiceTests(unittest.IsolatedAsyncioTestCase):
         later = self.fake.calls[calls_before:]
         self.assertEqual((later[0]["context"]["job"]["job_phase"], later[0]["context"]["task"]["id"]), ("review", "T2"))
         self.assertFalse(any(call["context"]["job"]["job_phase"] in {"plan", "coordinate"} for call in later))
-        for agent in ("claude", "codex"):
-            self.assertEqual(len({str(call["cwd"]) for call in self.fake.calls if call["agent"] == agent}), 1)
+        # One private copy per session across the restart; claude's second is the one that reviews.
+        self.assertEqual({agent: len({str(call["cwd"]) for call in self.fake.calls if call["agent"] == agent})
+                          for agent in ("claude", "codex")}, {"claude": 2, "codex": 1})
         self.assertEqual({entry["path"] for entry in final["objective"]["delivery"]["files"]}, {"first.py", "second.py", "third.py"})
         archived = await self.service.read_run(room_id, binding["run_id"])
         self.assertEqual(archived["team"]["tasks"], before["team"]["tasks"])

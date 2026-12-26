@@ -21,6 +21,7 @@ class QuotaResetPendingReviewHTTPTests(unittest.TestCase):
     def setUp(self):
         self.quota_reset = False
         fixture.LongTeamResultHTTPTests.setUp(self)
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         self.service._guard_availability = self.guard
 
     async def guard(self, members):
@@ -64,9 +65,10 @@ class QuotaResetPendingReviewHTTPTests(unittest.TestCase):
         stopped = self.settled(self.room_id)
         self.assertEqual(stopped["team"]["stop_reason"], "all_partners_quota_exhausted", stopped["team"])
         tasks = {task["id"]: task for task in stopped["team"]["tasks"]}
-        self.assertEqual(tasks["T1"]["status"], "self_checked")
+        self.assertEqual((tasks["T1"]["status"], tasks["T1"]["review_kind"]), ("accepted", "clone_review"))
         self.assertEqual((tasks["T2"]["status"], tasks["T2"]["result_version"]), ("blocked", 1))
         self.assertEqual(tasks["T2"]["blocked_reason"], "all_partners_quota_exhausted")
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         self.quota_reset = True
         return stopped
 
@@ -144,7 +146,7 @@ class QuotaResetPendingReviewHTTPTests(unittest.TestCase):
         self.service.store.save_native_workspace(self.room_id, "codex", manifest)
         code, view = self.request("GET", f"/api/rooms/{self.room_id}")
         self.assertEqual(code, 200, view)
-        workspace, = view["native_workspaces"]
+        workspace = next(item for item in view["native_workspaces"] if item["provider"] == "codex")
         self.assertEqual(workspace["published_count"], 1)
         self.assertEqual([issue["path"] for issue in workspace["blocked"]], ["notes.md"])
         self.assertNotEqual(workspace["blocked"][0]["sha256"], workspace["blocked"][0]["canonical_sha256"])
@@ -152,7 +154,7 @@ class QuotaResetPendingReviewHTTPTests(unittest.TestCase):
         # The next real private edit makes the formerly settled warning relevant again.
         (private / "main.py").write_text("VALUE = 4\n")
         code, changed = self.request("GET", f"/api/rooms/{self.room_id}")
-        workspace, = changed["native_workspaces"]
+        workspace = next(item for item in changed["native_workspaces"] if item["provider"] == "codex")
         self.assertEqual(workspace["published_count"], 0)
         self.assertEqual(len(workspace["blocked"]), 2)
         self.assertEqual(self.service.store.native_workspace(self.room_id, "codex"), manifest)
@@ -166,14 +168,14 @@ class QuotaResetPendingReviewHTTPTests(unittest.TestCase):
         self.service.store.save_native_workspace(self.room_id, "codex", manifest)
         code, view = self.request("GET", f"/api/rooms/{self.room_id}")
         self.assertEqual(code, 200, view)
-        workspace, = view["native_workspaces"]
+        workspace = next(item for item in view["native_workspaces"] if item["provider"] == "codex")
         self.assertEqual(workspace["conflicts"], [])
         self.assertEqual(workspace["state"], "ready")
         private = Path(manifest["project"])
         (private / "main.py").write_text("VALUE = 400\n")
         code, view = self.request("GET", f"/api/rooms/{self.room_id}")
         self.assertEqual(code, 200, view)
-        workspace, = view["native_workspaces"]
+        workspace = next(item for item in view["native_workspaces"] if item["provider"] == "codex")
         self.assertEqual(workspace["state"], "blocked")
         issue, = workspace["conflicts"]
         self.assertNotEqual(issue["sha256"], issue["canonical_sha256"])

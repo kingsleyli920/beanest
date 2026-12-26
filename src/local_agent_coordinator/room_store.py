@@ -5992,6 +5992,11 @@ class RoomStore:
                 self._event(db, job["room_id"], "native_preflight_retry", sender=job["provider"], job_id=job_id,
                             attempt=attempt, diagnostic=diagnostic if isinstance(diagnostic, dict) else None)
 
+    def others_available(self, room_id, partner):
+        """Whether any partner other than this one may still be handed work in the room."""
+        with self._connection() as db:
+            return any(member != partner for member in self._team.objectives.available_members(db, room_id))
+
     def session_idle(self, room_id, member):
         """No call runs; calls the user's recovery explicitly abandoned are settled, not left pending."""
         with self._connection() as db:

@@ -312,6 +312,7 @@ class PoolService(unittest.IsolatedAsyncioTestCase):
         self.service._guard_availability = guard
         self.holds["T1"] = self.until_statuses(("T0",), "review")
         await self.create(["claude", "codex"])
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         state = await self.finished()
         self.assertEqual(self.workers(), {"T1": "claude", "T0": "codex", "T2": "claude"})
         self.assertTrue(any(event["kind"] == "partner_retired" and event["provider"] == "codex" for event in state["events"]))

@@ -107,15 +107,17 @@ class TechnicalBlockNativeTests(unittest.IsolatedAsyncioTestCase):
                 return native_fixtures.native_reply(context, [{"type": "complete", "task_id": "T1", "result": "Finished after concrete file progress."}],
                     unchanged=[{"path": "notes.md", "reason": "Notes still apply."}])
             if context["job"]["job_phase"] == "review":
-                return native_fixtures.native_reply(context, [{"type": "review", "task_id": "T1", "verdict": "accept", "reason": "Self-checked the exact final version."}])
+                return native_fixtures.native_reply(context, [{"type": "review", "task_id": "T1", "verdict": "accept", "reason": "A fresh session checked the exact final version."}])
             return original(agent, context, cwd)
         self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         created = await self.create(participants=["claude"])
         await self.settle()
         final = await self.service.read_room(created["room"]["id"])
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
         self.assertEqual(len(works), 5)
-        self.assertEqual(final["team"]["tasks"][0]["status"], "self_checked")
+        self.assertEqual((final["team"]["tasks"][0]["status"], final["team"]["tasks"][0]["review_kind"]),
+                         ("accepted", "clone_review"))
         events = [event for event in final["events"] if event["kind"] == "technical_block_continued"]
         self.assertEqual(len(events), 4)
         self.assertTrue(all(event["helper"] is None for event in events))

@@ -234,6 +234,7 @@ class PartnerNativeHandoffTests(unittest.IsolatedAsyncioTestCase):
     async def prepare_interrupted_owner(self, *, cleanup=True, runtime_members=None):
         self.working, self.release = asyncio.Event(), asyncio.Event()
         self.canonical_revision_before = 1
+        self.service.store.parallel_limits = lambda: {"codex": 3}  # left alone, a fresh session of it reviews
         original = self.handler
         self.transport_calls = []
 
@@ -319,7 +320,7 @@ class PartnerNativeHandoffTests(unittest.IsolatedAsyncioTestCase):
         return await poll_async(check, timeout=6, interval=0.01,
                                 describe=lambda value: "Partner operation did not reach its expected state.")
 
-    async def test_owned_cancel_preserves_d_then_fresh_readonly_transfer_import_self_check_and_natural_followup(self):
+    async def test_owned_cancel_preserves_d_then_fresh_readonly_transfer_import_review_and_natural_followup(self):
         choices = {provider: {"model": provider + "-fixture", "effort": "high"} for provider in ("claude", "codex")}
         room = await self.prepare_interrupted_owner(runtime_members=choices)
         # A constructed canonical ownership record exercises the manual-intent
@@ -329,6 +330,7 @@ class PartnerNativeHandoffTests(unittest.IsolatedAsyncioTestCase):
         project.apply("claude", str(uuid4()), 1,
                       [{"path": "main.py", "previous_sha256": first["sha256"], "content": "VALUE = 1\n"}])
         self.canonical_revision_before = 2
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         state = self.service.store.native_workspace(room, "claude")
         source = Path(state["project"])
         result = await self.service.set_partner_lifecycle("claude", "remove", request_id="remove-native-owner")
@@ -343,7 +345,8 @@ class PartnerNativeHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(inspected), 1)
         self.assertEqual((inspected[0]["permission"], inspected[0]["session_id"]), ("read_only", None))
         self.assertEqual(final["team"]["tasks"][0]["owner"], "codex")
-        self.assertEqual(final["team"]["tasks"][0]["status"], "self_checked")
+        self.assertEqual((final["team"]["tasks"][0]["status"], final["team"]["tasks"][0]["review_kind"]),
+                         ("accepted", "clone_review"))
         self.assertEqual(final["objective"]["retired_partners"], {})
         with self.service.store._connection() as db:
             grant = json.loads(db.execute("SELECT ownership_grant_json FROM shared_tasks WHERE room_id=? AND run_id=? AND id='T1'",

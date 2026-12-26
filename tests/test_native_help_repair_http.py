@@ -77,8 +77,7 @@ class NativeHelpRepairHTTPTests(unittest.TestCase):
                         command["repair_paths"] = getattr(self, "repair_paths", ["src/a.txt", "src/b.txt"])
                     return native.native_reply(context, [command])
                 elif task["id"] == "M3":
-                    reviewed = "self_checked" if getattr(self, "solo", False) else "accepted"
-                    self.assertTrue(all(item["status"] == reviewed for item in board["tasks"] if item["id"].startswith("R")))
+                    self.assertTrue(all(item["status"] == "accepted" for item in board["tasks"] if item["id"].startswith("R")))
                     if getattr(self, "repeat_requests", False):
                         self.repeated_requests += 1
                         return native.native_reply(context, [{"type": "request_help", "task_id": "M3", "to": "claude", "capability": "text",
@@ -149,11 +148,12 @@ class NativeHelpRepairHTTPTests(unittest.TestCase):
         self.assertFalse(any(phase == "help" for phase, *_ in self.phases))
         self.assertFalse(any(job["error"] for job in final["jobs"]))
 
-    def test_lone_peer_repair_without_target_takes_over_retired_owner_files_and_self_checks(self):
+    def test_lone_peer_repair_without_target_takes_over_retired_owner_files_and_fresh_reviews(self):
         # Catches: after quota retirement left one peer, request_help with
         # repair_paths and to=null failed as invalid_target and stopped the
         # objective, discarding the lone peer's finished work call.
         self.solo = True
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         final = self.create()
         self.assertEqual(final["objective"]["status"], "complete", final["team"])
         self.assertEqual(set(final["objective"]["retired_partners"]), {"claude"})
@@ -161,15 +161,15 @@ class NativeHelpRepairHTTPTests(unittest.TestCase):
         repairs = [item for item in tasks.values() if item["id"].startswith("R")]
         # The retired owner's file is taken over by the lone peer, never dispatched to claude.
         self.assertEqual(sorted((item["owner"], tuple(item["write_paths"]), item["status"], item["review_kind"]) for item in repairs),
-                         [("codex", ("src/a.txt",), "self_checked", "self_check"),
-                          ("codex", ("src/b.txt",), "self_checked", "self_check")])
+                         [("codex", ("src/a.txt",), "accepted", "clone_review"),
+                          ("codex", ("src/b.txt",), "accepted", "clone_review")])
         self.assertFalse(any(agent == "claude" and name.startswith("R") for _, name, agent, _ in self.phases if name))
-        self.assertEqual(tasks["M3"]["status"], "self_checked")
+        self.assertEqual((tasks["M3"]["status"], tasks["M3"]["review_kind"]), ("accepted", "clone_review"))
         self.assertEqual(self.resumed, 1)
         self.assertFalse(any(job["error"] == "invalid_target" for job in final["jobs"]))
         self.assertFalse(any(event["kind"] == "message" and event.get("recipient") is None for event in final["events"]))
         files = self.service._project(final["room"]["id"]).files_for_paths(["src/a.txt", "src/b.txt"])
-        self.assertEqual([(file["owner"], file["content"]) for file in files],
+        self.assertEqual([(file["owner"].split("~x")[0], file["content"]) for file in files],
                          [("codex", "repaired src/a.txt\n"), ("codex", "repaired src/b.txt\n")])
 
     def test_repairs_do_not_turn_a_full_initial_board_into_a_total_task_limit(self):

@@ -669,7 +669,11 @@ class TeamStore:
                           repair_execution_id=None, help_to=None, help_text=None)
             if not task_settled(task):
                 values["reviewer"] = None
-                if (task["status"] in {"assigned", "working", "waiting_peer", "review", "open"}
+                if task["status"] == "self_checked":
+                    # Finished under the older rule, where its maker's own check was enough: it only needs
+                    # its review now, not the work again. What it delivered stays on record in its own run.
+                    values.update(status="review", review_kind="independent_review", review_reason=None)
+                elif (task["status"] in {"assigned", "working", "waiting_peer", "review", "open"}
                         or (task["status"] == "cancelled" and task["blocked_reason"] == "cancel_requested")
                         or task["blocked_reason"] in resumable
                         or reply_only and task["status"] == "unknown" and continues_automatically(task["blocked_reason"])
@@ -1392,7 +1396,8 @@ class TeamStore:
                          "is there before you go on, then finish the task and submit a result."
                          if phase == "work" else "Do this step again."))
             if phase == "review" and task["review_kind"] == "self_check":
-                text = "Self-check your exact result. This is not an independent peer review. " + text
+                text = ("This legacy call is only a same-session self-check, never final acceptance. The host will still "
+                        "require another partner or a fresh session to review the exact result. " + text)
             if phase == "review" and task["review_kind"] == "clone_review":
                 text = ("Another session of your own partner made this result and asked for a review. Read it fresh, as a "
                         "reviewer who did not write it; it is not a review by a different partner. " + text)
@@ -2989,8 +2994,8 @@ class TeamStore:
                         db.execute("UPDATE shared_tasks SET ownership_grant_json=? WHERE room_id=? AND run_id=? AND id=?",
                                    (json.dumps(grants[command["task_id"]]), room_id, self.team(db, room_id)["current_run_id"], command["task_id"]))
             elif kind == "complete":
-                # The partner that did the work decides whether anyone looks at it. Not asked, the
-                # result counts as done now and says so; a command without the field asks.
+                # request_review is only a legacy hint. A result without an explicit request goes
+                # through self_checked briefly, then reconcile assigns independent or fresh-session review.
                 asked = command.get("request_review", True) is True
                 db.execute("UPDATE shared_tasks SET status=?,review_kind=?,inherited_from_run=NULL,result=?,result_version=result_version+1,"
                            "result_revision=?,result_digest=?,result_files_json=?,reviewer=NULL,review_reason=NULL,blocked_reason=NULL,block_cause=NULL "
@@ -3049,7 +3054,7 @@ class TeamStore:
                 task = self.task(db, room_id, command["task_id"])
                 objective = self.objectives.current(db, room_id)
                 if command["verdict"] == "accept":
-                    status, reason = ("self_checked" if task["review_kind"] == "self_check" else "accepted"), None
+                    status, reason = ("review" if task["review_kind"] == "self_check" else "accepted"), None
                 elif objective is not None and json.loads(objective["policy_json"])["mode"] == "autonomous":
                     evidence = [sorted((file["path"], file["sha256"]) for file in json.loads(task["result_files_json"] or "[]")),
                                 task["result"] if not task["result_files_json"] else None]
@@ -3073,6 +3078,10 @@ class TeamStore:
                     db.execute("UPDATE shared_tasks SET status=?,review_reason=?,blocked_reason=?,block_cause=NULL,revision_attempts="
                                "revision_attempts+? WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?",
                                (status, command["reason"], reason, int(command["verdict"] == "changes_requested"), room_id, command["task_id"]))
+                    if kind == "review" and command["verdict"] == "accept" and task["review_kind"] == "self_check":
+                        db.execute("UPDATE shared_tasks SET reviewer=NULL,review_reason=NULL,review_kind='independent_review',"
+                                   "assignment_epoch=assignment_epoch+1 WHERE room_id=? AND run_id=? AND id=?",
+                                   (room_id, context["run_id"], command["task_id"]))
             self.store._event(db, room_id, "team_command", sender=provider, job_id=job["id"],
                               command=kind, task_id=command.get("task_id", command.get("id")))
         for parent in replan_parents:
@@ -3347,8 +3356,8 @@ class TeamStore:
 
         Finished means its complete command, a block command (the partner put
         the task down: it carries no record, so the host writes one), or a review
-        command that accepts (a self-check is reviewed in its author's own
-        session). A review that asks for changes leaves the task open and is no
+        command that accepts (including a legacy self-check whose acceptance
+        still returns the task to independent review). A review that asks for changes leaves the task open and is no
         milestone. A partner whose tasks all end blocked would otherwise carry
         every one of them in a single session: in a copy of a real room, seven
         tasks in a row took one session from 40,000 to 365,000 tokens. Whatever the
@@ -4288,11 +4297,6 @@ class TeamStore:
                 continue
             if task["status"] in {"review", "self_checked"}:
                 if task["status"] == "self_checked":
-                    # Only someone other than the session that made it reviews a self-checked result. With
-                    # nobody (no other partner here, no second session to open) the self-check stands:
-                    # sent back to review, the only choice was that same self-check again, without end.
-                    if not self._review_choices(db, room_id, task, members, probe=True)[0]:
-                        continue
                     # The owner keeps the task and the files handed to it with it. Each of those grants
                     # names the assignment it was given under, so it moves on with the number: left behind,
                     # the review that follows is refused as team_assignment_changed and the room stops.
@@ -4306,26 +4310,26 @@ class TeamStore:
                                 room_id, team["current_run_id"], task["id"]))
                     task = self.task(db, room_id, task["id"])
                 choices, review_kind = self._review_choices(db, room_id, task, members)
-                self_check = review_kind != "independent_review"
+                clone = review_kind == "clone_review"
                 order = self._fair_order(db, room_id, choices)
                 # A partner whose private copy keeps a held-back task's edits to a file this result
                 # changed would read them merged into it: another partner reviews first, then another
-                # session of that partner, and it reviews itself only when there is neither.
-                keeping = [] if self_check else [provider for provider in order if self._keeps_held_edits(db, room_id, provider, task)]
+                # session of that partner. With neither, the result stays in review.
+                keeping = [] if clone else [provider for provider in order if self._keeps_held_edits(db, room_id, provider, task)]
                 clear = [provider for provider in order if provider not in keeping]
                 # An account down to its reserve waits out a busy reviewer instead of taking the review.
                 reserved = self._reserved(db, room_id)
                 spared = [provider for provider in clear if provider not in reserved]
+                db.execute("UPDATE shared_tasks SET review_kind=? WHERE room_id=? AND run_id=? AND id=?",
+                           (review_kind, room_id, team["current_run_id"], task["id"]))
+                task = self.task(db, room_id, task["id"])
                 for provider in spared or clear:
-                    db.execute("UPDATE shared_tasks SET review_kind=? WHERE room_id=? AND run_id=? AND id=?",
-                               (review_kind, room_id, team["current_run_id"], task["id"]))
-                    task = self.task(db, room_id, task["id"])
                     if self._queue(db, room_id, provider, "review", task=task):
                         db.execute("UPDATE shared_tasks SET reviewer=? WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=?", (provider, room_id, task["id"]))
                         changed = True
                         break
                 else:
-                    if not self_check and clear and self._review_in_parallel(db, room_id, task, spared or clear):
+                    if not clone and clear and self._review_in_parallel(db, room_id, task, spared or clear):
                         changed = True
                     elif keeping and (self._review_in_other_session(db, room_id, task, keeping)
                                       or not clear and self._review_keeping_held_edits(db, room_id, task, keeping, reserved)):
@@ -4583,9 +4587,9 @@ class TeamStore:
         """(who may review this task's result, best first; its review_kind), as the board picks them.
 
         Another partner reviews when there is one. With nobody else, another session of the
-        same partner reads the result fresh; only when it cannot open one does the session
-        that made the result check it itself. A review never waits for a partner that is not
-        here. probe: only ask, as for a result not made yet, without opening a session.
+        same partner reads the result fresh. When neither is available the result stays in
+        review; the session that made it never reviews itself. A review never waits for a
+        partner that is not here. probe: only ask, as for a result not made yet, without opening a session.
         """
         choices = roles.prefer([provider for provider in members if provider != partner_of(task["owner"])], "review",
                                self._abilities(db, room_id))
@@ -4607,10 +4611,6 @@ class TeamStore:
         clone = self._clone_reviewer(db, room_id, task, probe=probe)
         if clone is not None:
             return [clone], "clone_review"
-        if task["status"] == "self_checked":
-            return [], "self_check"  # Never finish by repeating the same session's self-check.
-        if self.objectives.session_available(db, room_id, task["owner"]):
-            return [task["owner"]], "self_check"
         return [], "independent_review"
 
     def _clone_reviewer(self, db, room_id, task, *, probe=False):

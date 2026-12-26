@@ -84,10 +84,9 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return reply(context, commands=[{"type": "complete", "task_id": task["id"], "result": "Exact requested file saved."}],
                          files=[changed_file(context, task["write_paths"][0], f"VALUE = {stage}\n")])
         if phase == "review":
-            if task["owner"] == agent:
-                self.assertEqual(task["review_kind"], "self_check")
-            else:
-                self.assertEqual(task["review_kind"], "independent_review")
+            self.assertIn(task["review_kind"], {"independent_review", "clone_review"})
+            if task["review_kind"] == "clone_review":
+                self.assertNotEqual(task["owner"], agent)
             return reply(context, commands=[{"type": "review", "task_id": task["id"], "verdict": "accept", "reason": "Checked exact saved file."}])
         if phase == "user":
             # Asked about a task blocked for the team: nothing to add on the board.
@@ -159,16 +158,16 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["objective"]["status"], "complete")
         self.assertEqual(len([event for event in final["events"] if event["kind"] == "run_started"]), 1)
 
-    async def test_explicit_single_member_has_honest_self_check_and_checkpoint(self):
+    async def test_explicit_single_member_uses_fresh_task_review_and_honest_checkpoint(self):
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         created = await self.create(participants=["claude"])
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
         self.assertEqual(result["objective"]["status"], "complete")
-        self.assertEqual(result["team"]["tasks"][0]["status"], "self_checked")
-        self.assertEqual(result["collaboration"]["outcome"]["validation"]["scope"], "self_check")
+        self.assertEqual((result["team"]["tasks"][0]["status"], result["team"]["tasks"][0]["review_kind"]),
+                         ("accepted", "clone_review"))
+        self.assertEqual(result["collaboration"]["outcome"]["validation"]["scope"], "static_review")
         self.assertEqual(result["objective"]["next_step"]["review_kind"], "self_check")
-        self.assertIn("自检", result["collaboration"]["outcome"]["reason"])
-        self.assertNotIn("交付并互审", result["collaboration"]["outcome"]["reason"])
 
     async def test_former_manual_policy_continues_without_a_new_approval_step(self):
         self.rounds = 2
@@ -289,6 +288,7 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.service.status())["autonomous_work_active"])
         count = len(self.fake.calls)
         self.service._retire_quota(room_id, "claude", "agent_quota_exhausted")
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         self.service._wake(room_id)
         await self.settle()
         blocked = await self.service.read_room(room_id)
@@ -317,13 +317,15 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return {"adapter_failure": "subscription_limit_reached"}
             return original(agent, context)
         self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         created = await self.service.create_room("Build one acceptance item.", "claude", "failover", mode="python_artifacts", execution_policy=POLICY)
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
         self.assertTrue(failed)
         self.assertEqual(result["objective"]["status"], "complete")
         self.assertEqual(result["team"]["tasks"][0]["owner"], "codex")
-        self.assertEqual(result["team"]["tasks"][0]["status"], "self_checked")
+        self.assertEqual((result["team"]["tasks"][0]["status"], result["team"]["tasks"][0]["review_kind"]),
+                         ("accepted", "clone_review"))
         self.assertEqual(result["objective"]["budget"]["used"], len(self.fake.calls))
         self.assertEqual(sum(job["status"] == "failed" for job in result["jobs"]), 1)
 
@@ -360,6 +362,7 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(waiting["current_run"]["id"], stopped["current_run"]["id"])
         self.assertEqual(waiting["team"]["phase"], "stopped")
         self.assertEqual(len(self.fake.calls), calls)
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         exhausted.discard("codex")
         self.now += 60
         # Rechecks are spaced out, so a quota that just returned waits for the next one.
@@ -440,6 +443,7 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await self.settle()
             return await self.service.read_room(room)
 
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         exhausted.discard("codex")
         for _ in range(2):
             self.now += 600
@@ -641,6 +645,7 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
             if "claude" in members:
                 raise RoomError("agent_quota_exhausted")
         self.service._guard_availability = guard
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         created = await self.create()
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
@@ -648,7 +653,8 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["team"]["plan_author"], "codex")
         self.assertFalse(any(call["agent"] == "claude" for call in self.fake.calls))
         self.assertEqual(result["objective"]["budget"]["used"], len(self.fake.calls))
-        self.assertEqual(result["team"]["tasks"][0]["status"], "self_checked")
+        self.assertEqual((result["team"]["tasks"][0]["status"], result["team"]["tasks"][0]["review_kind"]),
+                         ("accepted", "clone_review"))
 
     async def test_selected_file_seed_assignment_is_not_replayed_on_quota_transfer(self):
         source = self.root / "private-source"
@@ -661,6 +667,7 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return {"adapter_failure": "subscription_limit_reached"}
             return original(agent, context)
         self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         created = await self.service.create_room("Improve only the selected file.", "claude", "selected-transfer",
             mode="project_files", project_id=project["id"], execution_policy=POLICY)
         await self.settle()
@@ -722,6 +729,7 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
             task = self.service.store.snapshot(room_id)["team"]["tasks"][0]
             self.assertEqual(task["reviewer"], "codex")
             self.assertEqual(task["assignment_epoch"], 0)
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         release.set()
         await self.settle()
         result = await self.service.read_room(room_id)
@@ -729,7 +737,7 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["owner"], "codex")
         self.assertEqual(task["assignment_epoch"], 1)
         self.assertEqual(task["result_version"], 2)
-        self.assertEqual(task["status"], "self_checked")
+        self.assertEqual((task["status"], task["review_kind"]), ("accepted", "clone_review"))
         self.assertEqual(result["project"]["files"][0]["content"], "VALUE = 9\n")
         self.assertEqual(result["project"]["files"][0]["owner"], "codex")
         self.assertEqual(result["objective"]["status"], "complete")
@@ -751,6 +759,7 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         command["write_paths"] = ["stage1.py"]
             return result
         self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         created = await self.service.create_room("Build the two requested acceptance items.", "claude", "cross-stage", mode="python_artifacts", execution_policy=POLICY)
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
@@ -819,13 +828,15 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(observation["result"]["report_trust"], "untrusted")
             return result
         self.fake.handler = handler
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         created = await self.service.create_room("Build a checked acceptance item.", "claude", "sandbox-objective",
             mode="python_sandbox", work_mode="build", execution_policy=POLICY, participants=["claude"])
         await self.settle()
         result = await self.service.read_room(created["room"]["id"])
         self.assertEqual(result["objective"]["status"], "complete")
         self.assertEqual(len(runner.calls), 2)
-        self.assertEqual(result["team"]["tasks"][0]["status"], "self_checked")
+        self.assertEqual((result["team"]["tasks"][0]["status"], result["team"]["tasks"][0]["review_kind"]),
+                         ("accepted", "clone_review"))
         self.assertEqual(result["team"]["tasks"][0]["result_version"], 2)
         self.assertEqual(result["collaboration"]["outcome"]["validation"]["scope"], "sandbox_execution")
 

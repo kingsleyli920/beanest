@@ -136,6 +136,9 @@ class ObjectiveDeliveryLineageTests(unittest.TestCase):
         self.next_objective()
         self.next_objective()
         self.assertEqual(self.store.objective_deliveries(self.room), [first, checked])
+        # Catches a self-check from before the rule carried as finished, or its work done again.
+        carried = {task["id"]: task["status"] for task in self.store.snapshot(self.room)["team"]["tasks"]}
+        self.assertEqual(carried, {"T1": "accepted", "T2": "review"})
         self.assertEqual(checked["review_kind"], "self_check")
 
     def test_latest_real_result_wins_path_while_inherited_clone_and_inventory_never_become_delivery(self):

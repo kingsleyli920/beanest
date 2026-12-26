@@ -132,6 +132,7 @@ class Milestones(unittest.IsolatedAsyncioTestCase):
         self.fail(phase)
 
     async def run_room(self, participants=None):
+        self.service.store.parallel_limits = lambda: {"claude": 3, "codex": 3}  # a fresh session reviews when one partner is alone
         if participants and "claude" not in participants:
             created = await self.service.create_room(
                 "Update the existing value and preserve notes.", participants[0], str(uuid.uuid4()), mode="native_project",
@@ -239,13 +240,14 @@ class TaskMilestone(Milestones):
         state = await self.run_room(participants=["codex"])
         first, second = self.calls("codex", "work", "T1")[0], self.calls("codex", "work", "T2")[0]
         review = self.calls("codex", "review", "T1")[0]
-        self.assertEqual(review["session_id"], first["session_id"], "a self-check is reviewed in its author's session")
+        self.assertIsNone(review["session_id"], "the author's session never reviews its own result")
         self.assertIsNone(second["session_id"])
         self.assertEqual(second["context"]["round_handoff"]["unverified"], [round_handoff.HOST_HANDOFF_NOTE])
         self.assertEqual(second["context"].get("earlier_session_log"), str(codex_log(self.home, first["session_id"])))
         self.assertFalse(any("fill handoff" in call["prompt"] for call in self.fake.calls))
-        self.assertEqual([(event["scope"], event.get("written_by")) for event in self.events(state, "partner_session_rotated")],
-                         [("task", "host")])
+        # The author's session before T2, and its reviewing session before T2's review.
+        self.assertEqual([(event["provider"], event["scope"], event.get("written_by")) for event in self.events(state, "partner_session_rotated")],
+                         [("codex", "task", "host"), ("codex~x2", "task", "host")])
 
     async def test_a_new_session_gets_the_rules_in_full_and_then_marks_them_again(self):
         # Catches a new session being sent "[Same as earlier in this session]" marks for rules it never saw.

@@ -25,6 +25,7 @@ class NativeQueuedRestartHTTPTests(unittest.TestCase):
         self.queued_review = threading.Event()
         self.work = Counter()
         fixture.LongTeamResultHTTPTests.setUp(self)
+        self.service.store.parallel_limits = lambda: {"codex": 3}
         self.service._guard_availability = self.guard
 
     async def guard(self, members):
@@ -132,7 +133,7 @@ class NativeQueuedRestartHTTPTests(unittest.TestCase):
         self.assertEqual(code, 200, current)
         self.assertEqual(current["team"]["phase"], "working")
         self.assertFalse(any(job["status"] in {"queued", "working"} for job in current["jobs"]))
-        self.assertEqual([task["status"] for task in current["team"]["tasks"]], ["self_checked", "interrupted", "interrupted"])
+        self.assertEqual([task["status"] for task in current["team"]["tasks"]], ["accepted", "interrupted", "interrupted"])
         return current
 
     def test_existing_carried_board_resumes_in_same_objective_after_normal_pause_resume(self):

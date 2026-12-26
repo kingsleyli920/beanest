@@ -148,6 +148,7 @@ class AccountRefusal(pool.PoolService):
         self.assertEqual({provider: entry["reason"] for provider, entry in state["objective"]["retired_partners"].items()},
                          {"claude": "agent_quota_exhausted", "ember": "partner_account_refused"})
         out.clear()  # claude's quota is back
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         state = await self.watchdog(lambda state: state["objective"]["status"] == "complete")
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
         self.assertEqual(len(self.refusals), 1, "the refused account was not tried again")
@@ -169,6 +170,7 @@ class AccountRefusal(pool.PoolService):
                          [("ember", "unknown")])
         # claude can carry on, so the stop does not tell the user that nobody can.
         self.assertIsNone(stopped["account_refused_by"])
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         state = await self.watchdog(lambda state: state["objective"]["status"] == "complete")
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
         self.assertEqual(len(self.refusals), 1, "the refused account was not tried again")
@@ -195,6 +197,7 @@ class AccountRefusal(pool.PoolService):
         self.assertEqual({provider: entry["reason"] for provider, entry in stopped["objective"]["retired_partners"].items()},
                          {"claude": "agent_quota_exhausted"})
         out.clear()  # claude's quota is back
+        self.service.store.parallel_limits = lambda: {"claude": 3}
         state = await self.watchdog(lambda state: state["objective"]["status"] == "complete")
         self.assertEqual(state["objective"]["status"], "complete", state["team"])
         self.assertEqual(len(self.refusals), 1, "the refused account was not tried again")
