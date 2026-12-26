@@ -780,14 +780,17 @@ class RefusedAccountLeftovers(Tidying, refusal.AccountRefusal):
         self.assertEqual(self.refusals, [("ember", "work", "T3")])
         self.assertEqual([(event["task_id"], event["previous_owner"], event["owner"]) for event in kinds(state, "task_taken_over")],
                          [("T3", "ember", "claude")])
-        self.assertEqual([(event["provider"], event["source"], event["paths"]) for event in kinds(state, "private_tidy_scheduled")],
-                         [("codex", "ember", ["drafts/ember.md"])])
-        self.assertEqual([call["member"] for call in self.tidy_calls], ["codex"])
+        # Whichever of the two is free first gets the draft, and only the draft.
+        self.assertEqual([(event["source"], event["paths"]) for event in kinds(state, "private_tidy_scheduled")],
+                         [("ember", ["drafts/ember.md"])])
+        receiver = self.scheduled(state)[0][0]
+        self.assertIn(receiver, {"claude", "codex"})
+        self.assertEqual([call["member"] for call in self.tidy_calls], [receiver])
         self.assertEqual([(task["owner"], task["status"], task["write_paths"]) for task in self.tidy_tasks(state)],
-                         [("codex", "accepted", ["drafts/ember.md"])])
+                         [(receiver, "accepted", ["drafts/ember.md"])])
         project = self.service._project(self.room_id)
         self.assertEqual([(file["path"], file["content"], file["owner"]) for file in project.files_for_paths(["drafts/ember.md", "pkg3/main.py"])],
-                         [("drafts/ember.md", "Ember's draft.\n", "codex"), ("pkg3/main.py", "# T3 by claude\n", "claude")])
+                         [("drafts/ember.md", "Ember's draft.\n", receiver), ("pkg3/main.py", "# T3 by claude\n", "claude")])
         self.assertEqual(project.metadata_for_paths(["pkg3/half.py"]), [])
         self.assertEqual((self.private(self.room_id, "codex", "pkg3/half.py"), self.private(self.room_id, "claude", "pkg3/half.py"),
                           self.private(self.room_id, "ember", "pkg3/half.py")), (None, None, b"def half_done(:\n"))
