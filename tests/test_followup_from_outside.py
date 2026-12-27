@@ -5,6 +5,7 @@ is synthetic (see test_task_pool).
 """
 import unittest
 
+from local_agent_coordinator import room_prompts
 from local_agent_coordinator.room_service import RoomError
 from tests import test_task_pool as pool
 
@@ -43,6 +44,12 @@ class FollowUpFromOutside(pool.PoolService):
         asked = self.fake.calls[calls]["context"]
         self.assertEqual((asked["job"]["job_phase"], asked["current_user_updates"][-1]["text"],
                           asked["objective"]["continuation"]["user_request"]), ("checkpoint", NOTE, NOTE))
+        # Catches a field added to the baseline's files that prompts do not know: the list then goes out
+        # whole, and in a room with thousands of delivered files the follow-up's first call is refused.
+        baseline = asked["objective"]["baseline"]
+        self.assertTrue(baseline["files"])
+        self.assertEqual(room_prompts._bound_file_lists({"baseline": baseline}, 0)["baseline"]["files"]["count"],
+                         len(baseline["files"]))
         # The same request again changes nothing.
         calls = len(self.fake.calls)
         run = second["current_run"]
