@@ -337,7 +337,7 @@ class KimiWorkQuotaHTTPTests(unittest.TestCase):
         fixture.t2_paths = []
         fixture.create()
         final = fixture.wait(lambda value: value['objective']['status'] in {'complete', 'needs_user'}
-                             or value['objective']['status'] == 'stopped' and fixture.service._quota_handoffs.get(fixture.room_id, {}).get('state') != 'in_progress')
+                             or value['objective']['status'] == 'stopped' and fixture.service._quota_handoffs.get(fixture.room_id, {}).get('state') == 'blocked')
         self.assertTrue(fixture.failed_work, final['team'])
         failed_id = fixture.failed_work['job_id']
         self.assertEqual(fixture.failed_work['result']['failure_code'], 'subscription_limit_reached')
@@ -355,9 +355,11 @@ class KimiWorkQuotaHTTPTests(unittest.TestCase):
         fixture = self.fixture(legacy=False)
         fixture.coordination_block = True
         fixture.create()
+        # Only a blocked handoff ends the wait early: it can turn complete after this snapshot was read,
+        # and then the next snapshot has the event.
         final = fixture.wait(lambda value: fixture.failed_work and any(
             event['kind'] == 'native_recovery_started' for event in value['events'])
-            or fixture.failed_work and fixture.service._quota_handoffs.get(fixture.room_id, {}).get('state') not in {None, 'pending', 'in_progress'})
+            or fixture.failed_work and fixture.service._quota_handoffs.get(fixture.room_id, {}).get('state') == 'blocked')
         self.assertEqual(fixture.failed_work['result']['failure_code'], 'subscription_limit_reached')
         self.assertTrue(any(event['kind'] == 'native_recovery_started' and event['sender'] == 'system' for event in final['events']),
                         (fixture.service._quota_handoffs.get(fixture.room_id), final['team']['stop_reason']))

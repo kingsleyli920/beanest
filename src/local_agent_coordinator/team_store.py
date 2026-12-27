@@ -1250,9 +1250,14 @@ class TeamStore:
         return roles.member_abilities(self._settings(db, room_id))
 
     @staticmethod
-    def _busy(db, room_id, provider):
-        return db.execute("SELECT 1 FROM jobs WHERE room_id=? AND provider=? "
-                          "AND status IN ('queued','working')", (room_id, provider)).fetchone() is not None
+    def _busy(db, room_id, provider, *, behind_user_reply=False):
+        """behind_user_reply: a reply to the user still waiting its turn does not count.
+
+        A correction belongs to the call that just ended. A message the user sent
+        meanwhile only comes first; it must not cost the partner its finished work."""
+        return db.execute("SELECT 1 FROM jobs WHERE room_id=? AND provider=? AND (status='working' OR status='queued' "
+                          "AND NOT (? AND kind='team_user'))",
+                          (room_id, provider, int(behind_user_reply))).fetchone() is not None
 
     def coordination_members(self, db, room_id, providers):
         """Direct new planning to the user's recipient, not the old room roster.
@@ -1358,7 +1363,7 @@ class TeamStore:
         if (not self.objectives.session_available(db, room_id, provider)
                 or is_lane(provider) and phase not in {"work", "review"}
                 or not (deferred_resume or self.objectives.can_dispatch(db, room_id))
-                or self._busy(db, room_id, provider) and phase != "user"):
+                or phase != "user" and self._busy(db, room_id, provider, behind_user_reply=bool(correction_of))):
             return False
         if not partner_inspection and not discussion and (phase != "work" or text is None):
             if self.partial_inspection_group_pending(db, room_id):
