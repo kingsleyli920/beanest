@@ -70,6 +70,20 @@ class PromptFileLists(unittest.TestCase):
         self.assertEqual(sent["task"]["result_files"]["count"], 4000)
         self.assertEqual(len(sent["task"]["result_files"]["first"]), 1500)
 
+    def test_a_follow_ups_baseline_of_ten_thousand_files_stays_under_what_codex_accepts(self):
+        # Catches the real stop: a follow-up's baseline entries carry more fields than a task's, were
+        # not taken for a file list, and the first call of every follow-up in that room was refused.
+        baseline = {"files": [{**item, "run_id": "r1", "task_id": "T1", "review_kind": "independent", "revision": 2,
+                               "digest": "d" * 64, "verified": True} for item in files("art/base", 9683)],
+                    "changed_since_delivery": [{"path": item["path"], "expected_sha256": item["sha256"], "reason": "changed"}
+                                               for item in files("art/changed", 5000)]}
+        whole = {"objective": {"baseline": baseline}}
+        self.assertGreater(len(json.dumps(whole)), 1_048_576)
+        text = room_prompts._context_json(whole)
+        self.assertLess(len(text), 20_000)
+        sent = json.loads(text)["objective"]["baseline"]
+        self.assertEqual((sent["files"]["count"], sent["changed_since_delivery"]["count"]), (9683, 5000))
+
 
 if __name__ == "__main__":
     unittest.main()

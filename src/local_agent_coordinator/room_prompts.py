@@ -305,8 +305,12 @@ FILE_LIST_NAMED = 40
 # OWN_FILE_LIST_NAMED entries.
 CONTEXT_CHARACTERS = 600_000
 OWN_FILE_LIST_NAMED = 1500
-_FILE_LIST_KEYS = frozenset({"write_paths", "result_files", "files", "paths"})
-_FILE_ENTRY_KEYS = frozenset({"path", "sha256", "run_id", "task_id", "review_kind", "owner"})
+_FILE_LIST_KEYS = frozenset({"write_paths", "result_files", "files", "paths", "changed_since_delivery"})
+# Everything an entry may say about a file without carrying its content. The second line is what a
+# follow-up's baseline adds (RoomService delivery, RoomStore._restart_result_files): left out, one
+# room's 9,683 baseline files went out whole and Codex refused the follow-up at 3,979,949 characters.
+_FILE_ENTRY_KEYS = frozenset({"path", "sha256", "run_id", "task_id", "review_kind", "owner",
+                              "revision", "digest", "verified", "reworking", "expected_sha256", "reason", "published_by"})
 FILE_LISTS_NOTE = (
     "A file list too long to send whole is shown as {shortened, count, first, folders}: how many files it "
     "holds, its first entries and how many of them each folder holds. context.task keeps its own lists whole, "
