@@ -6627,14 +6627,15 @@ class RoomStore:
                    team_commands=None, artifact_digest=None, artifact_files=None, correct_format=False,
                    inspection_observation=None, native_rejection=None,
                    native_partial_inspection=None, native_repair=None, native_question=None, rejection_evidence=None,
-                   confine=False, handoff=False, contained=False, merge_conflicts=None):
+                   confine=False, handoff=False, contained=False, merge_conflicts=None, help_files=None):
         """confine: the caller audited this failed native call (nothing left running, its own session,
         a private tree holding nothing its next call cannot account for) and asks that only its task
         be set back, while the other calls of the room go on. The board has the last word; see
         confines_failure. handoff: the call also left nothing at all in its owner's tree, so the task
         may go whole to another partner who is free (TeamStore.failure_handoff_recipient).
         contained: a refused reply left its owner's tree within its own task, so the board may hold
-        back that task alone while other calls run (TeamStore.holds_back_task)."""
+        back that task alone while other calls run (TeamStore.holds_back_task). help_files: what a
+        help call wrote in its helper's private copy (TeamStore._deliver_help_files)."""
         with self._connection(write=True) as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job is None or job["status"] != "working":
@@ -6837,7 +6838,7 @@ class RoomStore:
                 self._team.finish(db, job, team_commands, message=message, artifact_revision=artifact_revision,
                                   artifact_digest=artifact_digest, artifact_files=artifact_files, error=error, uncertain=uncertain,
                                   native_repair=native_repair, usage=usage, confined=confined, handoff=handoff,
-                                  held_back=held_back, merge_conflicts=merge_conflicts,
+                                  held_back=held_back, merge_conflicts=merge_conflicts, help_files=help_files,
                                   local_rejection=(room["mode"] == "native_project" and correct_format
                                       and error in FORMAT_ERRORS and not uncertain and artifact_revision is None
                                       and self.completed_native_execution(db, job_id) is not None

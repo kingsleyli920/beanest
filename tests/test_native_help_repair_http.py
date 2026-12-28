@@ -119,6 +119,17 @@ class NativeHelpRepairHTTPTests(unittest.TestCase):
     def create(self, *, legacy=False):
         self.phases, self.inspections, self.resumed = [], [], 0
         self.help_requested, self.legacy_help = False, legacy
+        if legacy:
+            # Hosts before 2026-12-28 failed a help call that had changed files and stopped the room. Rooms
+            # stopped that way still have to be continued, so the seed refuses it as they did; now such
+            # files are delivered (test_help_files_delivered).
+            def refused(job, free, leftover):
+                return leftover if job["team"]["job_phase"] in {"work", "help"} else set(free) | leftover
+            with patch.object(self.service, "_tolerated_free_paths", refused):
+                return NativeHelpRepairHTTPTests._create(self)
+        return NativeHelpRepairHTTPTests._create(self)
+
+    def _create(self):
         code, value = self.request("POST", "/api/rooms", {"goal": "Implement the two source files, repair their integration and review the report.",
             "target": "claude", "request_id": str(uuid4()), "mode": "native_project", "project_id": self.project_id,
             "participants": ["claude", "codex"], "work_mode": "build", "runtime_settings": {"permission": "full_access", "members": {}},

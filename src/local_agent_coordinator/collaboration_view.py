@@ -130,8 +130,8 @@ _REASONS = {
     "native_progress_unconfirmed": _system("无法确认原生工具是否仍有实际进展；已保留工作副本，等待核对。"),
     "native_side_effects_unconfirmed": _system("伙伴遇到额度限制，原生工具可能已修改私有文件；已保留现场，核对后再重新分派。"),
     "native_cleanup_unconfirmed": _system("原生进程清理未确认，停止新增派发。"),
-    # Now only a change no call may publish (read-only room, review or help call); a file
-    # another task lists no longer stops an import.
+    # Now only a change no call may publish (a read-only room); a file
+    # another task lists no longer stops an import, and a helper delivers what it changed in its own task.
     "native_changes_not_imported": _system("工作副本有尚不能导入的改动，请查看对应伙伴的文件状态。"),
     "native_review_unobserved": _system("这次审核缺少精确版本或实际工具观察，未当作独立审核通过。"),
 }
