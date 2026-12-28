@@ -242,6 +242,62 @@ class ParallelSessions(pool.PoolService):
         self.assertEqual([session["id"] for session in (await self.state())["parallel_sessions"]], ["claude~x2"],
                          "no third session was started on the account that ran out")
 
+    async def test_a_parallel_session_that_dies_after_its_partner_ran_out_stops_nobody(self):
+        # The real case: codex's account ran out and codex left the round; its parallel session's
+        # running call died of the same thing 24 seconds later. Catches that death stopping the whole
+        # room (claude's call was cut off as invoke_interrupted and a new run started), and the
+        # session's task staying with a session that gets no more calls.
+        self.limits = {"claude": 1, "codex": 2}
+        self.plan = [plan("T1"), plan("T2"), plan("T3")]
+        lane_task, inner = [], self.service.native_invoke
+
+        async def invoke(agent, prompt, cwd, **options):
+            context = json.loads(prompt.split("CONTEXT DATA:\n", 1)[1])
+            session = next((key[1] for key, worker in self.service._workers.items() if worker is asyncio.current_task()), None)
+            result = await inner(agent, prompt, cwd, **options)
+            if session == "codex~x2" and context["job"]["job_phase"] == "work" and not lane_task:
+                lane_task.append(context["task"]["id"])
+                self.service._retire_quota(self.room_id, "codex", "agent_quota_exhausted")
+                return {**result, "status": "failed", "failure_code": "cli_nonzero_exit", "text": ""}
+            return result
+        self.service.native_invoke = invoke
+
+        async def until_handed_over():
+            return any(event["kind"] == "task_taken_over" and event["previous_owner"] == "codex~x2"
+                       for event in (await self.state())["events"])
+        # Whoever is not the parallel session: claude stays at work past its death, codex ends before it.
+        base = self.fake.handler
+
+        async def handler(agent, context, cwd):
+            if context["job"]["job_phase"] == "work":
+                session = next((key[1] for key, worker in self.service._workers.items() if worker is asyncio.current_task()), None)
+                hold = {"claude": until_handed_over, "codex": None}.get(session, until_codex_done)
+                if hold is not None and not (session == "claude" and lane_task and await until_handed_over()):
+                    for _ in range(800):
+                        if await hold():
+                            break
+                        await asyncio.sleep(0.01)
+                    else:
+                        self.fail(f"{session} was held past its condition")
+            return await base(agent, context, cwd)
+
+        async def until_codex_done():
+            state = await self.state()
+            return len(self.works) >= 1 and not any(
+                job["provider"] == "codex" and job["status"] in {"queued", "working"} for job in state["jobs"])
+        self.fake.handler = handler
+        await self.create(["claude", "codex"])
+        await self.settle()
+        state = await self.state()
+        self.assertEqual(len(lane_task), 1)
+        kinds = [event["kind"] for event in state["events"]]
+        self.assertEqual((kinds.count("objective_stopped"), kinds.count("run_started")), (0, 0), state["team"])
+        self.assertNotIn("invoke_interrupted", [job["error"] for job in state["jobs"]])
+        self.assertEqual([(event["task_id"], event["owner"]) for event in state["events"] if event["kind"] == "task_taken_over"
+                          and event["previous_owner"] == "codex~x2"], [(lane_task[0], "claude")])
+        self.assertEqual(set(state["objective"]["retired_partners"]), {"codex", "codex~x2"})
+        self.assertEqual({task["status"] for task in state["team"]["tasks"]} - {"accepted", "review", "self_checked"}, set())
+
     async def test_the_round_recovers_with_parallel_sessions_after_one_call_dies(self):
         # Catches the host's own recovery losing a parallel session's task, or handing it to someone
         # else while the session that started it still holds its private files.

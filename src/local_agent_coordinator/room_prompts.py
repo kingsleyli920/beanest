@@ -107,10 +107,10 @@ EXTEND_INSTRUCTION = (
 # The call of a task the host set up to sort out a private copy (TeamStore.schedule_private_tidy).
 PRIVATE_TIDY_INSTRUCTION = (
     "This task is the host's, set up for you alone: your private project holds files changed outside every task. "
-    "Calls that ended before they reported (the room stopped, or their outcome was not confirmed) left them, and "
-    "nothing publishes or removes them while they sit there. context.private_tidy counts them, by folder, and names "
-    "a few; list_file has the complete list, one per line: new, changed or deleted, the path, and for a changed or "
-    "deleted file where its published version is. Decide each file yourself. Keep it when it is part of work for this "
+    "Calls that ended before they reported (the room stopped, or their outcome was not confirmed) left them, or you "
+    "wrote them answering a help request, and nothing publishes or removes them while they sit there. "
+    "context.private_tidy counts them, by folder, and names a few; list_file has the complete list, one per line: "
+    "new, changed or deleted, the path, and for a changed or deleted file where its published version is. Decide each file yourself. Keep it when it is part of work for this "
     "goal that belongs in the shared project; every file still changed when you complete this task is published with "
     "it and reviewed. Otherwise delete it (a new file), or copy its published version back over it (a changed or "
     "deleted file). Change nothing else. Done means no file of the list is left undecided; complete this task with a "

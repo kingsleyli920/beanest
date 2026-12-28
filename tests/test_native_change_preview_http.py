@@ -63,11 +63,11 @@ class NativeChangePreviewHTTPTests(unittest.TestCase):
         self.assertEqual(self.invocations, [])
         self.temporary.cleanup()
 
-    def request(self, path, *, method="GET", mcp=False):
+    def request(self, path, *, method="GET", mcp=False, timeout=5):
         headers = {"X-LAC-Token": self.server.mcp_token if mcp else self.server.token}
         if mcp:
             headers["X-LAC-Instance"] = self.server.instance_id
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             if method == "POST":
                 headers["Content-Type"] = "application/json"
@@ -148,7 +148,9 @@ class NativeChangePreviewHTTPTests(unittest.TestCase):
         tracemalloc.start()
         try:
             with patch.object(self.project, "raw_files_for_paths", side_effect=AssertionError("No full blob allocation")):
-                code, result = self.request(self.route())
+                # Tracing every allocation of a 14 MB read takes about 2 s here and passed 5 s on a
+                # busy CI machine; what this case measures is memory, not time.
+                code, result = self.request(self.route(), timeout=60)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()

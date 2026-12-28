@@ -497,6 +497,21 @@ class ObjectiveStore:
         member = db.execute("SELECT identity_uncertain FROM members WHERE room_id=? AND provider=?", (room_id, provider)).fetchone()
         return member is not None and not member[0] and provider not in (json.loads(row["retired_json"]) if row else {})
 
+    def out_of_quota_with_partner(self, db, room_id, provider):
+        """Why this parallel session can get no more calls though nothing is wrong with it: its partner
+        was retired for quota while its own call was still running. The reason, or None; None also
+        when nobody else is left to take on what it holds."""
+        partner, row = partner_of(provider), self.current(db, room_id)
+        if partner == provider or row is None or not self.available_members(db, room_id):
+            return None
+        retired = json.loads(row["retired_json"])
+        reason = (retired.get(partner) or {}).get("reason")
+        member = db.execute("SELECT identity_uncertain FROM members WHERE room_id=? AND provider=?", (room_id, provider)).fetchone()
+        if (provider in retired or member is None or member[0]
+                or reason not in {"agent_quota_exhausted", "subscription_limit_reached"}):
+            return None
+        return reason
+
     def set_pause(self, db, room_id, objective_id, paused, *, defer_resume=False, waiting=False):
         """waiting: the objective is stopped on something the host resumes by
         itself (a quota wait, an automatic continue); pausing holds that too."""

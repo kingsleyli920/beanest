@@ -8178,9 +8178,31 @@ class RoomService(RoomPromptMixin):
         call. What was already changed when the call began (leftover) is never
         held against it, whoever's task names the file. Beyond that, a call
         that publishes nothing (a plan, a review, a checkpoint) is not failed
-        for a file nobody holds; a work or help call's own new change is its
-        task's (granted above) or its proposal (a helper keeps its own path)."""
-        return leftover if job["team"]["job_phase"] in {"work", "help"} else set(free) | leftover
+        for a file nobody holds; a work call's own new change is its task's
+        (granted above), and a help call's goes to a task of its helper's own
+        (_help_files)."""
+        phase = job["team"]["job_phase"]
+        if phase == "work" or phase == "help" and read_only(job.get("work_mode"), job.get("runtime_settings")):
+            return leftover
+        return set(free) | leftover
+
+    def _help_files(self, job, free, leftover):
+        """What this help call wrote in its helper's private copy, to be delivered.
+
+        A partner asked to record clips, or to fix a file, answers by doing it.
+        One real helper recorded what a task was missing: its 208 files, all in
+        that task's own folder, failed the call (native_changes_not_imported),
+        stopped the room and cut off two others. They go to a tidy task of the
+        helper instead, which the task that asked waits for
+        (TeamStore._deliver_help_files). A corrected reply also answers for
+        what its refused one wrote. A file one of the helper's own unfinished
+        tasks lists is published with that task, as ever."""
+        if job["team"]["job_phase"] != "help" or read_only(job.get("work_mode"), job.get("runtime_settings")):
+            return []
+        found = (self._native_submission_correction(job) or {}).get("found_outside_task") or {}
+        written = sorted(path for path in free if path not in leftover or path in found)
+        kept = self._kept_for_tasks(job["room_id"], job["provider"]) if written else set()
+        return [path for path in written if path.casefold() not in kept]
 
     def _grant_free_paths(self, job, parsed, task, allowed, free):
         """A work call's free files join its task, as the call's own extend
@@ -8256,6 +8278,7 @@ class RoomService(RoomPromptMixin):
         tolerated = self._tolerated_free_paths(job, free, leftover) | set(unresolved)
         if any(item["path"] not in tolerated for item in collected["blocked"]):
             raise RoomError("native_changes_not_imported")
+        job["native_help_files"] = self._help_files(job, free, leftover)
         if unresolved:
             # A merge conflict is this task's to settle, like a git merge that
             # stopped on one: nothing of this result lands yet, its work stays
@@ -8355,11 +8378,12 @@ class RoomService(RoomPromptMixin):
         """Did this failed call leave only what its own task may hold?
 
         Then, while other calls are running, the room need not stop for it:
-        the store puts the task back and hands it out again. A review or a
-        help answer must have changed nothing. A work call may leave what its
-        next call accounts for by the ordinary rules: unfinished edits in its
-        own task's files, and new changes to any other file, which a
-        successful call would have added to the task whichever task lists it.
+        the store puts the task back and hands it out again. A review must
+        have changed nothing. A work call may leave what its next call accounts
+        for by the ordinary rules: unfinished edits in its own task's files,
+        and new changes to any other file, which a successful call would have
+        added to the task whichever task lists it. So may a help call, whose
+        files its helper delivers in a task of its own (_help_files).
         What was already changed when the call began is not its doing.
         """
         if (not confinable_failure(job, result, code) or job.get("native_readonly_discussion")
@@ -8381,7 +8405,8 @@ class RoomService(RoomPromptMixin):
         except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError, OSError, ValueError):
             return False
         accounted = self._unchanged_leftover(job, state)
-        if writes:
+        if writes or (job["team"]["job_phase"] == "help"
+                      and not read_only(job.get("work_mode"), job.get("runtime_settings"))):
             accounted.update(self._free_changed_paths(job, task, collected))
         return all(item["path"] in accounted for item in collected["blocked"])
 
@@ -9633,10 +9658,11 @@ class RoomService(RoomPromptMixin):
                 # helper scripts beside their task (11 files in one, 4 in another) and then named
                 # a task wrongly: the whole room stopped though nothing about these files was
                 # unknown. They are held to the correction like an earlier call's files: it finds
-                # them byte for byte, and its corrected result publishes them. A call that may not
-                # publish a file outside its paths at all still stops the room.
+                # them byte for byte, and its corrected result publishes them (a help call's go to its
+                # helper's own task, _help_files). A call that may not publish a file outside its
+                # paths at all still stops the room.
                 own = set()
-                if (task and job["team"]["job_phase"] == "work" and not task.get("repair_execution_id")
+                if (task and job["team"]["job_phase"] in {"work", "help"} and not task.get("repair_execution_id")
                         and not read_only(job.get("work_mode"), job.get("runtime_settings"))):
                     own = {item["path"] for item in changes["blocked"] if item["reason"] == "native_path_not_owned"}
                 if any(item["path"] not in leftover and item["path"] not in own for item in changes["blocked"]):
@@ -9743,7 +9769,8 @@ class RoomService(RoomPromptMixin):
                                   artifact_revision=artifact_revision,
                                   **({"team_commands": parsed["commands"], "artifact_digest": artifact_digest,
                                       "artifact_files": artifact_files, "native_repair": native_repair,
-                                      "merge_conflicts": job.get("native_merge_conflicts")}
+                                      "merge_conflicts": job.get("native_merge_conflicts"),
+                                      "help_files": job.get("native_help_files")}
                                      if job.get("team") else {"artifact_files": artifact_files}))
         except RoomError:
             if artifact_revision is not None and parsed.get("files"):

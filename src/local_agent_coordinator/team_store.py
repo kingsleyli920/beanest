@@ -54,6 +54,10 @@ _PRIVATE_TIDY_DESCRIPTION = (
     "stopped, or their outcome was not confirmed) left them there, and nothing publishes them. Decide each file: "
     "keep it and it is published with this task's result, or delete it (put a changed file back) when it is not "
     "needed. Only your own private copy is concerned; this call's context lists the files.")
+_HELP_FILES_DESCRIPTION = (
+    "You changed files in your private copy while helping with task {task}, which waits for them. Publish them: every "
+    "file you keep lands with this task's result. Delete what {task} does not need (put a changed file back). Do not "
+    "redo the work. Only your own private copy is concerned; this call's context lists the files.")
 _PRIVATE_TIDY_ACCEPTANCE = (
     "No file of the list is left undecided: each is published with this result or deleted (put back) in the private "
     "copy. The result says what was kept and for which work, and what was removed.")
@@ -2577,7 +2581,9 @@ class TeamStore:
             task = rows.get(batch["task_id"])
             if task is not None and task["status"] not in {"accepted", "self_checked"} and task["id"] != excluding_task:
                 covered.update(batch["paths"])
-        return sum(batch.get("source", batch["provider"]) == provider for batch in batches), covered
+        # Files a help call wrote are asked for, not strays: they do not use up the host's tries.
+        return sum(batch.get("source", batch["provider"]) == provider and not batch.get("help_for")
+                   for batch in batches), covered
 
     def _private_tidy_covered(self, db, room_id, provider, paths):
         """Whether these files were handed to this identity already: each is in a batch whose
@@ -2672,19 +2678,41 @@ class TeamStore:
             if count >= TASK_AUTO_ATTEMPTS or not files:
                 return None
             paths = [file["path"] for file in files]
-        team = self.team(db, room_id)
-        task_id = "R" + uuid4().hex[:15]
-        if team["phase"] == "ready_for_user":
+        if self.team(db, room_id)["phase"] == "ready_for_user":
             db.execute("UPDATE teams SET phase='working' WHERE room_id=?", (room_id,))
-        db.execute("INSERT INTO shared_tasks(room_id,run_id,id,title,description,acceptance,dependencies_json,"
-                   "write_paths_json,capability,status,owner) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                   (room_id, team["current_run_id"], task_id, PRIVATE_TIDY_TITLE, _PRIVATE_TIDY_DESCRIPTION,
-                    _PRIVATE_TIDY_ACCEPTANCE, "[]", "[]", "text", "assigned", provider))
-        self.store._event(db, room_id, "private_tidy_scheduled", sender="system", provider=provider, task_id=task_id,
-                          run_id=team["current_run_id"], count=len(paths), paths=sorted(paths),
-                          **({"source": source, "files": sorted(files, key=lambda file: file["path"])} if source else {}))
+        task_id = self._add_private_tidy(db, room_id, provider, paths, _PRIVATE_TIDY_DESCRIPTION,
+            **({"source": source, "files": sorted(files, key=lambda file: file["path"])} if source else {}))
         self.reconcile(db, room_id)
         return task_id
+
+    def _add_private_tidy(self, db, room_id, provider, paths, description, **details):
+        run_id, task_id = self.team(db, room_id)["current_run_id"], "R" + uuid4().hex[:15]
+        db.execute("INSERT INTO shared_tasks(room_id,run_id,id,title,description,acceptance,dependencies_json,"
+                   "write_paths_json,capability,status,owner) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   (room_id, run_id, task_id, PRIVATE_TIDY_TITLE, description,
+                    _PRIVATE_TIDY_ACCEPTANCE, "[]", "[]", "text", "assigned", provider))
+        self.store._event(db, room_id, "private_tidy_scheduled", sender="system", provider=provider, task_id=task_id,
+                          run_id=run_id, count=len(paths), paths=sorted(paths), **details)
+        return task_id
+
+    def _deliver_help_files(self, db, room_id, helper, context, paths, message):
+        """A helper answered by changing files: it delivers them in a tidy task, and the task that asked waits for it.
+
+        They lie in the helper's private copy, where the asking partner cannot
+        see them, and pass the ordinary import, merge and review from there.
+        The asking task resumes on a shared copy that holds them."""
+        parent = self.task(db, room_id, context["task_id"])
+        if parent is None:
+            return
+        task_id = self._add_private_tidy(db, room_id, helper, paths, _HELP_FILES_DESCRIPTION.format(task=parent["id"]),
+                                         help_for=parent["id"])
+        if parent["status"] != "assigned":
+            return  # It went on without this answer; the files are still delivered.
+        note = (f"\n\nThe helper changed {len(paths)} file(s) for this. They were delivered and reviewed in task "
+                f"{task_id}, and your private copy is synced with them: read its result before you go on.")
+        db.execute("UPDATE shared_tasks SET dependencies_json=?,help_result=? WHERE room_id=? AND run_id=? AND id=?",
+                   (json.dumps([*json.loads(parent["dependencies_json"]), task_id]), (message or "") + note,
+                    room_id, parent["run_id"], parent["id"]))
 
     def _confined_failures(self, db, room_id, context):
         """This step's failed calls that were confined so far, for the same assignment and result."""
@@ -2829,7 +2857,11 @@ class TeamStore:
                 or task["result_version"] != context["result_version"]):
             return None
         phase = context["job_phase"]
-        held = (task["status"] == "working" and task["owner"] == provider and self.objectives.session_available(db, room_id, provider)
+        # A parallel session whose partner ran out of quota meanwhile gets no next call, but its task
+        # goes to someone else as the room next wakes (RoomService._retire_quota): that is no reason to stop the others.
+        held = (task["status"] == "working" and task["owner"] == provider
+                and (self.objectives.session_available(db, room_id, provider)
+                     or self.objectives.out_of_quota_with_partner(db, room_id, provider) is not None)
                 if phase == "work" else
                 task["status"] == "review" if phase == "review" else
                 task["status"] == "waiting_peer" and task["help_to"] == provider)
@@ -2880,7 +2912,7 @@ class TeamStore:
 
     def finish(self, db, job, commands, *, message, artifact_revision, artifact_digest, artifact_files, error, uncertain,
                native_repair=None, local_rejection=False, usage=None, confined=False, handoff=False, held_back=False,
-               merge_conflicts=None):
+               merge_conflicts=None, help_files=None):
         room_id, provider = job["room_id"], job["provider"]
         context = self.job_context(db, job["id"])
         if confined:
@@ -3115,6 +3147,8 @@ class TeamStore:
         elif context["job_phase"] == "help":
             db.execute("UPDATE shared_tasks SET status='assigned',help_result=?,help_to=NULL,help_text=NULL "
                        "WHERE run_id=(SELECT current_run_id FROM teams WHERE room_id=shared_tasks.room_id) AND room_id=? AND id=? AND status='waiting_peer'", (message, room_id, context["task_id"]))
+            if help_files:
+                self._deliver_help_files(db, room_id, provider, context, help_files, message)
         elif (context["job_phase"] == "work" and merge_conflicts
               and not any(command["type"] in {"block", "request_help"} for command in commands)):
             self._hand_back_merge_conflicts(db, job, context, merge_conflicts)
