@@ -2857,7 +2857,11 @@ class TeamStore:
                 or task["result_version"] != context["result_version"]):
             return None
         phase = context["job_phase"]
-        held = (task["status"] == "working" and task["owner"] == provider and self.objectives.session_available(db, room_id, provider)
+        # A parallel session whose partner ran out of quota meanwhile gets no next call, but its task
+        # goes to someone else as the room next wakes (RoomService._retire_quota): that is no reason to stop the others.
+        held = (task["status"] == "working" and task["owner"] == provider
+                and (self.objectives.session_available(db, room_id, provider)
+                     or self.objectives.out_of_quota_with_partner(db, room_id, provider) is not None)
                 if phase == "work" else
                 task["status"] == "review" if phase == "review" else
                 task["status"] == "waiting_peer" and task["help_to"] == provider)
