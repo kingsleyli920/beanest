@@ -165,6 +165,8 @@ Object.assign(window.BeanestI18nEnglish || (window.BeanestI18nEnglish = Object.c
   "本地存储暂不可用": "Local storage temporarily unavailable",
   "本地整理遇到问题": "A local cleanup issue occurred",
   "任务已永久删除。": "Task permanently deleted.",
+  "{p0} 个伙伴在本机的会话记录没能确认属于这个任务，留在了原处。": "{p0} partner session {p0:record|records} on this computer could not be confirmed as this task's and {p0:was|were} left in place.",
+  "{p0} 次调用没记下会话编号，它们在本机可能留下的会话记录找不到，没有删。": "{p0} {p0:call|calls} left no session ID, so any session records {p0:it|they} left on this computer could not be found and were not deleted.",
   "任务已归档。": "Task archived.",
   "任务已恢复。": "Task restored.",
   "整理结果的任务身份不匹配。": "The operation result does not match this task's identity.",

@@ -4405,7 +4405,14 @@ function lifecycleOperationText(operation) {
     const reason = reasons[operation.error] || t("本地整理遇到问题");
     return operation.action === 'remove' ? t("永久删除未完成：{p0}。记录仍保留。", { p0: reason }) : t("整理未完成：{p0}。记录仍保留。", { p0: reason });
   }
-  return operation.action === 'remove' ? t("任务已永久删除。") : operation.action === 'archive' ? t("任务已归档。") : t("任务已恢复。");
+  if (operation.action === 'remove') {
+    // Deletion never waits on a session it cannot prove is this task's; it says what it left.
+    const left = Number(operation.native_sessions_pending) || 0, unknown = Number(operation.native_sessions_unidentified) || 0;
+    return t("任务已永久删除。")
+      + (left > 0 ? interfaceWordSpace() + t("{p0} 个伙伴在本机的会话记录没能确认属于这个任务，留在了原处。", { p0: left }) : '')
+      + (unknown > 0 ? interfaceWordSpace() + t("{p0} 次调用没记下会话编号，它们在本机可能留下的会话记录找不到，没有删。", { p0: unknown }) : '');
+  }
+  return operation.action === 'archive' ? t("任务已归档。") : t("任务已恢复。");
 }
 async function checkLifecycleOperation(operation) {
   const path = operation.id ? `/api/room-lifecycle-operations/${encodeURIComponent(operation.id)}`

@@ -50,7 +50,7 @@ class RoomLifecycleOperationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*list(self.service._workers.values()))
         return created["room"]["id"]
 
-    def native_session_fixture(self):
+    def native_session_fixture(self, room_present=True):
         """Real provider metadata in temporary homes; official command is a stub."""
         codex_home, claude_home = self.root / ".codex", self.root / ".claude"
         codex_home.mkdir(exist_ok=True)
@@ -75,9 +75,12 @@ class RoomLifecycleOperationTests(unittest.IsolatedAsyncioTestCase):
             return {"exit_code": 0, "cleanup_confirmed": True}
         def cleanup(runtime, workspace, room, targets, **unused):
             targets_seen.append(json.loads(json.dumps(targets)))
-            self.assertTrue(self.service.store.snapshot(room)["room"])
+            if room_present[0]:
+                self.assertTrue(self.service.store.snapshot(room)["room"])
             return purge_native_sessions(runtime, workspace, room, targets, codex_home=codex_home,
                 claude_home=claude_home, codex_cli="/stub/codex", claude_cli="/stub/claude", run_command=official)
+        room_present = [room_present]
+        cleanup.room_present = room_present
         return session, cleanup, calls, targets_seen, failed
 
     async def settled_operation(self, request_id):
@@ -195,43 +198,150 @@ class RoomLifecycleOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["deleted"], result)
         self.assertEqual(len(self.calls), calls)
 
-    async def test_dedicated_sessions_are_officially_deleted_before_runtime_and_same_journal_resumes_failure(self):
+    async def test_dedicated_sessions_are_officially_deleted_before_the_room_files(self):
         room = await self.completed()
         self.service._native_session_cleanup_targets = RoomService._native_session_cleanup_targets.__get__(self.service)
-        session, cleanup, commands, targets_seen, failed = self.native_session_fixture()
+        session, cleanup, commands, targets_seen, _ = self.native_session_fixture()
+        record = self.service.store.native_session_cleanup_records(room)[0]
+        native_path = session(self.root / "workspaces" / room / "claude", record["session_id"])
+        with patch("local_agent_coordinator.native_session_purge.purge_native_sessions", side_effect=cleanup):
+            await self.service.set_room_lifecycle(room, "remove", "with-session-delete")
+            done = await self.settled_operation("with-session-delete")
+        self.assertIs(done["deleted"], True, done)
+        self.assertEqual(done["lifecycle_operation"]["native_sessions_pending"], 0)
+        self.assertEqual(done["lifecycle_operation"]["native_sessions_unidentified"], 0)
+        self.assertFalse(native_path.exists())
+        self.assertFalse((self.root / "workspaces" / room).exists())
+        self.assertEqual(len(commands), 1)
+        self.assertEqual([item["session_id"] for item in targets_seen[0]], [record["session_id"]])
+
+    async def test_a_session_the_official_delete_cannot_remove_is_listed_and_never_keeps_the_room(self):
+        # Catches: one partner session the provider's own delete would not remove kept a
+        # finished room undeletable for good, retrying (九烛 rooms 4208b905/342eaabe, 2026-12-29).
+        room = await self.completed()
+        self.service._native_session_cleanup_targets = RoomService._native_session_cleanup_targets.__get__(self.service)
+        session, cleanup, commands, _, failed = self.native_session_fixture()
         record = self.service.store.native_session_cleanup_records(room)[0]
         native_path = session(self.root / "workspaces" / room / "claude", record["session_id"])
         failed[0] = True
         calls = len(self.calls)
         with patch("local_agent_coordinator.native_session_purge.purge_native_sessions", side_effect=cleanup):
-            accepted = await self.service.set_room_lifecycle(room, "remove", "with-session-delete")
-            await asyncio.gather(*list(self.service._lifecycle_tasks.values()))
-            result = await self.service.read_lifecycle_operation(request_id="with-session-delete")
-            self.assertFalse(result["deleted"])
-            self.assertFalse(result["lifecycle_operation"]["room_data_deleted"])
-            self.assertTrue((self.root / "workspaces" / room).exists())
-            self.assertTrue(native_path.exists())
-            self.assertEqual(result["lifecycle_operation"]["native_sessions_pending"], 1)
-            self.assertEqual(result["lifecycle_operation"]["status"], "pending")
-            self.assertEqual(result["lifecycle_operation"]["error"], "native_sessions_pending")
+            accepted = await self.service.set_room_lifecycle(room, "remove", "stuck-session-delete")
+            done = await self.settled_operation("stuck-session-delete")
+            operation = done["lifecycle_operation"]
+            self.assertIs(done["deleted"], True, done)
+            self.assertEqual(operation["id"], accepted["lifecycle_operation"]["id"])
+            self.assertEqual(operation["status"], "completed")
+            self.assertIsNone(operation["error"])
+            self.assertIs(operation["room_data_deleted"], True)
+            self.assertEqual(operation["native_sessions_pending"], 1)
+            self.assertEqual(operation["native_sessions_unidentified"], 0)
+            self.assertTrue(native_path.exists(), "the session nobody could delete stays where it was")
+            self.assertFalse((self.root / "workspaces" / room).exists())
+            self.assertEqual((await self.service.list_rooms())["rooms"], [])
+            self.assertEqual(len(commands), 1, "one attempt")
+            # Its frozen target and the reason stay in the journal for a later cleanup.
             with self.service.store._connection() as db:
-                frozen = db.execute("SELECT native_sessions_json FROM room_lifecycle_operations WHERE id=?",
-                                    (accepted["lifecycle_operation"]["id"],)).fetchone()[0]
+                frozen, outcome = db.execute("SELECT native_sessions_json,native_cleanup_json FROM room_lifecycle_operations "
+                                             "WHERE id=?", (operation["id"],)).fetchone()
+            self.assertEqual([item["session_id"] for item in json.loads(frozen)], [record["session_id"]])
+            self.assertEqual(json.loads(outcome)["pending"], [{"adapter": "claude", "session_id": record["session_id"],
+                                                               "reason": "official_delete_unconfirmed"}])
+            # A restart neither reopens the deletion nor tries the delete again.
             await self.service.shutdown()
             self.service = self.new_service()
-            failed[0] = False
-            done = await self.settled_operation("with-session-delete")
-        self.assertTrue(done["deleted"], done)
-        self.assertEqual(done["lifecycle_operation"]["id"], accepted["lifecycle_operation"]["id"])
-        self.assertEqual(done["lifecycle_operation"]["native_sessions_pending"], 0)
-        self.assertFalse(native_path.exists())
-        self.assertFalse((self.root / "workspaces" / room).exists())
-        self.assertEqual(len(commands), 2)
-        self.assertEqual(targets_seen[0], targets_seen[1])
-        with self.service.store._connection() as db:
-            self.assertEqual(db.execute("SELECT native_sessions_json FROM room_lifecycle_operations WHERE id=?",
-                                       (accepted["lifecycle_operation"]["id"],)).fetchone()[0], frozen)
+            again = await self.settled_operation("stuck-session-delete")
+        self.assertEqual(again["lifecycle_operation"]["status"], "completed")
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(native_path.exists())
         self.assertEqual(len(self.calls), calls)
+
+    async def test_a_session_cleanup_that_raises_is_listed_and_never_keeps_the_room(self):
+        room = await self.completed()
+        self.service._native_session_cleanup_targets = RoomService._native_session_cleanup_targets.__get__(self.service)
+        record = self.service.store.native_session_cleanup_records(room)[0]
+        with patch("local_agent_coordinator.native_session_purge.purge_native_sessions", side_effect=OSError("provider index locked")):
+            await self.service.set_room_lifecycle(room, "remove", "raising-session-delete")
+            done = await self.settled_operation("raising-session-delete")
+        self.assertIs(done["deleted"], True, done)
+        self.assertEqual(done["lifecycle_operation"]["status"], "completed")
+        self.assertEqual(done["lifecycle_operation"]["native_sessions_pending"], 1)
+        with self.service.store._connection() as db:
+            outcome = json.loads(db.execute("SELECT native_cleanup_json FROM room_lifecycle_operations WHERE id=?",
+                                            (done["lifecycle_operation"]["id"],)).fetchone()[0])
+        self.assertEqual(outcome["pending"], [{"adapter": record["adapter"], "session_id": record["session_id"],
+                                               "reason": "native_session_cleanup_unconfirmed"}])
+        self.assertFalse((self.root / "workspaces" / room).exists())
+
+    async def test_a_deletion_an_older_version_left_retrying_sessions_finishes_after_one_more_pass(self):
+        # Before: room data gone, the journal pending, its sessions retried on every poll for good.
+        room = await self.completed()
+        self.service._native_session_cleanup_targets = RoomService._native_session_cleanup_targets.__get__(self.service)
+        session, cleanup, commands, _, failed = self.native_session_fixture()
+        record = self.service.store.native_session_cleanup_records(room)[0]
+        native_path = session(self.root / "workspaces" / room / "claude", record["session_id"])
+        failed[0] = True
+        with patch("local_agent_coordinator.native_session_purge.purge_native_sessions", side_effect=cleanup):
+            await self.service.set_room_lifecycle(room, "remove", "legacy-retrying-delete")
+            first = await self.settled_operation("legacy-retrying-delete")
+            identifier = first["lifecycle_operation"]["id"]
+            with self.service.store._connection(write=True) as db:
+                outcome = json.loads(db.execute("SELECT native_cleanup_json FROM room_lifecycle_operations WHERE id=?",
+                                                (identifier,)).fetchone()[0])
+                outcome["unidentified_calls"] = 2
+                db.execute("UPDATE room_lifecycle_operations SET status='pending',error='native_sessions_pending',"
+                           "native_cleanup_json=? WHERE id=?", (json.dumps(outcome), identifier))
+            await self.service.shutdown()
+            self.service = self.new_service()
+            cleanup.room_present[0] = False  # This journal's room data is already gone.
+            done = await self.settled_operation("legacy-retrying-delete")
+            self.assertEqual(len(commands), 2, "one more attempt")
+            await self.service.shutdown()
+            self.service = self.new_service()
+            await self.settled_operation("legacy-retrying-delete")
+        self.assertIs(done["deleted"], True, done)
+        self.assertEqual(done["lifecycle_operation"]["status"], "completed")
+        self.assertIsNone(done["lifecycle_operation"]["error"])
+        self.assertEqual(done["lifecycle_operation"]["native_sessions_pending"], 1, "what still cannot go stays listed")
+        self.assertEqual(done["lifecycle_operation"]["native_sessions_unidentified"], 2, "a later pass keeps the count")
+        self.assertTrue(native_path.exists())
+        self.assertEqual(len(commands), 2, "and nothing retries after that")
+
+    async def test_work_from_before_the_last_restart_never_keeps_a_room_from_being_deleted(self):
+        # Catches: a call from 11-12 whose process cleanup was never confirmed kept a room
+        # undeletable although the computer had restarted since (九烛 room 342eaabe, 2026-12-29).
+        from local_agent_coordinator.native_workspace import NativeWorkspaceError
+        source = self.root / "source"
+        source.mkdir()
+        (source / "main.py").write_text("VALUE = 1\n")
+        registration = await self.service.register_project("Source", str(source), selection_kind="folder")
+        with patch.object(self.service, "_prepare_native_workspace", side_effect=NativeWorkspaceError("native_preparation_cancelled")), \
+                patch.object(self.service, "native_invoke"):
+            created = await self.service.create_room("Preserve this goal.", "claude", "before-restart-create",
+                mode="native_project", project_id=registration["project"]["id"], participants=["claude"],
+                work_mode="build", execution_policy={"mode": "autonomous"})
+            await asyncio.gather(*list(self.service._workers.values()))
+        room = created["room"]["id"]
+        snapshot = self.service.store.snapshot(room)
+        job = snapshot["native_executions"][0]["job_id"]
+        self.service.store.record_native_execution(job, {"permission": "full_access", "tool_calls": 0, "tool_results": 0,
+            "side_effects_possible": False, "cleanup_confirmed": False, "exit_code": 0, "duration_seconds": 62.3}, "failed")
+        claimed = max(event["created_at"] for event in snapshot["events"]
+                      if event["kind"] == "job_claimed" and event["job_id"] == job)
+        self.service.booted_at = lambda: claimed - 60  # Started before the call: its processes may still run.
+        await self.service.set_room_lifecycle(room, "remove", "since-restart-delete")
+        refused = await self.settled_operation("since-restart-delete")
+        self.assertFalse(refused["deleted"])
+        self.assertEqual(refused["lifecycle_operation"]["error"], "team_cleanup_unconfirmed")
+        self.service.booted_at = lambda: None  # Unknown restart: the same caution.
+        await self.service.set_room_lifecycle(room, "remove", "unknown-restart-delete")
+        self.assertEqual((await self.settled_operation("unknown-restart-delete"))["lifecycle_operation"]["error"],
+                         "team_cleanup_unconfirmed")
+        self.service.booted_at = lambda: claimed + 60  # Restarted since: nothing of that call survives.
+        await self.service.set_room_lifecycle(room, "remove", "after-restart-delete")
+        done = await self.settled_operation("after-restart-delete")
+        self.assertIs(done["deleted"], True, done)
+        self.assertEqual((source / "main.py").read_text(), "VALUE = 1\n")
 
     async def native_cancel_fixture(self, *, valid_init):
         self.service._native_session_cleanup_targets = RoomService._native_session_cleanup_targets.__get__(self.service)
@@ -303,21 +413,25 @@ class RoomLifecycleOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(commands), 1)
         self.assertEqual((self.root / "source" / "main.py").read_text(), "VALUE = 1\n")
 
-    async def test_cancelled_native_without_primary_receipt_identity_never_claims_full_deletion(self):
+    async def test_cancelled_native_without_primary_receipt_identity_is_counted_never_claimed_deleted_and_never_keeps_the_room(self):
+        # Catches: 43 calls without a learned session ID kept a room undeletable for good
+        # (九烛 room 4208b905, 2026-12-29); the deletion still never claims their sessions.
         room, _, _, commands, _, calls = await self.native_cancel_fixture(valid_init=False)
-        with patch("local_agent_coordinator.native_session_purge.purge_native_sessions") as official, \
-                patch("local_agent_coordinator.room_purge.purge_room_files") as files:
+        self.assertEqual(self.service.store.native_session_cleanup_records(room), [])
+        with patch("local_agent_coordinator.native_session_purge.purge_native_sessions") as official:
             await self.service.set_room_lifecycle(room, "remove", "missing-init-delete")
             result = await self.settled_operation("missing-init-delete")
-        self.assertFalse(result["deleted"])
-        self.assertEqual(result["lifecycle_operation"]["error"], "native_session_identity_unconfirmed")
-        self.assertFalse(result["lifecycle_operation"]["room_data_deleted"])
-        self.assertTrue(self.service.store.snapshot(room)["jobs"])
-        self.assertEqual(self.service.store.native_session_cleanup_records(room), [])
-        official.assert_not_called()
-        files.assert_not_called()
+        self.assertIs(result["deleted"], True, result)
+        self.assertEqual(result["lifecycle_operation"]["status"], "completed")
+        self.assertIsNone(result["lifecycle_operation"]["error"])
+        self.assertEqual(result["lifecycle_operation"]["native_sessions_unidentified"], 1)
+        self.assertEqual(result["lifecycle_operation"]["native_sessions_pending"], 0)
+        official.assert_not_called()  # No session was ever proven this room's, so none is deleted.
         self.assertEqual(commands, [])
         self.assertEqual(calls, ["claude"])
+        self.assertEqual((await self.service.list_rooms())["rooms"], [])
+        self.assertFalse((self.root / "native-workspaces" / room).exists())
+        self.assertEqual((self.root / "source" / "main.py").read_text(), "VALUE = 1\n")
 
     async def test_delete_during_actual_auth_preflight_cleans_status_child_without_needing_new_session(self):
         self.service._native_session_cleanup_targets = RoomService._native_session_cleanup_targets.__get__(self.service)

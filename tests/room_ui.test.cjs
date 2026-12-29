@@ -5983,6 +5983,28 @@ test('a deletion still being cleaned up is announced once, not on every poll or 
   assert.equal(ui.get('notice').textContent, '任务已永久删除。'); assert.equal(ui.get('rooms').children.length, 0);
   assert.equal(ui.get('room-lifecycle-status').hidden, true); assert.equal(ui.posts().length, 1);
 });
+test('a finished deletion says how many partner sessions it left in place, in both languages', async () => {
+  // Catches: a deletion that left partner sessions it could not prove were this task's reading as a clean
+  // "任务已永久删除。" (九烛 rooms 4208b905/342eaabe, 2026-12-29).
+  const cases = [
+    ['zh-CN', 3, 2, '任务已永久删除。3 个伙伴在本机的会话记录没能确认属于这个任务，留在了原处。2 次调用没记下会话编号，它们在本机可能留下的会话记录找不到，没有删。'],
+    ['zh-CN', 0, 1, '任务已永久删除。1 次调用没记下会话编号，它们在本机可能留下的会话记录找不到，没有删。'],
+    ['en', 3, 2, "Task permanently deleted. 3 partner session records on this computer could not be confirmed as this task's and were left in place. 2 calls left no session ID, so any session records they left on this computer could not be found and were not deleted."],
+    ['en', 1, 1, "Task permanently deleted. 1 partner session record on this computer could not be confirmed as this task's and was left in place. 1 call left no session ID, so any session records it left on this computer could not be found and were not deleted."],
+  ];
+  for (const [language, left, unknown, expected] of cases) {
+    const saved = snapshot({ status: 'ready_for_user' }); const rooms = [saved.room]; let operation;
+    const ui = await browser({ language, rooms, saved, roomLifecycleSupport: true, route(request) {
+      if (request.path.endsWith('/lifecycle')) { operation = lifecycleEnvelope('remove'); operation.lifecycle_operation.request_id = request.body.request_id; return operation; }
+      if (request.path.startsWith('/api/room-lifecycle-operations/')) return operation;
+    } });
+    lifecycleButton(ui.get('room-lifecycle-actions'), { kind: 'rooms', id: roomId, action: 'remove' }).fire('click'); await ui.click('lifecycle-confirm-submit');
+    Object.assign(operation.lifecycle_operation, { status: 'completed', room_data_deleted: true, native_sessions_pending: left, native_sessions_unidentified: unknown });
+    operation.deleted = true; rooms.length = 0; await ui.poll();
+    assert.equal(ui.get('notice').textContent, expected, `${language} ${left}/${unknown}`);
+    assert.equal(ui.get('rooms').children.length, 0);
+  }
+});
 
 test('a failed archive whose task is already archived is not listed as an operation still under way', async () => {
   // Catches: an 11-14 archive that hid its task but could not confirm the cleanup sat at the top of the

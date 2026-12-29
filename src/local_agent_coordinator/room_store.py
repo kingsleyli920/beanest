@@ -1761,6 +1761,7 @@ class RoomStore:
         cleanup = json.loads(row["native_cleanup_json"]) if row["native_cleanup_json"] else None
         return {**{key: row[key] for key in ("id", "room_id", "request_id", "action", "status", "error")},
                 "native_sessions_pending": len(cleanup["pending"] if cleanup else json.loads(row["native_sessions_json"])),
+                "native_sessions_unidentified": cleanup.get("unidentified_calls", 0) if cleanup else 0,
                 "room_data_deleted": bool(row["room_data_deleted"])}
 
     def lifecycle_operation(self, *, operation_id=None, request_id=None):
@@ -1987,6 +1988,14 @@ class RoomStore:
             if seen != expected or result.get("cleanup_confirmed") is not (not safe["pending"]):
                 raise RoomError("native_session_cleanup_unconfirmed")
             safe["cleanup_confirmed"] = not safe["pending"]
+            # Calls whose session was never learned are counted once, when the room
+            # still holds their records; a later pass keeps that count.
+            unidentified = result.get("unidentified_calls")
+            if unidentified is None and row["native_cleanup_json"]:
+                unidentified = json.loads(row["native_cleanup_json"]).get("unidentified_calls", 0)
+            if type(unidentified) is not int or unidentified < 0:
+                unidentified = 0
+            safe["unidentified_calls"] = unidentified
             db.execute("UPDATE room_lifecycle_operations SET native_cleanup_json=?,error=?,updated_at=? WHERE id=?",
                        (json.dumps(safe), "native_sessions_pending" if safe["pending"] else None, self.clock(), operation_id))
             return safe["cleanup_confirmed"]
@@ -2044,9 +2053,10 @@ class RoomStore:
             db.execute("PRAGMA secure_delete=ON")
             db.execute("INSERT OR IGNORE INTO deleted_room_requests SELECT request_key,fingerprint,room_id FROM requests WHERE room_id=?", (room_id,))
             self._purge_room_rows(db, room_id)
-            status = "pending" if self._lifecycle_operation(operation)["native_sessions_pending"] else "completed"
-            db.execute("UPDATE room_lifecycle_operations SET status=?,error=NULL,room_data_deleted=1,updated_at=? WHERE id=?",
-                       (status, self.clock(), operation_id))
+            # Sessions that could not be proven this room's stay listed in this journal
+            # (native_sessions_pending); they do not keep the deletion open.
+            db.execute("UPDATE room_lifecycle_operations SET status='completed',error=NULL,room_data_deleted=1,updated_at=? WHERE id=?",
+                       (self.clock(), operation_id))
 
     def _enqueue(self, db, room_id, provider, kind, text, *, parent_id=None, reply_to=None,
                  sender="user", paused_continuation=False):
