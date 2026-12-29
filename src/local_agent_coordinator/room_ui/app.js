@@ -354,7 +354,7 @@ const state = {
   accountSourceBusy: null, accountSourceErrors: new Map(),
   manager: null, managerReturnFocus: null, managementBusy: false, projectRename: null, projectListFingerprint: '', partnerListFingerprint: '',
   hostOutboxSupported: false, hostOutboxScope: null, hostOutboxPolling: false, hostOutboxRows: new Map(), hostOutboxRequests: new Map(), hostOutboxRetirements: new Map(), hostOutboxRetiring: new Set(), hostAutomaticAttempts: new Set(),
-  actionError: null, noticeReadFailure: false, busy: false, busyRequest: null, refreshing: false, pending: null, epoch: 0, authScope: null, scopeChanged: false,
+  actionError: null, noticeReadFailure: false, lastingNotice: null, busy: false, busyRequest: null, refreshing: false, pending: null, epoch: 0, authScope: null, scopeChanged: false,
   staleRoom: null,
   exportBusy: false, exportMessage: '', exportRoom: null,
   forkSource: null,
@@ -3753,15 +3753,28 @@ function renderDismissibleNotice(node, message, type, fingerprint, id) {
   node.append(element('span', message, 'warning-message'), warningDismissButton(roomId, fingerprint, () => { node.hidden = true; }, id));
 }
 function showNotice(message = '', type = '', evidence = message) {
-  state.noticeReadFailure = false;
+  state.noticeReadFailure = false; state.lastingNotice = null;
   renderDismissibleNotice($('notice'), message, type, JSON.stringify(['notice', type, evidence]), 'dismiss-notice');
+}
+// How a task operation finished is news the user did not watch arrive: the
+// background refresh that clears settled notices keeps this one until the user
+// closes it or something newer takes its place.
+function showLastingNotice(message, type = '') {
+  showNotice(message, type); if (message) state.lastingNotice = { message, type };
+}
+function settleNotice() {
+  const lasting = state.lastingNotice;
+  if (lasting) showLastingNotice(lasting.message, lasting.type); else showNotice();
 }
 // The request never produced an answer from the service. Such a failure says
 // nothing about the record it asked for.
 const transportFailureCodes = new Set(['request_timeout', 'local_service_unavailable', 'response_unreadable']);
 function showReadFailure(error) {
+  const lasting = state.lastingNotice;
   showNotice(error.message, 'error', error.code || error.message);
   state.noticeReadFailure = transportFailureCodes.has(error.code);
+  // A read that never reached the service says nothing newer than the news it covers.
+  if (state.noticeReadFailure) state.lastingNotice = lasting;
 }
 function quotaActionErrorResolved(error) {
   if (!quotaBlockCodes.has(error.code)) return false;
@@ -4456,7 +4469,8 @@ function applyLifecycleResult(result, expected = null) {
   if (result.deleted === true && operation.status === 'completed' && operation.action === 'remove') {
     forgetDeletedRoom(result.room_id);
   } else if (result.room?.id === state.selected && Array.isArray(result.events) && Array.isArray(result.members)) applySnapshot(result);
-  if (!announced) showNotice(lifecycleOperationText(operation), operation.status === 'failed' ? 'error' : '');
+  // A state still under way stays in the task list; a finished one has no other place, a deleted task least of all.
+  if (!announced) (operation.status === 'completed' ? showLastingNotice : showNotice)(lifecycleOperationText(operation), operation.status === 'failed' ? 'error' : '');
 }
 async function mutateRoomLifecycle(id, action) {
   if (['pending', 'unknown'].includes(state.lifecycleOperations.get(id)?.status)) return;
@@ -7527,7 +7541,7 @@ async function refresh({ initial = false, restoreSelection = false } = {}) {
     if (failure) showReadFailure(failure.reason);
     else if (discoveryError) showNotice(discoveryError, 'error');
     else if (status.status === 'fulfilled' && status.value.background_error) showNotice(executionMessage(status.value.background_error), 'error', status.value.background_error);
-    else if (!state.pending || state.noticeReadFailure) showNotice();
+    else if (!state.pending || state.noticeReadFailure) settleNotice();
     // A room read that failed is retried by the user's refresh, not by every poll.
     if ((initial || restoreSelection || state.locationRestoreDeferred) && !state.selected && list.status === 'fulfilled' && Array.isArray(list.value.rooms)) {
       state.locationRestoreDeferred = false;
