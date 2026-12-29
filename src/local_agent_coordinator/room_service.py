@@ -8221,6 +8221,23 @@ class RoomService(RoomPromptMixin):
         extend["write_paths"] = _with_extension(extend["write_paths"], free)
         return free
 
+    @staticmethod
+    def _settled_conflicts(state, claimed, allowed):
+        """The conflicts a reply says it settled that are open and in its own paths.
+
+        resolved_conflicts is a note, not a claim on a file: only the audit of
+        the tree decides what this call changed. The prompt asks a partner to
+        settle any conflict its private copy holds, whichever task it came
+        from, so a reply may well name one of another task of its own. Refusing
+        that (team_scope_conflict) stopped a real room and cut off a review
+        that had nothing to do with it. A named file this call did change joins
+        its task (_grant_free_paths) and counts again then; one it left alone
+        stays that other task's to settle, and one no longer open is no
+        conflict at all.
+        """
+        open_conflicts = {item["path"] for item in state.get("conflicts", [])}
+        return [path for path in dict.fromkeys(claimed) if path in open_conflicts and path in set(allowed)]
+
     def _collect_native_changes(self, job, parsed):
         if parsed["files"] or parsed.get("edits"):
             raise RoomError("native_json_files_forbidden")
@@ -8232,9 +8249,9 @@ class RoomService(RoomPromptMixin):
         allowed = task["write_paths"] if task and job["team"]["job_phase"] == "work" and not read_only(job.get("work_mode"),job.get("runtime_settings")) else []
         if task:
             allowed = _with_extension(allowed, self._extension_paths(job, parsed))
-        if set(parsed["resolved_conflicts"]) - set(allowed):
-            raise RoomError("team_scope_conflict")
         state = self.store.native_workspace(job["room_id"], job["provider"])
+        claimed = parsed["resolved_conflicts"]
+        parsed["resolved_conflicts"] = self._settled_conflicts(state, claimed, allowed)
         # What was already changed in this tree before the call began is not
         # this call's work: it is neither published with it nor held against it.
         leftover = self._unchanged_leftover(job, state)
@@ -8250,6 +8267,7 @@ class RoomService(RoomPromptMixin):
         granted = self._grant_free_paths(job, parsed, task, allowed, grantable)
         if granted:
             allowed = _with_extension(allowed, granted)
+            parsed["resolved_conflicts"] = self._settled_conflicts(state, claimed, allowed)
             collected = self._audited_native_changes(job, state, allowed, parsed["resolved_conflicts"])
             free = self._free_changed_paths(job, task, collected) if collected["blocked"] else []
         # Another result may have landed on the same files since this call began:

@@ -392,6 +392,89 @@ class PublishConflictHoldsTask(confined.ConfinedCallFailure):
         private = self.service.store.native_workspace(self.room_id, "codex")
         self.assertEqual((Path(private["project"]) / "drafts" / "left.txt").read_text(), "Left by an earlier call.\n")
 
+    async def another_task_meets_the_conflict(self, about_main):
+        """T2 is handed back a conflict in main.py, and its partner works T4 first, in the same private copy.
+
+        about_main(path) is what that T4 call does about main.py; its reply names main.py in
+        resolved_conflicts. The next T2 call combines both versions if the markers are still
+        there, and names main.py again either way."""
+        self.plan = [plan("T1", paths=["main.py", "T1.py"]), plan("T4", dependencies=["T3"]),
+                     plan("T2", paths=["main.py", "T2.py"]), plan("T3")]
+        base, seen = self.fake.handler, {"open": [], "T2": []}
+
+        async def handler(agent, context, cwd):
+            member, phase, task = context["self"], context["job"]["job_phase"], context["task"]
+            if phase != "work":
+                return await base(agent, context, cwd)
+            self.works.append((member, task["id"]))
+            resolved = []
+            if task["id"] == "T1":
+                (cwd / "main.py").write_text("VALUE = 10\n")
+            elif task["id"] == "T3":
+                # Still at work when T4 replies: a stop would cut it off.
+                await self.until(lambda: self.finished_work("T4"), "T4 never ended")
+            elif task["id"] == "T4":
+                seen["open"] = [item["path"] for item in context["native_workspace"]["conflicts"]]
+                about_main(cwd / "main.py")
+                resolved = ["main.py"]
+            elif not self.at_work("T4")():
+                await self.until(lambda: self.shared_text("main.py") == "VALUE = 10\n" and self.at_work("T3")(),
+                                 "T1 never landed")
+                (cwd / "main.py").write_text("VALUE = 20\n")
+            else:
+                text = (cwd / "main.py").read_text()
+                seen["T2"].append(text)
+                if "<<<<<<<" in text:
+                    (cwd / "main.py").write_text("VALUE = 30\n")
+                resolved = ["main.py"]
+            (cwd / f"{task['id']}.py").write_text(f"# {task['id']}\n")
+            return pool.native_reply(context, [{"type": "complete", "task_id": task["id"], "result": "Written."}],
+                                     resolved=resolved)
+        self.fake.handler = handler
+        team = self.service.store._team
+        original = team._hand_back_merge_conflicts
+
+        def then_t4_first(db, job, context, conflicts):
+            original(db, job, context, conflicts)
+            db.execute("UPDATE shared_tasks SET owner=?,status='assigned',dependencies_json='[]' "
+                       "WHERE room_id=? AND id='T4' AND status='open'", (job["provider"], job["room_id"]))
+        team._hand_back_merge_conflicts = then_t4_first
+        await self.create(["claude", "codex", "third"])
+        await self.settle()
+        state = await self.state()
+        self.assertEqual(self.workers(), {"T1": "claude", "T4": "codex", "T2": "codex", "T3": "third"})
+        self.assertEqual([task_id for member, task_id in self.works if member == "codex"], ["T2", "T4", "T2"])
+        self.assertEqual(seen["open"], ["main.py"], "T4's call was shown T2's open conflict")
+        self.assert_nobody_cut_off(state)
+        self.assertEqual([job["error"] for job in state["jobs"] if job["error"]], [])
+        self.assertEqual({task["id"]: task["status"] for task in state["team"]["tasks"]},
+                         {"T1": "accepted", "T2": "accepted", "T3": "accepted", "T4": "accepted"})
+        self.assertEqual([self.shared_text(f"{name}.py") for name in ("T1", "T2", "T3", "T4")],
+                         ["# T1\n", "# T2\n", "# T3\n", "# T4\n"])
+        self.assertEqual(state["objective"]["status"], "complete", state["team"])
+        return seen
+
+    async def test_a_conflict_of_another_task_settled_on_the_way_lands_and_stops_nobody(self):
+        # The prompt asks a partner to settle any conflict its private copy holds. Catches a reply
+        # that did, and said so, being refused as reaching outside its task (team_scope_conflict),
+        # which stopped the room and cut off the call beside it; the settled text being lost; and
+        # the other task's own reply being refused for naming a conflict that is already closed.
+        seen = await self.another_task_meets_the_conflict(lambda path: path.write_text("VALUE = 30\n"))
+        self.assertEqual(seen["T2"], ["VALUE = 30\n"], "T2 found it settled")
+        self.assertEqual(self.shared_text("main.py"), "VALUE = 30\n")
+
+    async def test_a_conflict_of_another_task_only_named_stays_with_that_task(self):
+        # T4 says it settled main.py but left git's markers in it. Catches the note alone closing the
+        # conflict or publishing the marker text, and catches the reply being refused for it.
+        seen = await self.another_task_meets_the_conflict(lambda path: None)
+        self.assertEqual(len(seen["T2"]), 1)
+        self.assertIn("<<<<<<< your private copy\nVALUE = 20\n", seen["T2"][0])
+        self.assertEqual(self.shared_text("main.py"), "VALUE = 30\n")
+        project = self.service._project(self.room_id)
+        for revision in range(1, project.metadata_snapshot()["revision"] + 1):
+            if "main.py" in {file["path"] for file in project.metadata_snapshot(revision)["files"]}:
+                self.assertNotIn("<<<<<<<", project.files_for_paths(["main.py"], revision=revision)[0]["content"])
+
 if __name__ == "__main__":
     import unittest
     unittest.main()
