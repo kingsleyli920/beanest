@@ -5993,8 +5993,9 @@ test('a finished deletion says how many partner sessions it left in place, in bo
     ['en', 1, 1, "Task permanently deleted. 1 partner session record on this computer could not be confirmed as this task's and was left in place. 1 call left no session ID, so any session records it left on this computer could not be found and were not deleted."],
   ];
   for (const [language, left, unknown, expected] of cases) {
-    const saved = snapshot({ status: 'ready_for_user' }); const rooms = [saved.room]; let operation;
+    const saved = snapshot({ status: 'ready_for_user' }); const rooms = [saved.room]; let operation; let unreachable = false;
     const ui = await browser({ language, rooms, saved, roomLifecycleSupport: true, route(request) {
+      if (unreachable && request.path.startsWith('/api/rooms') && !request.path.endsWith('/lifecycle')) throw new Error('service unreachable');
       if (request.path.endsWith('/lifecycle')) { operation = lifecycleEnvelope('remove'); operation.lifecycle_operation.request_id = request.body.request_id; return operation; }
       if (request.path.startsWith('/api/room-lifecycle-operations/')) return operation;
     } });
@@ -6003,6 +6004,16 @@ test('a finished deletion says how many partner sessions it left in place, in bo
     operation.deleted = true; rooms.length = 0; await ui.poll();
     assert.equal(ui.get('notice').textContent, expected, `${language} ${left}/${unknown}`);
     assert.equal(ui.get('rooms').children.length, 0);
+    // The ordinary refresh that follows must not wipe it: on 12-29 the notice was gone before anyone could read it.
+    await ui.poll(); await ui.poll();
+    assert.equal(ui.get('notice').textContent, expected, `${language} ${left}/${unknown} after later refreshes`);
+    if (language !== 'zh-CN' || left !== 3) continue;
+    // A read that never reached the service shows its own error, then the news comes back once reads recover.
+    unreachable = true; await ui.poll(); assert.notEqual(ui.get('notice').textContent, expected);
+    unreachable = false; await ui.poll(); assert.equal(ui.get('notice').textContent, expected, 'after a failed read recovers');
+    // Closed by the user, it stays closed.
+    await ui.click('dismiss-notice'); await ui.poll(); await ui.poll();
+    assert.equal(ui.get('notice').hidden, true, 'after the user closed it');
   }
 });
 
