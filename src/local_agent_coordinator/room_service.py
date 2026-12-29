@@ -21,7 +21,7 @@ from . import adapters
 from . import parallel_sessions
 from .parallel_sessions import is_lane, partner_of
 from . import baseline_packs, job_progress, native_adapters, native_workspace, private_trees, session_context
-from . import room_projection, room_media, git_status, code_delivery
+from . import room_projection, room_media, git_status, code_delivery, system_boot
 from .agent_registry import AgentRegistry, bean_styles, bounded_session_id, default_registry, safe_agent_id, safe_member_id
 from .execution_policy import seconds_available, deadline_reached, task_settled
 from .stop_policy import BY_HOST, continues_after_recovery_audit, continues_automatically, host_block_recoverable
@@ -704,6 +704,7 @@ class RoomService(RoomPromptMixin):
         except OSError:
             raise RoomError("invalid_workspace") from None
         self.clock = clock
+        self.booted_at = system_boot.booted_at
         self.partner_manager = partners
         if partners is None and registry is None and invoke is None:
             self.partner_manager = PartnerManager(self.workspace.parent.resolve() / "partners", self.registry,
@@ -5335,27 +5336,45 @@ class RoomService(RoomPromptMixin):
             self._lifecycle_tasks[identifier] = asyncio.create_task(self._perform_lifecycle_operation(operation))
 
     @staticmethod
-    def _lifecycle_cleanup_reason(snapshot):
+    def _lifecycle_cleanup_reason(snapshot, booted_at=None):
         # Identity/session uncertainty affects future model calls, not whether a
-        # stopped chat can be hidden or deleted. Actual cleanup failures remain.
+        # stopped chat can be hidden or deleted. Actual cleanup failures remain,
+        # except for work that last started before this computer did: none of
+        # its processes survived the restart, whatever its records left unconfirmed.
         if any(item["status"] in {"queued", "working"} for item in snapshot["jobs"] + snapshot["executions"]):
             return "room_lifecycle_busy"
+        claimed, started = {}, {}
+        for event in snapshot["events"]:
+            if event["kind"] == "job_claimed":
+                claimed[event["job_id"]] = max(claimed.get(event["job_id"], 0), event["created_at"])
+            elif event["kind"] == "execution_started":
+                started[event["run_id"]] = max(started.get(event["run_id"], 0), event["created_at"])
+        def before_boot(moment):
+            return booted_at is not None and moment is not None and moment < booted_at
         cleanup = {}
         for event in snapshot["events"]:
             if event["kind"] == "job_cleanup":
-                cleanup[event["job_id"]] = event.get("cleanup_confirmed") is True
+                cleanup[event["job_id"]] = event.get("cleanup_confirmed") is True or before_boot(claimed.get(event["job_id"]))
         if any(not confirmed for confirmed in cleanup.values()):
             return "team_cleanup_unconfirmed"
         if any(item.get("cleanup_confirmed") is not True
                and not (item.get("cleanup_confirmed") is None and cleanup.get(item["job_id"]) is True)
+               and not before_boot(claimed.get(item["job_id"]))
                for item in snapshot["native_executions"]):
             return "team_cleanup_unconfirmed"
-        started = {event["run_id"] for event in snapshot["events"] if event["kind"] == "execution_started"}
         for execution in snapshot["executions"]:
+            if before_boot(started.get(execution["id"])):
+                continue
             if (execution.get("result") is not None and execution["result"].get("cleanup_confirmed") is not True
                     or execution["id"] in started and execution.get("result") is None):
                 return "team_cleanup_unconfirmed"
         return None
+
+    def _booted_at(self):
+        try:
+            return self.booted_at()
+        except Exception:
+            return None
 
     async def _perform_lifecycle_operation(self, operation):
         from .room_purge import purge_room_files, RoomPurgeError
@@ -5366,8 +5385,10 @@ class RoomService(RoomPromptMixin):
                     self.store.finish_lifecycle_operation(identifier)
                     return
                 if operation["room_data_deleted"]:
-                    if await self._cleanup_lifecycle_native_sessions(identifier):
-                        self.store.finish_lifecycle_operation(identifier)
+                    # Left by an older version that kept retrying sessions after the
+                    # room's files were gone: one more pass, then what remains is listed.
+                    await self._cleanup_lifecycle_native_sessions(identifier)
+                    self.store.finish_lifecycle_operation(identifier)
                     return
                 snapshot = self.store.snapshot(room_id)
                 if self._lifecycle_owned_work(room_id) or any(item["status"] in {"queued", "working"}
@@ -5376,7 +5397,7 @@ class RoomService(RoomPromptMixin):
                 if self._lifecycle_owned_work(room_id):
                     self._lifecycle_waiting.add(identifier)
                     return  # The journal resumes when owned work actually ends.
-                reason = self._lifecycle_cleanup_reason(self.store.snapshot(room_id))
+                reason = self._lifecycle_cleanup_reason(self.store.snapshot(room_id), self._booted_at())
                 if reason:
                     raise RoomError(reason)
                 if operation["action"] == "archive":
@@ -5395,11 +5416,14 @@ class RoomService(RoomPromptMixin):
                 async with self._lifecycle_file_lock:
                     execution_ids = self.store.preflight_room_purge(room_id)
                     self.store.retain_lifecycle_session_targets(identifier, self._native_session_cleanup_targets(room_id))
+                    unidentified = self._unidentified_native_calls(room_id)
                     await self._lifecycle_thread(self._retain_handoff_dependencies, room_id)
                     self.store.preflight_room_purge(room_id)
                     self.store.mark_lifecycle_destructive_started(identifier)
-                    if not await self._cleanup_lifecycle_native_sessions(identifier):
-                        return  # Preserve the frozen targets and runtime until confirmed.
+                    # Sessions are deleted where each is proven to be this room's. One that
+                    # cannot be proven stays where it is and is listed in this journal, with
+                    # its frozen target; it never keeps the room itself from being deleted.
+                    await self._cleanup_lifecycle_native_sessions(identifier, unidentified=unidentified)
                     await self._lifecycle_thread(purge_room_files, self.workspace.parent, self.workspace, room_id,
                                                 execution_ids=execution_ids)
                     self.store.purge_room_records(identifier)
@@ -5418,10 +5442,11 @@ class RoomService(RoomPromptMixin):
         if self.store.lifecycle_operation(operation_id=identifier)["status"] == "pending":
             self._lifecycle_retry_after[identifier] = time.monotonic() + 1
 
-    async def _cleanup_lifecycle_native_sessions(self, identifier):
+    async def _cleanup_lifecycle_native_sessions(self, identifier, *, unidentified=None):
+        """One pass over the frozen targets; what it cannot prove deleted is recorded as pending."""
         from .native_session_purge import purge_native_sessions
         targets = self.store.lifecycle_session_targets(identifier)
-        if not targets:
+        if not targets and not unidentified:
             return True
         commands = {}
         for adapter, locate in (("codex", adapters.find_codex), ("claude", adapters.find_claude)):
@@ -5444,26 +5469,35 @@ class RoomService(RoomPromptMixin):
                 continue
             homes = ({"codex_home": Path.home() / ".codex", "claude_home": Path.home() / ".claude"} if home is None
                      else {"codex_home": Path(home), "claude_home": Path(home)})
-            part = await self._lifecycle_thread(purge_native_sessions, self.workspace.parent, self.workspace,
-                operation["room_id"], group, **homes, codex_cli=commands.get("codex"), claude_cli=commands.get("claude"))
+            try:
+                part = await self._lifecycle_thread(purge_native_sessions, self.workspace.parent, self.workspace,
+                    operation["room_id"], group, **homes, codex_cli=commands.get("codex"), claude_cli=commands.get("claude"))
+            except Exception:
+                part = {"provider_managed_deleted": [], "already_missing": [],
+                        "pending": [{"adapter": target["adapter"], "session_id": target["session_id"],
+                                     "reason": "native_session_cleanup_unconfirmed"} for target in group]}
             for key in result:
                 result[key] += part[key]
         from .kimi_acp import delete_owned_session
         for target in targets:
-            if target["adapter"] == "kimi":
-                outcome = await delete_owned_session(target)
-                result[outcome].append({"adapter": "kimi", "session_id": target["session_id"],
-                                        **({"reason": "native_session_cleanup_unconfirmed"} if outcome == "pending" else {})})
-            elif target["adapter"] == "dsh":
-                from .dsh_acp import delete_owned_session as delete_dsh_session
-                outcome = await self._lifecycle_thread(delete_dsh_session, target)
-                result[outcome].append({"adapter": "dsh", "session_id": target["session_id"],
-                                        **({"reason": "native_session_cleanup_unconfirmed"} if outcome == "pending" else {})})
+            if target["adapter"] not in {"kimi", "dsh"}:
+                continue
+            try:
+                if target["adapter"] == "kimi":
+                    outcome = await delete_owned_session(target)
+                else:
+                    from .dsh_acp import delete_owned_session as delete_dsh_session
+                    outcome = await self._lifecycle_thread(delete_dsh_session, target)
+            except Exception:
+                outcome = "pending"
+            if outcome not in result:
+                outcome = "pending"
+            result[outcome].append({"adapter": target["adapter"], "session_id": target["session_id"],
+                                    **({"reason": "native_session_cleanup_unconfirmed"} if outcome == "pending" else {})})
         result["cleanup_confirmed"] = not result["pending"]
-        confirmed = self.store.record_lifecycle_session_cleanup(identifier, result)
-        if not confirmed:
-            self._lifecycle_retry_after[identifier] = time.monotonic() + 1
-        return confirmed
+        if unidentified is not None:
+            result["unidentified_calls"] = unidentified
+        return self.store.record_lifecycle_session_cleanup(identifier, result)
 
     @staticmethod
     async def _lifecycle_thread(function, *args, **kwargs):
@@ -5482,15 +5516,19 @@ class RoomService(RoomPromptMixin):
                 pass
             raise
 
-    def _native_session_cleanup_targets(self, room_id):
+    def _unidentified_native_calls(self, room_id):
+        """Calls whose own session this room never learned: deletion cannot find what they may have left."""
         snapshot = self.store.snapshot(room_id)
-        if snapshot["room"]["mode"] == "native_project":
-            observed = {item["job_id"] for item in snapshot["native_executions"]}
-            claimed = {event["job_id"] for event in snapshot["events"] if event["kind"] == "job_claimed"}
-            if (any(job["id"] in claimed and job["id"] not in observed for job in snapshot["jobs"])
-                    or any(event["kind"] == "native_session_cleanup_identity" and event["confirmed"] is not True
-                           for event in snapshot["events"])):
-                raise RoomError("native_session_identity_unconfirmed")
+        if snapshot["room"]["mode"] != "native_project":
+            return 0
+        observed = {item["job_id"] for item in snapshot["native_executions"]}
+        claimed = {event["job_id"] for event in snapshot["events"] if event["kind"] == "job_claimed"}
+        unknown = {job["id"] for job in snapshot["jobs"] if job["id"] in claimed and job["id"] not in observed}
+        unknown.update(event["job_id"] for event in snapshot["events"]
+                       if event["kind"] == "native_session_cleanup_identity" and event["confirmed"] is not True)
+        return len(unknown)
+
+    def _native_session_cleanup_targets(self, room_id):
         candidates = set()
         for member in self.store.member_ids(room_id):
             candidates.add(str(self.workspace / room_id / member))
