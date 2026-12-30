@@ -211,8 +211,8 @@ class FolderDisplaySnapshotTests(unittest.TestCase):
         with patch.object(self.workspace, "_locked", wraps=self.workspace._locked) as locked:
             revision = self.workspace.snapshot()["revision"]
             self.workspace.index_sha256(revision)
-            held = self.workspace.snapshot_again()
-            self.workspace.snapshot_again(held)
+            self.workspace.metadata_with_digest()
+            self.workspace.metadata_with_digest(revision - 1)
             self.workspace.metadata_snapshot()
             self.workspace.files_for_paths([path])
             self.workspace.raw_files_for_paths([path])

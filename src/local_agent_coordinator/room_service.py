@@ -30,7 +30,7 @@ from .project_workspace import ProjectWorkspace, ProjectWorkspaceError, project_
 from .project_catalog import ProjectCatalog, ProjectCatalogError
 from .project_edits import ProjectEditError, expand_edits
 from . import folder_workspace
-from .folder_workspace import FolderWorkspace
+from .folder_workspace import FolderWorkspace, project_metadata, project_state
 from .folder_protocol import FOLDER_INSTRUCTION, prompt_context, validate_request
 from .partner_manager import PartnerManager, PartnerError, unavailable_discovery
 from .native_setup import NATIVE_IDS, native_spec_supported
@@ -803,7 +803,6 @@ class RoomService(RoomPromptMixin):
         self._recovery_refreshing = set()   # rooms whose slow display audit is running on a thread
         self._actions = set()       # rooms one user action is now reading
         self._action_audits = {}    # room -> the records that action's tree walk was made for
-        self._action_projects = {}  # room -> (key, snapshot) of the project as that action last read it
         self._display_reads = {}
         self._display_dropped = {}      # (read, room) -> why its kept value went (see _display_note)
         self._display_flights = {}      # (read, room) -> the _DisplayFlight computing it on a thread now
@@ -1530,8 +1529,8 @@ class RoomService(RoomPromptMixin):
                 retained.update(state="blocked", reason=getattr(error, "code", "native_recovery_unpublished_changes"))
                 return retained
         project = self._project(target["room_id"])
-        canonical = project.snapshot()
-        retained["binding"] = {"revision": canonical["revision"], "digest": _project_digest(canonical),
+        canonical, digest = project_state(project)
+        retained["binding"] = {"revision": canonical["revision"], "digest": digest,
                                "files": [{key: file.get(key) for key in ("path", "sha256", "owner")}
                                          for file in self._partner_path_metadata(project, paths)]}
         return retained
@@ -1628,7 +1627,7 @@ class RoomService(RoomPromptMixin):
                 return
             target["receiver"] = receiver
         project = self._project(room_id) if snapshot["room"]["mode"] in PROJECT_MODES else None
-        current = project.snapshot() if project else {"files": [], "revision": None}
+        current = project_metadata(project) if project else {"files": [], "revision": None}
         files = (self._partner_path_metadata(project, target["paths"]) if project else [])
         actual = {file["path"]: file for file in files}
         if target.get("binding") and any(actual.get(file["path"], {}).get("sha256") != file["sha256"] for file in target["binding"]["files"]):
@@ -1968,14 +1967,13 @@ class RoomService(RoomPromptMixin):
                 workspace = self._project(snapshot["room"]["id"])
                 if (metadata_only or list_view) and isinstance(workspace, FolderWorkspace):
                     project, digest = workspace.display_snapshot()
-                elif snapshot["room"]["id"] in self._actions and isinstance(workspace, FolderWorkspace):
-                    # One action reads the room many times. Every changed file
-                    # (thousands, in a large project) is read and hashed once
-                    # for it, and again only when the index or a blob changes.
-                    held = workspace.snapshot_again(self._action_projects.get(snapshot["room"]["id"]))
-                    self._action_projects[snapshot["room"]["id"]] = held
-                    project = {**held[1], "files": [dict(entry) for entry in held[1]["files"]]}
-                    digest = _project_digest(project)
+                elif not poll and isinstance(workspace, FolderWorkspace):
+                    # What an action reads: the files' metadata and the exact
+                    # digest of the full snapshot, never the project's text. A
+                    # long room's is gigabytes, and every call that ended read
+                    # it whole several times (2026-12-29: the service swung
+                    # between 3 and 9 GB). No action reads a file's text from here.
+                    project, digest = workspace.metadata_with_digest()
                 else:
                     project = workspace.snapshot()
                     digest = _project_digest(project)
@@ -2535,7 +2533,7 @@ class RoomService(RoomPromptMixin):
             raise RoomError("native_recovery_binding_changed")
         room_id = snapshot["room"]["id"]
         project = self._project(room_id)
-        current = project.snapshot()
+        current, current_digest = project_state(project)
         by_provider = {item["provider"]: item for item in candidates}
         fingerprints = {}
         called = {entry["provider"] for entry in snapshot["native_executions"]}
@@ -2551,7 +2549,7 @@ class RoomService(RoomPromptMixin):
                 binding = candidate["binding"]
                 previous = {entry["path"]: entry["sha256"] for entry in state["files"]}
                 expected = [{"path": path, "sha256": previous[path]} for path in sorted(candidate["write_paths"]) if path in previous]
-                if (binding.get("revision") != current["revision"] or binding.get("digest") != _project_digest(current)
+                if (binding.get("revision") != current["revision"] or binding.get("digest") != current_digest
                         or state["revision"] != binding["revision"] or state["index_sha256"] != binding.get("index_sha256")
                         or project.index_sha256(binding["revision"]) != binding.get("index_sha256")
                         or sorted(binding.get("files") or [], key=lambda entry: entry["path"]) != expected):
@@ -3135,10 +3133,10 @@ class RoomService(RoomPromptMixin):
         """Freeze a failed helper's existing-file proposals, never import them."""
         room_id = snapshot["room"]["id"]
         project = self._project(room_id)
-        actual, binding = project.snapshot(), candidate["binding"]
+        (actual, actual_digest), binding = project_state(project), candidate["binding"]
         state = self.store.native_workspace(room_id, candidate["provider"])
         if (state is None or type(binding.get("revision")) is not int
-                or actual["revision"] != binding["revision"] or _project_digest(actual) != binding.get("digest")
+                or actual["revision"] != binding["revision"] or actual_digest != binding.get("digest")
                 or state["revision"] != binding["revision"] or state["index_sha256"] != binding.get("index_sha256")
                 or project.index_sha256(binding["revision"]) != binding.get("index_sha256") or state.get("conflicts")):
             raise RoomError("native_recovery_binding_changed")
@@ -3368,7 +3366,6 @@ class RoomService(RoomPromptMixin):
             if not outer:
                 self._actions.discard(room_id)
                 self._action_audits.pop(room_id, None)
-                self._action_projects.pop(room_id, None)
 
     def _recovery_display(self, snapshot, requirements, kind, audit, *, reuse):
         """Run a recovery audit for display, or reuse the last one's outcome.
@@ -3755,10 +3752,10 @@ class RoomService(RoomPromptMixin):
 
     def _audit_native_quota_checkpoint(self, snapshot, candidate):
         state = self.store.native_workspace(snapshot["room"]["id"], candidate["provider"])
-        current = self._project(snapshot["room"]["id"]).snapshot()
+        current, current_digest = project_state(self._project(snapshot["room"]["id"]))
         binding = candidate["binding"]
         if (state is None or current["revision"] != binding.get("revision")
-                or _project_digest(current) != binding.get("digest")
+                or current_digest != binding.get("digest")
                 or state["revision"] != binding.get("revision") or state["index_sha256"] != binding.get("index_sha256")
                 or self._project(snapshot["room"]["id"]).index_sha256(current["revision"]) != binding.get("index_sha256")):
             raise RoomError("native_recovery_binding_changed")
@@ -3854,10 +3851,10 @@ class RoomService(RoomPromptMixin):
             raise RoomError("native_recovery_diagnostic_unconfirmed")
         candidate = {**candidate, "model": model}
         state = self.store.native_workspace(snapshot["room"]["id"], candidate["provider"])
-        current = self._project(snapshot["room"]["id"]).snapshot()
+        current, current_digest = project_state(self._project(snapshot["room"]["id"]))
         binding = candidate.get("binding") or {}
         if (state is None or current["revision"] != binding.get("revision")
-                or _project_digest(current) != binding.get("digest")
+                or current_digest != binding.get("digest")
                 or state["revision"] != binding.get("revision") or state["index_sha256"] != binding.get("index_sha256")
                 or self._project(snapshot["room"]["id"]).index_sha256(current["revision"]) != binding.get("index_sha256")):
             raise RoomError("native_recovery_binding_changed")
@@ -4000,10 +3997,10 @@ class RoomService(RoomPromptMixin):
         from .kimi_acp import session_wire
         room_id, binding = snapshot["room"]["id"], candidate["binding"]
         project = self._project(room_id)
-        current = project.snapshot()
+        current, current_digest = project_state(project)
         state = self.store.native_workspace(room_id, candidate["provider"])
         if (state is None or current["revision"] != binding.get("revision")
-                or _project_digest(current) != binding.get("digest")
+                or current_digest != binding.get("digest")
                 or project.index_sha256(current["revision"]) != binding.get("index_sha256")
                 or state["revision"] != current["revision"] or state["index_sha256"] != binding["index_sha256"]
                 or sorted(binding.get("files", []), key=lambda item: item["path"]) != sorted(
@@ -4137,9 +4134,9 @@ class RoomService(RoomPromptMixin):
         """Attest the host's former Plan injection, not a general permission denial."""
         from .kimi_acp import session_wire
         project = self._project(snapshot["room"]["id"])
-        current = project.snapshot()
+        current, current_digest = project_state(project)
         binding = candidate["binding"]
-        if (current["revision"] != binding["revision"] or _project_digest(current) != binding["digest"]
+        if (current["revision"] != binding["revision"] or current_digest != binding["digest"]
                 or project.index_sha256(current["revision"]) != binding["index_sha256"]):
             raise RoomError("native_recovery_binding_changed")
         state = self.store.native_workspace(snapshot["room"]["id"], candidate["provider"])
@@ -4191,8 +4188,8 @@ class RoomService(RoomPromptMixin):
         from .kimi_acp import session_wire
         binding = candidate["binding"]
         project = self._project(snapshot["room"]["id"])
-        current = project.snapshot()
-        if (current["revision"] != binding.get("revision") or _project_digest(current) != binding.get("digest")
+        current, current_digest = project_state(project)
+        if (current["revision"] != binding.get("revision") or current_digest != binding.get("digest")
                 or project.index_sha256(current["revision"]) != binding.get("index_sha256")):
             raise RoomError("native_recovery_binding_changed")
         state = self.store.native_workspace(snapshot["room"]["id"], candidate["provider"])
@@ -4269,15 +4266,15 @@ class RoomService(RoomPromptMixin):
         """Prove only that the current result can receive a fresh review."""
         room_id, binding = snapshot["room"]["id"], candidate["binding"]
         project = self._project(room_id)
-        actual = project.snapshot()
+        actual, actual_digest = project_state(project)
         state = self.store.native_workspace(room_id, candidate["provider"])
         revision = binding.get("revision")
         if (state is None or type(revision) is not int or actual["revision"] < revision
                 or project.index_sha256(revision) != binding.get("index_sha256")
-                or _project_digest(project.snapshot(revision=revision)) != binding.get("digest")
+                or project_state(project, revision)[1] != binding.get("digest")
                 or state["revision"] != revision or state["index_sha256"] != binding.get("index_sha256")
                 or state.get("conflicts") or snapshot["project"]["revision"] != actual["revision"]
-                or snapshot["project"].get("snapshot_sha256") != _project_digest(actual)):
+                or snapshot["project"].get("snapshot_sha256") != actual_digest):
             raise RoomError("native_recovery_binding_changed")
         paths = candidate["write_paths"]
         baseline = project.metadata_for_paths(paths, revision=revision)
@@ -4291,7 +4288,7 @@ class RoomService(RoomPromptMixin):
         receipt = self._native_review_receipt_attestation(room_id, candidate)
         return {"recovery_kind": "codex_nonterminal_review", "candidate": candidate, "receipt": receipt,
                 "current_binding": {"run_id": snapshot["current_run"]["id"], "revision": actual["revision"],
-                                    "digest": _project_digest(actual)}, "old_review_accepted": False}
+                                    "digest": actual_digest}, "old_review_accepted": False}
 
     @staticmethod
     def _native_review_receipt_shape(stream, candidate):
@@ -4393,14 +4390,14 @@ class RoomService(RoomPromptMixin):
     def _audit_native_metadata_candidate(self, snapshot, candidate, state, changes):
         """Keep authorized unpublished D; neither import it nor infer its reasons."""
         project = self._project(snapshot["room"]["id"])
-        actual = project.snapshot()
+        actual, actual_digest = project_state(project)
         binding = candidate["binding"]
         baseline_files = {entry["path"]: entry["sha256"] for entry in state["files"]}
         bound_files = [{"path": path, "sha256": baseline_files[path]} for path in candidate["write_paths"] if path in baseline_files]
         if candidate.get("requires_retained_scope_audit"):
             self._audit_retained_native_scope(project, candidate, state, actual)
         elif (type(binding.get("revision")) is not int
-                or actual["revision"] != binding.get("revision") or _project_digest(actual) != binding.get("digest")
+                or actual["revision"] != binding.get("revision") or actual_digest != binding.get("digest")
                 or state["revision"] != binding.get("revision") or state["index_sha256"] != binding.get("index_sha256")
                 or sorted(bound_files, key=lambda item: item["path"]) != sorted(binding.get("files", []), key=lambda item: item["path"])
                 or state.get("conflicts")):
@@ -4449,11 +4446,12 @@ class RoomService(RoomPromptMixin):
                 or state["revision"] != actual["revision"]
                 or state["index_sha256"] != project.index_sha256(actual["revision"])
                 or project.index_sha256(revision) != binding.get("index_sha256")
-                or _project_digest(project.snapshot(revision=revision)) != binding.get("digest")
+                or project_state(project, revision)[1] != binding.get("digest")
                 or state.get("conflicts")):
             raise RoomError("native_recovery_binding_changed")
         planning = (candidate.get("recovery_ancestry") or {}).get("planning_binding")
-        if planning and (actual["revision"] != planning["revision"] or _project_digest(actual) != planning["digest"]
+        if planning and (actual["revision"] != planning["revision"]
+                         or project_state(project, actual["revision"])[1] != planning["digest"]
                          or state["index_sha256"] != planning["index_sha256"]):
             raise RoomError("native_recovery_binding_changed")
         baseline = project.metadata_for_paths(paths, revision=revision)
@@ -4564,7 +4562,7 @@ class RoomService(RoomPromptMixin):
             previous = old.materialize_snapshot(root / "previous", revision, cancelled=cancelled)
             source_files = {file["path"]: file for file in source["files"]}
             known_owners = {file["path"]: {"owner": file["owner"], "sha256": source_files[file["path"]]["sha256"]}
-                            for file in old.snapshot(revision=revision)["files"]
+                            for file in project_metadata(old, revision)["files"]
                             if file["owner"] is not None and file["path"] in source_files}
             if known_owners:
                 target.assign_baseline_owners(known_owners, allowed_owners=self.store.member_ids(room_id))
@@ -4581,11 +4579,12 @@ class RoomService(RoomPromptMixin):
                         "previous_sha256": source_files.get(file["path"], {}).get("sha256")})
             for provider, files in owners.items():
                 for offset in range(0, len(files), 16):
-                    target.apply(provider, "native-handoff-" + provider + "-" + str(offset), target.snapshot()["revision"], files[offset:offset + 16])
-            current = target.snapshot()
+                    target.apply(provider, "native-handoff-" + provider + "-" + str(offset), project_metadata(target)["revision"],
+                                 files[offset:offset + 16], content=False)
+            current, digest = project_state(target)
             paths = sorted({path for task in self.store.snapshot(source_room_id)["team"]["tasks"] for path in task["write_paths"]})
             actual = [file for offset in range(0, len(paths), 16) for file in target.metadata_for_paths(paths[offset:offset + 16])]
-            return {"revision": current["revision"], "digest": _project_digest(current), "files": actual}
+            return {"revision": current["revision"], "digest": digest, "files": actual}
         finally:
             shutil.rmtree(root)
 
@@ -6401,14 +6400,18 @@ class RoomService(RoomPromptMixin):
             raise RoomError("objective_binding_changed")
         if self.store.run_result_files(room_id, run_id).get(path) != sha256:
             raise RoomError("objective_binding_changed")
-        project = self._project(room_id).snapshot(revision=revision)
-        if _project_digest(project) != digest:
+        workspace = self._project(room_id)
+        project, actual_digest = project_state(workspace, revision)
+        if actual_digest != digest:
             raise RoomError("objective_binding_changed")
         if snapshot["room"]["mode"] == "native_project":
-            files = self._project(room_id).files_for_paths([path], revision=revision)
+            files = workspace.files_for_paths([path], revision=revision)
             file = files[0] if files else None
         else:
             file = next((file for file in project["files"] if file["path"] == path), None)
+            if file is not None and isinstance(workspace, FolderWorkspace):
+                # A folder's summary holds no text: read only this file's.
+                file = workspace.files_for_paths([path], revision=revision)[0]
         if file is not None and file["sha256"] == sha256 and file.get("text") is False:
             # An exact binary delivery (an image, a build asset) is not text to read.
             raise RoomError("project_binary_file")
@@ -6529,14 +6532,20 @@ class RoomService(RoomPromptMixin):
         if snapshot["room"]["mode"] in PROJECT_MODES:
             try:
                 workspace = self._project(room_id)
-                project = (workspace.metadata_snapshot() if not include_documents and isinstance(workspace, FolderWorkspace)
-                           else workspace.snapshot())
+                project = project_metadata(workspace)
+                documents = [file for file in project["files"] if include_documents
+                             and file["path"].lower().endswith((".md", ".markdown"))]
+                if isinstance(workspace, FolderWorkspace):
+                    # A folder's summary holds no text: read only its documents'.
+                    names = [file["path"] for file in documents if file.get("content_available")]
+                    documents = [file for offset in range(0, len(names), 16)
+                                 for file in workspace.files_for_paths(names[offset:offset + 16], revision=project["revision"])]
             except ProjectWorkspaceError:
-                project = {"files": [], "source": None}
+                project, documents = {"files": [], "source": None}, []
             if (project.get("source") or {}).get("path"):
                 roots.append(Path(project["source"]["path"]))
-            for file in project["files"] if include_documents else ():
-                if file["path"].lower().endswith((".md", ".markdown")) and isinstance(file.get("content"), str):
+            for file in documents:
+                if isinstance(file.get("content"), str):
                     texts.append((file["content"], {"run_id": run_id, "revision": project["revision"],
                         "document_path": file["path"], "document_sha256": file["sha256"]}, False))
         for member in _sessions(snapshot):
@@ -6703,10 +6712,14 @@ class RoomService(RoomPromptMixin):
             raise RoomError("project_unavailable")
         from .svg_preview import svg_preview, SVGPreviewError
         try:
-            project = self._project(room_id).snapshot()
+            workspace = self._project(room_id)
+            project = project_metadata(workspace)
             if project["revision"] != revision:
                 raise RoomError("project_revision_conflict")
             file = next((item for item in project["files"] if item["path"] == path),None)
+            if file is not None and isinstance(workspace, FolderWorkspace):
+                # A folder's summary holds no text: read only this file's.
+                file = workspace.files_for_paths([path], revision=revision)[0]
             if (file is None or not isinstance(file.get("content"), str)
                     or hashlib.sha256(file["content"].encode()).hexdigest() != file["sha256"]):
                 raise RoomError("svg_preview_unavailable")
@@ -7406,7 +7419,7 @@ class RoomService(RoomPromptMixin):
                 files = []
                 for offset in range(0, len(task["write_paths"]), 16):
                     files += project.metadata_for_paths(task["write_paths"][offset:offset + 16])
-                revision = project.snapshot()["revision"]
+                revision = project_metadata(project)["revision"]
             else:
                 current = project.snapshot()
                 files, revision = current["files"], current["revision"]
@@ -7418,7 +7431,8 @@ class RoomService(RoomPromptMixin):
 
     def _folder_context(self, job, *, task=None):
         project = self._project(job["room_id"])
-        current = project.snapshot(revision=job.get("native_base_revision"))
+        # Only metadata reaches the prompt (prompt_context): never read the text.
+        current = project.metadata_snapshot(revision=job.get("native_base_revision"))
         review_revision = current["revision"]
         if task and job["team"]["job_phase"] == "review" and task.get("result_revision") is not None:
             review_revision = task["result_revision"]
@@ -7427,7 +7441,7 @@ class RoomService(RoomPromptMixin):
                             if event["kind"] == "message" and event.get("job_id") == job["parent_id"]), None)
             if pending:
                 review_revision = pending.get("artifact_revision", review_revision)
-        inspected = current if review_revision == current["revision"] else project.snapshot(revision=review_revision)
+        inspected = current if review_revision == current["revision"] else project.metadata_snapshot(revision=review_revision)
         job["artifact_base_revision"] = current["revision"]
         job["artifact_inspected_revision"] = review_revision
         binding = job.get("team") or {}
@@ -8435,7 +8449,7 @@ class RoomService(RoomPromptMixin):
                 or binding.get("revision") != revision or state["revision"] != revision
                 or state["index_sha256"] != binding.get("index_sha256")
                 or project.index_sha256(revision) != binding.get("index_sha256")
-                or _project_digest(project.snapshot(revision=revision)) != binding.get("digest")
+                or project_state(project, revision)[1] != binding.get("digest")
                 or binding.get("task_id") != job["team"]["task_id"]
                 or binding.get("result_version") != job["team"]["result_version"]):
             raise RoomError("native_recovery_binding_changed")
@@ -9082,7 +9096,7 @@ class RoomService(RoomPromptMixin):
                         task = next((item for item in self.store.snapshot(room_id, events=False)["team"]["tasks"] if item["id"] == job["team"]["task_id"]), None)
                         selected = set(task["write_paths"]) if task else set()
                         job["native_binding"] = {"revision": job["artifact_inspected_revision"],
-                            "digest": _project_digest(self._project(room_id).snapshot(revision=job["artifact_inspected_revision"])),
+                            "digest": project_state(self._project(room_id), job["artifact_inspected_revision"])[1],
                             "index_sha256": workspace["index_sha256"], "task_id": job["team"]["task_id"],
                             "result_version": job["team"]["result_version"],
                             "files": [{"path": entry["path"], "sha256": entry["sha256"]} for entry in workspace["files"] if entry["path"] in selected]}
@@ -9395,12 +9409,7 @@ class RoomService(RoomPromptMixin):
         if mode not in PROJECT_MODES:
             return None
         workspace = self._project(room_id)
-        if room_id in self._actions and isinstance(workspace, FolderWorkspace):
-            held = workspace.snapshot_again(self._action_projects.get(room_id))
-            self._action_projects[room_id] = held
-            project = {**held[1], "files": [dict(entry) for entry in held[1]["files"]]}
-        else:
-            project = workspace.snapshot()
+        project = project_metadata(workspace)
         if mode == "native_project":
             paths = sorted({path for task in (light.get("team") or {}).get("tasks", []) for path in task["write_paths"]})
             changed = {file["path"]: file for file in project["files"]}
@@ -9508,7 +9517,7 @@ class RoomService(RoomPromptMixin):
         allowed = set(task["write_paths"]) | set(extension) if task else set()
         if any(not isinstance(file, dict) or file.get("path") not in allowed for file in files):
             raise RoomError("team_scope_conflict")
-        project = self._project(job["room_id"]).snapshot()
+        project = project_metadata(self._project(job["room_id"]))
         if job["mode"] == "native_project":
             paths = sorted({path for item in snapshot["team"]["tasks"] for path in item["write_paths"]} |
                            {path for command in parsed["commands"] if command["type"] == "propose" for path in command["write_paths"]}
@@ -9554,13 +9563,13 @@ class RoomService(RoomPromptMixin):
         if job["mode"] != "native_project" or read_only(job.get("work_mode"), job.get("runtime_settings")):
             raise RoomError("permission_read_only")
         project = self._project(job["room_id"])
-        current = project.snapshot()
+        current, digest = project_state(project)
         files = project.metadata_for_paths(paths)
         members = set(self.store.member_ids(job["room_id"]))
         if ({file["path"] for file in files} != set(paths)
                 or any(file["owner"] not in members for file in files)):
             raise RoomError("team_scope_conflict")
-        return {"revision": current["revision"], "digest": _project_digest(current), "files": files}
+        return {"revision": current["revision"], "digest": digest, "files": files}
 
     def _finish(self, job, result):
         self._keep_prompt_session(job, result)
@@ -9780,13 +9789,16 @@ class RoomService(RoomPromptMixin):
                     if not native and any(_SECRET.search(str(item.get("content", ""))) for item in parsed["files"] if isinstance(item, dict)):
                         raise RoomError("artifact_sensitive_content")
                     # A reply merged onto a newer revision lands on that one (_merge_newer_reply).
+                    project = self._project(job["room_id"])
                     try:
-                        committed = self._project(job["room_id"]).apply(job["provider"], job["id"],
+                        # Only the new revision is read from what apply returns.
+                        committed = project.apply(job["provider"], job["id"],
                             job.get("reply_apply_revision", parsed["base_revision"]), parsed["files"],
                             **({"allow_disjoint": True, "ownership_grants": {**self.store.ownership_grant(job["id"]),
                                                                               **job.get("reply_merge_grants", {})}}
                                if job.get("team") else {}),
-                            **({"native": True} if native else {}))
+                            **({"native": True} if native else {}),
+                            **({"content": False} if isinstance(project, FolderWorkspace) else {}))
                     except ProjectWorkspaceError as error:
                         if not self._publish_refusal_handed_back(job, parsed, error):
                             raise
@@ -9799,8 +9811,7 @@ class RoomService(RoomPromptMixin):
                         job.get("native_published_candidates", []), resolved_paths=parsed["resolved_conflicts"])
                     self.store.save_native_workspace(job["room_id"], job["provider"], state)
                 if job.get("team"):
-                    actual = self._project(job["room_id"]).snapshot(revision=artifact_revision)
-                    artifact_digest = _project_digest(actual)
+                    actual, artifact_digest = project_state(self._project(job["room_id"]), artifact_revision)
                     task = next((item for item in self.store.snapshot(job["room_id"])["team"]["tasks"]
                                  if item["id"] == job["team"]["task_id"]), None)
                     # The task's paths include those its extend adds in finish_job below.
@@ -9821,7 +9832,7 @@ class RoomService(RoomPromptMixin):
                                            if file["path"] in paths and file["path"] not in present]
                         artifact_files.sort(key=lambda file: file["path"])
                 else:
-                    actual = self._project(job["room_id"]).snapshot(revision=artifact_revision)
+                    actual = project_metadata(self._project(job["room_id"]), artifact_revision)
                     artifact_files = [{"path": file["path"], "sha256": file["sha256"]} for file in actual["files"]]
             except (RoomError, ProjectWorkspaceError, native_workspace.NativeWorkspaceError) as error:
                 self.store.finish_job(job["id"], session_id=identity, usage=usage,
@@ -9873,8 +9884,8 @@ class RoomService(RoomPromptMixin):
             if pending is None:
                 return None
             project = self._project(job["room_id"])
-            before = {file["path"]: file["sha256"] for file in project.snapshot(revision=pending["base_revision"])["files"]}
-            expected = [file for file in project.snapshot(revision=revision)["files"]
+            before = {file["path"]: file["sha256"] for file in project_metadata(project, pending["base_revision"])["files"]}
+            expected = [file for file in project_metadata(project, revision)["files"]
                         if before.get(file["path"]) != file["sha256"]]
         reads = self.store.inspection_reads(job["room_id"], job["provider"], binding.get("run_id"),
                                              binding.get("task_id"), binding.get("job_phase", job["kind"]))
