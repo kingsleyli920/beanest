@@ -29,6 +29,7 @@ from .room_store import PROJECT_MODES, WORK_MODES, MAX_INSPECTION_CONTEXT_BYTES,
 from .project_workspace import ProjectWorkspace, ProjectWorkspaceError, project_digest
 from .project_catalog import ProjectCatalog, ProjectCatalogError
 from .project_edits import ProjectEditError, expand_edits
+from . import folder_workspace
 from .folder_workspace import FolderWorkspace
 from .folder_protocol import FOLDER_INSTRUCTION, prompt_context, validate_request
 from .partner_manager import PartnerManager, PartnerError, unavailable_discovery
@@ -184,17 +185,18 @@ def _project_digest(snapshot):
     A folder snapshot's file content was verified against that file's SHA-256
     as it was read (FolderWorkspace._raw), so the digest of the whole snapshot
     is a function of the snapshot without the content. That smaller value is
-    the key; the first read of each state still digests everything."""
+    the key. A display read of the same state has usually computed it already
+    (folder_workspace.displayed_digest); otherwise the first read of each
+    state digests everything, one file at a time."""
     files = snapshot.get("files") if isinstance(snapshot, dict) else None
     if (snapshot.get("kind") if isinstance(snapshot, dict) else None) != "folder" or not isinstance(files, list) or len(files) < 64:
         return project_digest(snapshot)
     if any(not isinstance(item, dict) or not isinstance(item.get("sha256"), str) for item in files):
         return project_digest(snapshot)
-    key = project_digest({**snapshot, "files": [{name: value for name, value in item.items() if name != "content"}
-                                                 for item in files]})
-    digest = _PROJECT_DIGESTS.get(key)
+    key = folder_workspace.content_free_key(snapshot)
+    digest = _PROJECT_DIGESTS.get(key) or folder_workspace.displayed_digest(key)
     if digest is None:
-        digest = project_digest(snapshot)
+        digest = folder_workspace.snapshot_digest(snapshot)
         if len(_PROJECT_DIGESTS) >= 16:
             _PROJECT_DIGESTS.clear()
         _PROJECT_DIGESTS[key] = digest
