@@ -433,7 +433,7 @@ const replyCorrectedCodes = new Set(['team_task_permission', 'team_plan_locked',
   'team_capability_unavailable', 'native_json_files_forbidden', 'invalid_agent_response',
   'invalid_team_commands', 'invalid_team_task', 'invalid_team_dependencies', 'invalid_project_files', 'invalid_text',
   'team_task_not_found', 'team_result_missing', 'message_too_large', 'native_unchanged_reason_required',
-  'team_plan_adjusted_meanwhile', 'invalid_team_allocation',
+  'team_plan_adjusted_meanwhile', 'team_task_conflict', 'invalid_team_allocation',
   'invalid_objective_checkpoint']);
 // Retired: write_paths no longer refuse a file, so the service raises these no
 // more. Old room histories still hold them, and they read as they did then.
