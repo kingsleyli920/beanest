@@ -1,5 +1,6 @@
 """Metadata polling keeps exact bindings without reloading project text."""
 import os
+import threading
 import json
 from unittest.mock import patch
 import unittest
@@ -13,6 +14,7 @@ import test_room_paging as paging
 class FolderDisplaySnapshotTests(unittest.TestCase):
     setUp = folders.FolderWorkspaceTests.setUp
     seed = folders.FolderWorkspaceTests.seed
+    assertCode = folders.FolderWorkspaceTests.assertCode
 
     def edit(self, content):
         current = self.workspace.snapshot()
@@ -113,6 +115,129 @@ class FolderDisplaySnapshotTests(unittest.TestCase):
             with self.assertRaises(ProjectWorkspaceError):
                 self.workspace.display_snapshot()
         self.assertIsNone(self.workspace._display_digest_cache)
+
+    def many_changed(self, count):
+        for number in range(count):
+            (self.source / f"f{number:03}.txt").write_text(f"baseline {number}\n")
+        self.seed()
+        revision = self.workspace.snapshot()["revision"]
+        self.workspace.apply("codex", str(uuid4()), revision, [
+            {"path": f"f{number:03}.txt", "previous_sha256": entry["sha256"], "content": f"版本一 {number} \"q\"\\\n"}
+            for number, entry in enumerate(self.workspace.metadata_for_paths([f"f{n:03}.txt" for n in range(count)]))])
+
+    def change(self, *paths, content="版本二\n"):
+        revision = self.workspace.snapshot()["revision"]
+        prior = {entry["path"]: entry["sha256"] for entry in self.workspace.metadata_for_paths(list(paths))}
+        self.workspace.apply("codex", str(uuid4()), revision, [
+            {"path": path, "previous_sha256": prior.get(path), "content": content} for path in paths])
+
+    def read_counting(self):
+        read = []
+        real = self.workspace._readable
+        def counted(blobs, entry):
+            read.append(entry["path"])
+            return real(blobs, entry)
+        with patch.object(self.workspace, "_readable", side_effect=counted):
+            _, digest = self.workspace.display_snapshot()
+        self.assertEqual(digest, project_digest(self.workspace.snapshot()))
+        return read
+
+    def test_a_new_revision_hashes_again_only_from_its_first_changed_file(self):
+        # Catches: every new revision of a long room reading and encoding all
+        # of its changed text again for the window (2 GB, 9-34 s per state
+        # read, 2026-12-29), and a resumed digest that is not project_digest.
+        self.many_changed(300)
+        self.assertEqual(len(self.read_counting()), 300)
+        # The last file the first kept state hashed: that state must not be resumed from.
+        boundary = self.workspace._display_states[2][0][0] - 1
+        self.change(f"f{boundary:03}.txt")
+        self.assertIn(f"f{boundary:03}.txt", self.read_counting())
+        self.change("f299.txt")
+        late = self.read_counting()
+        self.assertIn("f299.txt", late)
+        self.assertLessEqual(len(late), 129)
+        self.change("f150.txt", "f298.txt", "zz-new.txt")
+        middle = self.read_counting()
+        self.assertIn("f150.txt", middle)
+        self.assertNotIn("f000.txt", middle)
+        self.assertLessEqual(len(middle), 151 + 128)
+        self.change("f000.txt")
+        self.assertEqual(len(self.read_counting()), 301)
+
+    def test_a_resumed_digest_reads_again_a_blob_whose_identity_changed(self):
+        # Catches: resuming past a file whose stored blob is no longer the one
+        # verified, so a corrupt early blob is never read again.
+        self.many_changed(300)
+        self.read_counting()
+        early = self.workspace.metadata_for_paths(["f010.txt"])[0]
+        blob = self.root / self.room_id / "blobs" / early["sha256"]
+        info = blob.stat()
+        os.utime(blob, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        self.change("f299.txt")
+        self.assertIn("f010.txt", self.read_counting())
+        self.change("f298.txt")
+        corrupt = blob.read_text().replace("版本一", "版本二")
+        self.assertEqual(len(corrupt.encode()), early["bytes"])
+        blob.write_text(corrupt)   # same size, other text
+        self.assertCode("project_storage_corrupt", self.workspace.display_snapshot)
+
+    def test_a_warm_display_read_opens_no_blob_and_still_refuses_an_unsafe_one(self):
+        # Catches: every poll opening each changed text blob to read its
+        # identity (11,000 opens a read in a long room), and the identity
+        # check no longer refusing a blob _blob would refuse.
+        self.many_changed(5)
+        self.workspace.display_snapshot()
+        with patch.object(self.workspace, "_blob", side_effect=AssertionError("a warm read opened a blob")):
+            self.workspace.display_snapshot()
+        entry = self.workspace.metadata_for_paths(["f002.txt"])[0]
+        blob = self.root / self.room_id / "blobs" / entry["sha256"]
+        os.chmod(blob, 0o644)
+        self.assertCode("project_unsafe_path", self.workspace.display_snapshot)
+        os.chmod(blob, 0o600)
+        os.link(blob, self.base / "second-name")
+        self.assertCode("project_unsafe_path", self.workspace.display_snapshot)
+        os.unlink(self.base / "second-name")
+        blob.write_text(blob.read_text() + "longer")
+        os.chmod(blob, 0o600)
+        self.assertCode("project_storage_corrupt", self.workspace.display_snapshot)
+
+    def test_reads_share_the_lock_and_only_a_write_waits_for_them(self):
+        # Catches: a read-only operation taking the project lock exclusively,
+        # so a display read waits behind an action's full read or a partner
+        # call's export of the whole project (21.8 s on a 9.6 GB copy, 2026-12-29),
+        # and a write that no longer waits for a read.
+        self.many_changed(3)
+        path = "f001.txt"
+        with patch.object(self.workspace, "_locked", wraps=self.workspace._locked) as locked:
+            revision = self.workspace.snapshot()["revision"]
+            self.workspace.index_sha256(revision)
+            held = self.workspace.snapshot_again()
+            self.workspace.snapshot_again(held)
+            self.workspace.metadata_snapshot()
+            self.workspace.files_for_paths([path])
+            self.workspace.raw_files_for_paths([path])
+            with self.workspace.verified_file(path):
+                pass
+            with self.workspace.stored_versions():
+                pass
+            self.workspace.materialize_snapshot(self.base / "export")
+            for kind, query in (("list", None), ("read", None), ("search", "版本")):
+                self.workspace.inspect({"kind": kind, "path": path if kind == "read" else "", "query": query,
+                                        "offset": 0, "limit": 10})
+            self.workspace.source_comparison(path)
+            self.workspace.display_snapshot()
+            self.workspace.metadata_for_paths([path])
+        self.assertTrue(locked.call_args_list)
+        self.assertEqual([call.kwargs for call in locked.call_args_list], [{"shared": True}] * len(locked.call_args_list))
+        shown, written = threading.Event(), threading.Event()
+        with self.workspace.verified_file(path):
+            threading.Thread(target=lambda: (self.workspace.display_snapshot(), shown.set()), daemon=True).start()
+            self.assertTrue(shown.wait(10), "a display read waited for another read")
+            writer = threading.Thread(target=lambda: (self.change(path), written.set()), daemon=True)
+            writer.start()
+            self.assertFalse(written.wait(0.5), "a write did not wait for a read")
+        self.assertTrue(written.wait(10))
+        writer.join()
 
 
 class FolderDisplayHTTPTests(unittest.TestCase):

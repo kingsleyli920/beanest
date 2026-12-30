@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import threading
 from uuid import uuid4
 
 from pathspec import GitIgnoreSpec
@@ -53,6 +54,63 @@ _EXCLUDED_DIRS = frozenset({
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # (index sha256, revision) pairs whose decoded bytes passed every check.
 _VALIDATED_INDEXES = set()
+# Exact digests display reads computed, by content_free_key of their snapshot.
+# A folder's text is content-addressed and verified against its SHA-256 as it
+# is read, so equal metadata means equal text: an action reading the same
+# state takes the digest from here instead of encoding all the text again.
+_DISPLAY_DIGESTS = {}
+_DISPLAY_DIGESTS_KEPT = 16
+# A display digest keeps the hash state after the first of every so many
+# changed files or bytes: the next revision starts hashing from the last one
+# before its first changed file. In a long room most revisions change a few
+# files late in path order (2026-12-29: 1-3% of 2 GB of text after the first
+# change, in 24 of 30 revisions), which a full pass spent 9 s encoding.
+_DIGEST_STATE_FILES = 128
+_DIGEST_STATE_BYTES = 1 << 20
+_DIGEST_ENCODER = json.JSONEncoder(sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+
+
+def _encoded(value):
+    """value as project_digest's JSON encodes it, in bytes."""
+    return _DIGEST_ENCODER.encode(value).encode("ascii")
+
+
+def _digest_parts(summary):
+    """project_digest's JSON of summary split around its "files" list: the
+    bytes before the first file and those after the last."""
+    names = sorted(summary)
+    position = names.index("files")
+    head = b"{" + b"".join(_encoded(name) + b":" + _encoded(summary[name]) + b"," for name in names[:position])
+    tail = b"]" + b"".join(b"," + _encoded(name) + b":" + _encoded(summary[name]) for name in names[position + 1:])
+    return head + b'"files":[', tail + b"}"
+
+
+def snapshot_digest(snapshot):
+    """project_digest(snapshot), encoded one file at a time: the same value
+    without the whole snapshot's text as one string, and without holding the
+    interpreter for all of it at once."""
+    head, tail = _digest_parts(snapshot)
+    digest = hashlib.sha256(head)
+    for number, item in enumerate(snapshot["files"]):
+        if number:
+            digest.update(b",")
+        digest.update(_encoded(item))
+    digest.update(tail)
+    return digest.hexdigest()
+
+
+def content_free_key(snapshot):
+    """project_digest of a folder snapshot without its file text: what
+    room_service._project_digest keys its digests by. Takes a full snapshot
+    or display_snapshot's metadata; both give the same key for one state."""
+    return hashlib.sha256(_encoded({**snapshot, "files": [
+        {name: value for name, value in item.items() if name not in {"content", "content_available"}}
+        for item in snapshot["files"]]})).hexdigest()
+
+
+def displayed_digest(key):
+    """The exact digest a display read computed for this content_free_key, or None."""
+    return _DISPLAY_DIGESTS.get(key)
 
 
 def _path(value, *, root=False):
@@ -98,7 +156,13 @@ def _hash(raw):
 
 
 class FolderWorkspace(ProjectWorkspace):
-    """Room-owned snapshot; inherited locking only touches the private runtime."""
+    """Room-owned snapshot; inherited locking only touches the private runtime.
+
+    Revisions and blobs are written once and never changed, and the manifest
+    is replaced whole, so what only reads takes the lock shared: only a write
+    waits for readers, and a read waits only for a write. A read held it
+    exclusively once, and a display read then waited behind every action's
+    full read and every partner call's export (21 s, 2026-12-29)."""
 
     def __init__(self, root, room_id, *, create=False):
         try:
@@ -111,6 +175,10 @@ class FolderWorkspace(ProjectWorkspace):
             raise ProjectWorkspaceError("invalid_project_request")
         self.format = FORMAT
         self._display_digest_cache = None
+        # (head, file keys, hash states) of the last display digest (see _display_digest).
+        self._display_states = None
+        # Display reads on several threads compute a new digest once, not once each.
+        self._display_turn = threading.Lock()
         with self._locked(create=create) as (room, revisions, created):
             if created:
                 os.mkdir("blobs", mode=0o700, dir_fd=room)
@@ -351,13 +419,13 @@ class FolderWorkspace(ProjectWorkspace):
 
     def index_sha256(self, revision):
         """Verify an immutable index before trusting a native workspace binding."""
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             manifest = self._manifest(room)
             index = self._index(revisions, manifest, revision)
             return manifest["commits"][index["revision"]]["sha256"]
 
     def snapshot(self, revision=None):
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             index = self._index(revisions, self._manifest(room), revision)
             blobs = _open_directory("blobs", parent=room)
             try:
@@ -374,7 +442,7 @@ class FolderWorkspace(ProjectWorkspace):
         still the same file (device, inode, size, times), which is what
         display_snapshot trusts too. Anything else is read and verified
         afresh. The caller must not modify what it is handed."""
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             manifest = self._manifest(room)
             index = self._index(revisions, manifest)
             blobs = _open_directory("blobs", parent=room)
@@ -392,54 +460,68 @@ class FolderWorkspace(ProjectWorkspace):
 
     def metadata_snapshot(self, revision=None):
         """Fresh immutable-index metadata for readers that need no content or digest."""
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             index = self._index(revisions, self._manifest(room), revision)
             return self._summary(index, None, include_content=False)
 
     def _display_blob_signature(self, index, blobs):
-        signature = []
+        """Each changed text blob's identity (device, inode, mode, owner, size,
+        times), checked as _blob checks an opened one, from one lstat each:
+        every display read takes it, and opening 11,000 blobs to read it was
+        three calls each."""
+        signature, user = [], os.getuid()
         for entry in index["files"]:
             if not entry["changed"] or not entry["text"]:
                 continue
-            descriptor = self._blob(blobs, entry)
-            try:
-                info = os.fstat(descriptor)
-                signature.append((entry["sha256"], info.st_dev, info.st_ino, info.st_mode, info.st_uid,
-                                  info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-            finally:
-                os.close(descriptor)
+            info = os.stat(entry["sha256"], dir_fd=blobs, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != user or info.st_mode & 0o077 or info.st_nlink != 1:
+                raise ProjectWorkspaceError("project_unsafe_path")
+            if info.st_size != entry["bytes"]:
+                raise ProjectWorkspaceError("project_storage_corrupt")
+            signature.append((entry["sha256"], info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                              info.st_size, info.st_mtime_ns, info.st_ctime_ns))
         return tuple(signature)
 
-    def _display_digest(self, summary, index, blobs):
-        # Match project_digest's JSON exactly, but hold only one file's text
-        # while hashing. Large projects must not allocate the whole wire JSON.
-        digest = hashlib.sha256()
-        encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-        def encode(value):
-            for chunk in encoder.iterencode(value):
-                digest.update(chunk.encode("utf-8"))
-        digest.update(b"{")
-        for number, key in enumerate(sorted(summary)):
+    def _display_digest(self, summary, index, blobs, signature):
+        """project_digest of the full snapshot, holding one file's text at a
+        time, and the hash states to start the next one from: (digest, states).
+
+        The digest is SHA-256 over the snapshot's JSON, whose files come in
+        path order. Up to the first changed file that JSON is the same as last
+        time, so hashing resumes from the last kept state before it. A file is
+        the same only with the same path, SHA-256, owner, size and kind, and,
+        for text, the same blob identity that `signature` reads now; any other
+        file is read and verified again, as every file once was."""
+        head, tail = _digest_parts(summary)
+        changed = [entry for entry in index["files"] if entry["changed"]]
+        identities = iter(signature)
+        keys = [(entry["path"], entry["sha256"], entry["owner"], entry["bytes"], entry["text"],
+                 next(identities) if entry["text"] else None) for entry in changed]
+        held, start, kept = self._display_states, 0, []
+        if held is not None and held[0] == head:
+            limit = min(len(keys), len(held[1]))
+            while start < limit and held[1][start] == keys[start]:
+                start += 1
+            # (files hashed, state): the latest state that hashed no file past the first changed one.
+            kept = [state for state in held[2] if state[0] <= start]
+        if kept:
+            start, digest = kept[-1][0], kept[-1][1].copy()
+        else:
+            start, digest = 0, hashlib.sha256(head)
+        last, since = start, 0
+        for number in range(start, len(changed)):
+            entry = changed[number]
+            if number > last and (since >= _DIGEST_STATE_BYTES or number - last >= _DIGEST_STATE_FILES):
+                kept.append((number, digest.copy()))
+                last, since = number, 0
             if number:
                 digest.update(b",")
-            encode(key)
-            digest.update(b":")
-            if key != "files":
-                encode(summary[key])
-                continue
-            digest.update(b"[")
-            first = True
-            for entry in index["files"]:
-                if not entry["changed"]:
-                    continue
-                if not first:
-                    digest.update(b",")
-                first = False
-                encode({**{name: entry[name] for name in ("path", "sha256", "owner", "bytes")},
-                        **self._readable(blobs, entry)})
-            digest.update(b"]")
-        digest.update(b"}")
-        return digest.hexdigest()
+            encoded = _encoded({**{name: entry[name] for name in ("path", "sha256", "owner", "bytes")},
+                                **self._readable(blobs, entry)})
+            digest.update(encoded)
+            since += len(encoded)
+        digest.update(tail)
+        return digest.hexdigest(), (head, keys, kept)
 
     def display_snapshot(self):
         """Metadata plus the exact full-snapshot digest, only for display reads.
@@ -457,12 +539,19 @@ class FolderWorkspace(ProjectWorkspace):
                 signature = self._display_blob_signature(index, blobs)
                 key = (manifest["commits"][index["revision"]]["sha256"], index["revision"], signature)
                 cached = self._display_digest_cache
-                if cached is None or cached[0] != key:
-                    digest = self._display_digest(summary, index, blobs)
-                    if self._display_blob_signature(index, blobs) != signature:
-                        raise ProjectWorkspaceError("project_storage_corrupt")
-                    self._display_digest_cache = (key, digest)
-                return summary, self._display_digest_cache[1]
+                if cached is not None and cached[0] == key:
+                    return summary, cached[1]
+                with self._display_turn:
+                    cached = self._display_digest_cache
+                    if cached is None or cached[0] != key:
+                        digest, states = self._display_digest(summary, index, blobs, signature)
+                        if self._display_blob_signature(index, blobs) != signature:
+                            raise ProjectWorkspaceError("project_storage_corrupt")
+                        self._display_digest_cache, self._display_states = (key, digest), states
+                        if len(_DISPLAY_DIGESTS) >= _DISPLAY_DIGESTS_KEPT:
+                            _DISPLAY_DIGESTS.clear()
+                        _DISPLAY_DIGESTS[content_free_key(summary)] = digest
+                    return summary, self._display_digest_cache[1]
             finally:
                 os.close(blobs)
 
@@ -474,7 +563,7 @@ class FolderWorkspace(ProjectWorkspace):
         is opened once under the lock and read without holding it. The caller
         checks the bytes of whatever it makes from a descriptor.
         """
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             blobs = _open_directory("blobs", parent=room)
 
         def stored(sha, size):
@@ -508,7 +597,7 @@ class FolderWorkspace(ProjectWorkspace):
         created = False
         identity = None
         try:
-            with self._locked() as (room, revisions, _):
+            with self._locked(shared=True) as (room, revisions, _):
                 manifest = self._manifest(room)
                 index = self._index(revisions, manifest, revision)
                 try:
@@ -593,7 +682,7 @@ class FolderWorkspace(ProjectWorkspace):
         names = [_path(path) for path in paths]
         if len(set(names)) != len(names):
             raise ProjectWorkspaceError("invalid_project_files")
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             index = self._index(revisions, self._manifest(room), revision)
             files = {item["path"]: item for item in index["files"]}
             if any(path not in files for path in names):
@@ -625,7 +714,7 @@ class FolderWorkspace(ProjectWorkspace):
         names = [_path(path) for path in paths]
         if len(set(names)) != len(names):
             raise ProjectWorkspaceError("invalid_project_files")
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             index = self._index(revisions, self._manifest(room), revision)
             files = {item["path"]: item for item in index["files"]}
             if any(path not in files for path in names):
@@ -640,7 +729,7 @@ class FolderWorkspace(ProjectWorkspace):
     def verified_file(self, path, revision=None):
         """A pinned, verified single blob for bounded streaming readers."""
         path = _path(path)
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             index = self._index(revisions, self._manifest(room), revision)
             entry = next((item for item in index["files"] if item["path"] == path), None)
             if entry is None:
@@ -683,7 +772,7 @@ class FolderWorkspace(ProjectWorkspace):
     def source_comparison(self, path, revision=None):
         """Compare a captured baseline with one exact private revision, never the source tree."""
         path = _path(path)
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             manifest = self._manifest(room)
             current = self._index(revisions, manifest, revision)
             result = {"available": False, "base_revision": 1, "revision": current["revision"],
@@ -1011,7 +1100,7 @@ class FolderWorkspace(ProjectWorkspace):
         excluded = _excluded(path)
         if excluded and _excluded(path, captured=True):
             raise ProjectWorkspaceError("project_sensitive_content")
-        with self._locked() as (room, revisions, _):
+        with self._locked(shared=True) as (room, revisions, _):
             index = self._index(revisions, self._manifest(room), revision)
             selected = [item for item in index["files"] if not path or item["path"] == path
                         or item["path"].startswith(path + "/")]
