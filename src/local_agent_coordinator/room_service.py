@@ -240,6 +240,14 @@ _DISPLAY_STALE_SECONDS = 30
 # Sixteen rows of 60 ms expiring together held a cheap request up to 0.38 s
 # computed one at a time, and 0.93 s all at once (2026-12-14).
 _DISPLAY_REFRESHES_AT_ONCE = 1
+# How long a read waits for a fresh computation when the room only moved under a
+# value it kept (something was recorded there; no request acted). Past this it
+# answers with that value while the computation goes on, and the read after it
+# shows what that found. A long room with several partners records something
+# every few seconds, and on a loaded machine each computation took 12-77 s: every
+# read waited past the window's 20 s and it showed only "this read timed out"
+# (2026-12-29). A read after a request acted keeps no older value and still waits.
+_DISPLAY_FRESH_WAIT_SECONDS = 4
 # A display read that takes at least this long appends one line saying where its
 # time went to this file beside the room database, which is kept under this size.
 _SLOW_READ_SECONDS = 0.5
@@ -5034,7 +5042,10 @@ class RoomService(RoomPromptMixin):
 
         Something recorded in the room, or a request that acted, is read afresh
         at once: the read waits for a computation on a thread while the loop
-        answers other requests. One (read, room) is computed by one thread at a
+        answers other requests. When only something recorded moved the room
+        under a value it kept, it waits _DISPLAY_FRESH_WAIT_SECONDS at most and
+        then answers with that value; while a computation from before it runs,
+        it answers with that value at once. One (read, room) is computed by one thread at a
         time. A read shares a computation already running only if it began
         after the read arrived, or from the same room version with no request
         acting since (the value it would otherwise have reused); otherwise it
@@ -5063,6 +5074,9 @@ class RoomService(RoomPromptMixin):
             if key in self._display_flights or self._display_start(key, compute, threshold, background=True):
                 return cached[2], _display_note("stale")
             why = "expired"   # No thread to be had: computed here.
+        # What the room showed before it moved under the kept value; nothing is kept after a request acted.
+        fallback = cached[2] if cached is not None and why in {"version", "expired"} else None
+        deadline = now + _DISPLAY_FRESH_WAIT_SECONDS
         while True:
             if self._closed:
                 raise RoomError("service_stopping")
@@ -5072,9 +5086,14 @@ class RoomService(RoomPromptMixin):
                 if flight is None:
                     break   # No thread to be had: computed here.
             elif not (flight.order > arrived or flight.version == version and flight.epoch == epoch):
+                if fallback is not None:
+                    # Already computing what came after the kept value: show that value until it is done.
+                    return fallback, _display_note("stale")
                 # It began before this read, from what has moved since: let it end, then compute afresh.
                 await self._display_wait(flight, trace, settled=True)
                 continue
+            if fallback is not None and not await self._display_ready(flight, trace, deadline - time.monotonic()):
+                return fallback, _display_note("stale")
             try:
                 value = await self._display_wait(flight, trace)
             except RoomError as error:
@@ -5188,6 +5207,20 @@ class RoomService(RoomPromptMixin):
             else:
                 self._display_reads.pop(key, None)
                 self._display_dropped[key] = "cheap"
+
+    async def _display_ready(self, flight, trace, seconds):
+        """Whether this computation ends within seconds; it goes on either way."""
+        if not flight.urgent:
+            with self._display_turns:   # a refresh waiting for its turn computes now
+                flight.urgent = True
+                self._display_turns.notify_all()
+        started = time.perf_counter()
+        try:
+            if seconds > 0:
+                await asyncio.wait({flight.future}, timeout=seconds)
+            return flight.future.done()
+        finally:
+            trace.waited += time.perf_counter() - started
 
     async def _display_wait(self, flight, trace, *, settled=False):
         """Wait for a computation on its thread without holding the loop, and
