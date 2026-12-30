@@ -13,8 +13,8 @@ from . import job_progress, parallel_sessions
 from .agent_registry import bounded_session_id
 from .execution_policy import seconds_available, task_settled
 from .folder_protocol import FOLDER_INSTRUCTION
+from .folder_workspace import project_state
 from .reply_language import USER_LANGUAGE
-from .project_workspace import project_digest as _project_digest
 from .room_contract import RoomError
 from .room_store import PROJECT_MODES, RoomStore
 from .roles import prompt_role
@@ -1127,8 +1127,8 @@ class RoomPromptMixin:
                     "SVG previews only support static presentation attributes: no style attribute/element, scripts, "
                     "external links, href, foreignObject, DTD or XML processing instruction; omit <?xml...>. ")
         if job["team"]["job_phase"] in {"checkpoint", "checkpoint_review"}:
-            current = self._project(job["room_id"]).snapshot() if job["mode"] in PROJECT_MODES else None
-            digest = _project_digest(current) if current else None
+            # Only the revision and digest are compared: a folder's text is never read for them.
+            current, digest = project_state(self._project(job["room_id"])) if job["mode"] in PROJECT_MODES else (None, None)
             observation = next((execution for execution in reversed(snapshot["executions"])
                                 if execution["team_run_id"] == job["team"]["run_id"] and current is not None
                                 and execution["revision"] == current["revision"]
