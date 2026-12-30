@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from local_agent_coordinator.native_outcome import REPLY_MISTAKES
 from local_agent_coordinator.room_store import RoomError, RoomStore
 from tests import test_native_room_service as native
 from tests import test_task_pool as pool
@@ -132,6 +133,22 @@ class MidRunStore(unittest.TestCase):
         # A new task listing a file L2 lists is no mistake any more (it was refused as
         # team_write_path_conflict, which is all this second check used to catch).
         self.assertTrue(self.store.prevalidate_team_result(self.l1_work["id"], [proposal("L2a", paths=["side.py"])]))
+
+    def test_a_task_id_another_partner_took_meanwhile_sends_the_reply_back_instead_of_stopping(self):
+        # Catches the real room where two partners answered one message, both named their first new
+        # task the same, and the second reply stopped the whole goal and cut off four running calls.
+        first, second = self.user_reply_job("claude"), self.user_reply_job("codex")
+        self.finish(first, self.split())
+        self.refused(second, [proposal("L2a", paths=["extra.py"])], "team_plan_adjusted_meanwhile")
+        # Without another partner's change in between, a taken id is still a slip in the reply to correct.
+        self.finish(second, [])
+        work = self.store.claim(self.room_id, "codex")  # free again, codex takes the split part first
+        self.finish(work, [{"type": "complete", "task_id": "L2a", "result": "Side part done."}])
+        fresh = self.user_reply_job("codex")
+        self.refused(fresh, [proposal("L2a", paths=["extra.py"])], "team_task_conflict")
+        self.refused(fresh, [proposal("X1", paths=["x.py"]), proposal("X1", paths=["y.py"])], "team_task_conflict")
+        self.assertIn("team_task_conflict", REPLY_MISTAKES, "a taken id would stop the goal instead of being corrected")
+        self.assertEqual(self.snapshot()["team"]["phase"], "working")
 
     def test_any_partner_answering_the_user_may_split(self):
         # Catches the change being locked to the plan author: the author is often busy with the longest task,

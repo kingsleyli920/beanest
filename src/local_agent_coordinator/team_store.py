@@ -22,6 +22,9 @@ _TERMINAL = {"unknown", "interrupted", "cancelled", "stopped"}
 # Blocks the partners resolve among themselves; their tasks may be replanned.
 # How long an owner's call must have been running before a partner with nothing to do is told what waits behind it.
 _QUEUED_WORK_AFTER_SECONDS = 300
+# How long a round must have been running before a free partner is asked for the goal's next work. A round
+# shorter than this ends before such a question could be answered, and asking would only cost a call.
+_NEXT_WORK_AFTER_SECONDS = 300
 # The run stopped with nothing left but tasks waiting for something outside the room.
 OUTSIDE_WAIT = "external_dependency_waiting"
 _OUTSIDE_WAIT_REPORT_CHARACTERS = 4000
@@ -1790,6 +1793,8 @@ class TeamStore:
                                  "cannot be adjusted. Outside the working phase (planning, or the checkpoint once every "
                                  "task is delivered) a reply to the user changes nothing on the board: say in message "
                                  "what work is needed and the step that is running plans it. Omit those commands now."),
+            "team_task_conflict": (" A proposed task id is already on the board or used twice in this response. Read the "
+                                   "current board, give each new task an id no task uses, and send only tasks still missing."),
             "team_plan_adjusted_meanwhile": (" Another partner changed the unstarted part of the board after this call began. "
                                              "Read the current board and context.plan_adjustments, and send only the changes "
                                              "that are still missing; do not repeat a split already made."),
@@ -2326,15 +2331,11 @@ class TeamStore:
         if task_terminal_commands > 1:
             raise RoomError("invalid_team_commands")
         combined = {key: json.loads(task["dependencies_json"]) for key, task in tasks.items()}
-        if mid_run and (proposals or adjustments):
+        if mid_run and (proposals or adjustments) and self._board_adjusted_since_claim(db, job, context["run_id"]):
             # Several partners may answer one user message at once. A change made
             # from a board another partner already adjusted could duplicate that
             # split, so it is sent back to be redone from the current board.
-            claimed = db.execute("SELECT MAX(seq) FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed' "
-                                 "AND json_extract(value_json,'$.job_id')=?", (job["room_id"], job["id"])).fetchone()[0]
-            if db.execute("SELECT 1 FROM events WHERE room_id=? AND seq>? AND json_extract(value_json,'$.kind')='plan_adjusted' "
-                          "AND json_extract(value_json,'$.run_id')=?", (job["room_id"], claimed or 0, context["run_id"])).fetchone():
-                raise RoomError("team_plan_adjusted_meanwhile")
+            raise RoomError("team_plan_adjusted_meanwhile")
         combined.update({key: item["dependencies"] for key, item in adjustments.items()})
         combined.update({item["id"]: item["dependencies"] for item in proposals})
         # Proposed prerequisites and their parent must pass the same DAG check.
@@ -2362,10 +2363,23 @@ class TeamStore:
         # onto the earlier when it lands.
         return True
 
+    @staticmethod
+    def _board_adjusted_since_claim(db, job, run_id):
+        """Another partner changed this run's unstarted board after this call was claimed."""
+        claimed = db.execute("SELECT MAX(seq) FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='job_claimed' "
+                             "AND json_extract(value_json,'$.job_id')=?", (job["room_id"], job["id"])).fetchone()[0]
+        return db.execute("SELECT 1 FROM events WHERE room_id=? AND seq>? AND json_extract(value_json,'$.kind')='plan_adjusted' "
+                          "AND json_extract(value_json,'$.run_id')=?", (job["room_id"], claimed or 0, run_id)).fetchone() is not None
+
     def _check_proposal(self, db, job, room, tasks, proposals, command):
         """One proposed task's own fields; appended to proposals when they hold."""
         task_id = _task_id(command["id"])
         if task_id in tasks or task_id in {item["id"] for item in proposals}:
+            # Partners answering one message at once each pick ids alone, and the one whose change
+            # landed first may hold this one now: that reply is redone from the current board. A
+            # real room stopped its whole goal here and cut off four calls already running.
+            if task_id in tasks and self._board_adjusted_since_claim(db, job, self.team(db, job["room_id"])["current_run_id"]):
+                raise RoomError("team_plan_adjusted_meanwhile")
             raise RoomError("team_task_conflict")
         for field in ("title", "description", "acceptance"):
             checked_text(command[field])
@@ -4395,7 +4409,7 @@ class TeamStore:
             if requested:
                 changed = self._offer_blocked_tasks(db, room_id, requested) or changed
             else:
-                changed = self._offer_queued_work(db, room_id) or changed
+                changed = (self._offer_queued_work(db, room_id) or self._offer_next_work(db, room_id, members)) or changed
         return changed
 
     def _offer_queued_work(self, db, room_id):
@@ -4446,6 +4460,87 @@ class TeamStore:
         if not self._queue(db, room_id, provider, "user", text=text):
             return False
         self.store._event(db, room_id, "queued_work_offered", sender="system", provider=provider, tasks=ids, run_id=run_id)
+        return True
+
+    def _offer_next_work(self, db, room_id, members):
+        """Ask a free partner for the goal's next work when nothing on the board is ready for anyone.
+
+        The unfinished tasks can all be waiting at once: on a review, on help, on a call another
+        partner is running, or on the user's decision. A real room's partner finished a sample, sent
+        it to review and then sat idle though more samples of the same kind were still to do; when
+        the last call ended, the whole room stopped for half a day to ask the user about two previews.
+        Asked once per set of unfinished tasks, the free partner proposes work the goal still needs
+        that none of them holds up, under the rules for changing the board while work runs, or says
+        why everything left has to wait. Only a goal's own room asks: without one, the user's request
+        is the whole scope.
+        """
+        objective = self.objectives.current(db, room_id)
+        if objective is None or objective["status"] != "running":
+            return False
+        room = self.store._room(db, room_id)
+        if read_only(room["work_mode"], json.loads(room["runtime_settings_json"] or "null")):
+            return False
+        run_id = self.team(db, room_id)["current_run_id"]
+        started = db.execute("SELECT created_at FROM team_runs WHERE id=?", (run_id,)).fetchone()[0]
+        if self.store.clock() - started < _NEXT_WORK_AFTER_SECONDS:
+            return False
+        rows = db.execute("SELECT * FROM shared_tasks WHERE room_id=? AND run_id=? ORDER BY rowid", (room_id, run_id)).fetchall()
+        by_id = {row["id"]: row for row in rows}
+        unfinished = [row for row in rows if not task_settled(row)]
+        if not unfinished:
+            return False  # the round's wrap-up assesses the goal and proposes what remains
+        waiting_on = {row["id"]: [value for value in json.loads(row["dependencies_json"])
+                                  if value not in by_id or not task_settled(by_id[value])] for row in unfinished}
+        # Ready work goes to its owner or the pool, or a partner is told about it behind a busy owner.
+        if any(row["status"] in {"open", "assigned"} and not waiting_on[row["id"]] for row in unfinished):
+            return False
+        # A partner answering the user, planning or wrapping up may be changing the board already.
+        if db.execute("SELECT 1 FROM jobs WHERE room_id=? AND status IN ('queued','working') AND kind IN "
+                      "('team_user','team_plan','team_coordinate','team_checkpoint','team_checkpoint_review')",
+                      (room_id,)).fetchone():
+            return False
+        abilities = self._abilities(db, room_id)
+        builders = [member for member in members if roles.can(abilities, member, "work")] or members
+        held = self._held_back(db, room_id)
+        free = [member for member in builders if member not in held and not self._busy(db, room_id, member)]
+        if not free:
+            return False
+        ids = sorted(row["id"] for row in unfinished)
+        if any(json.loads(value)["tasks"] == ids for (value,) in db.execute(
+                "SELECT value_json FROM events WHERE room_id=? AND json_extract(value_json,'$.kind')='next_work_offered' "
+                "AND json_extract(value_json,'$.run_id')=?", (room_id, run_id))):
+            return False
+        running = {row[0]: (row[1], row[2]) for row in db.execute(
+            "SELECT t.task_id,t.phase,j.provider FROM jobs j JOIN team_jobs t ON t.job_id=j.id WHERE j.room_id=? "
+            "AND t.run_id=? AND j.status IN ('queued','working')", (room_id, run_id))}
+
+        def waits(row):
+            if row["id"] in running:
+                phase, provider = running[row["id"]]
+                return {"work": "being done by ", "review": "being reviewed by ",
+                        "help": "help being given by "}.get(phase, phase + " call by ") + provider
+            if row["status"] == "blocked":
+                return ("waiting for the user's decision" if row["block_cause"] in USER_BLOCK_CAUSES
+                        else "blocked, back with the team")
+            if row["status"] == "waiting_peer":
+                return "waiting for help from " + str(row["help_to"])
+            if row["status"] in {"review", "self_checked"}:
+                return "waiting for its independent review"
+            return ("waiting for " + ", ".join(waiting_on[row["id"]]) if waiting_on[row["id"]]
+                    else "status " + row["status"])
+        provider = self._fair_order(db, room_id, free)[0]
+        text = ("The host is asking, not the user. You have no call running and nothing on the board is ready for anyone "
+                "right now; every unfinished task is waiting:\n"
+                + "\n".join("- " + row["id"] + " (" + waits(row) + "): " + row["title"][:300] for row in unfinished)
+                + "\nThe goal does not have to wait with them. Look at the original goal and the user's requests for work "
+                "still needed that none of these holds up (the next item of the same kind, the next part of the goal, "
+                "groundwork a waiting task will need) and propose it now under the rules for changing the board while work "
+                "runs; whoever is free takes it at once, you included. Do not repeat a task on the board or what a running "
+                "call is doing, and do not invent work the goal does not ask for. If everything the goal still needs depends "
+                "on these tasks, say why in one or two sentences, with commands:[].")
+        if not self._queue(db, room_id, provider, "user", text=text):
+            return False
+        self.store._event(db, room_id, "next_work_offered", sender="system", provider=provider, tasks=ids, run_id=run_id)
         return True
 
     def _held_back(self, db, room_id, *, strict=False):

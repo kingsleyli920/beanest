@@ -29,7 +29,7 @@ EXPECTED = {
              "process_or_output_failure", "protocol_turn_incomplete", "provider_rate_limited", "service_restarted", "service_shutdown",
              "subscription_limit_reached", "team_capability_unavailable", "team_extend_path_held", "team_extend_path_owned", "team_files_forbidden", "team_plan_adjusted_meanwhile", "team_plan_locked",
              "team_plan_missing", "team_plan_stalled", "team_result_missing", "team_task_not_found",
-             "team_task_permission", "team_write_path_conflict", "unexpected_tool_event", "unknown_provider_error"},
+             "team_task_conflict", "team_task_permission", "team_write_path_conflict", "unexpected_tool_event", "unknown_provider_error"},
 }
 
 
