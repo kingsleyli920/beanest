@@ -40,17 +40,25 @@ def _claude_tool_name_valid(name):
 
 
 _CLEANUP_SETTLE_SECONDS = 10
-# A command a partner runs is ended when no process in its tree has run at all
-# for STUCK_TOOL_IDLE_SECONDS: every one of them is blocked on something that
-# will not come (a named pipe nobody writes, a prompt). The partner itself keeps
-# running and gets the command's failure back. A command that wakes now and then
-# is left alone however little CPU it uses: it may be reading the output of work
-# it handed to an app outside its tree, or waiting on a lock another program
-# holds. Where the system will not say whether a process ran, a tree that gained
-# less than STUCK_TOOL_CPU_SECONDS counts as idle. Module level so tests can
-# shorten them.
+# A command a partner runs is ended when none of its own processes has run at
+# all for STUCK_TOOL_IDLE_SECONDS: every one of them is blocked on something that
+# will not come (a named pipe nobody writes, a prompt, a promise a page never
+# settles). The partner itself keeps running and gets the command's failure back.
+# A command that wakes now and then is left alone however little CPU it uses: it
+# may be reading the output of work it handed to an app outside its tree, or
+# waiting on a lock another program holds. Its own processes are those in the
+# process group it was started in. What it started in a group of its own (a
+# headless browser, a server) wakes on its own timers whether or not the command
+# is getting anywhere, so its waking is not the command's progress; only real
+# work there is, STUCK_TOOL_HELPER_CPU_SECONDS of CPU within the window. Where
+# the system will not say whether a process ran, own processes that gained less
+# than STUCK_TOOL_CPU_SECONDS count as idle. Module level so tests can shorten them.
 STUCK_TOOL_IDLE_SECONDS = 1800
 STUCK_TOOL_CPU_SECONDS = 2.0
+# 5% of one core over the window. An idle headless Chrome that a hung check
+# script waited on used 1-8 CPU-seconds per 30 minutes (measured 2026-12-31); a
+# page still rendering uses a whole core.
+STUCK_TOOL_HELPER_CPU_SECONDS = 90.0
 STUCK_TOOL_POLL_SECONDS = 30
 # Children a CLI starts in its first seconds are its own servers (MCP), not commands.
 _TOOL_START_GRACE_SECONDS = 5
@@ -130,17 +138,21 @@ def _structured_final_text(text):
                     ('commands', 'files', 'edits', 'unchanged_paths', 'resolved_conflicts'))
             and all(isinstance(command, dict) and isinstance(command.get('type'), str)
                     for command in value['commands']))
-# Official Claude Code 2.1.316's finite supplier ceiling, not a Beanest goal
-# duration or an unlimited command.
-# Avoid its short foreground/auto-background defaults in Beanest-owned turns;
-# the host's explicit task deadline and cancellation remain independent.
-_CLAUDE_BASH_TIMEOUT_MS = '2147483647'
+# How long a partner's command may run is the partner's call: the ceiling is
+# Claude Code 2.1.316's finite supplier maximum, and the Bash tool tells the
+# model it may pass any timeout up to it. A command the model gave no timeout
+# ends after an hour instead of Claude Code's two minutes, and the model gets
+# "Command timed out" back and decides what to do next. Without that default a
+# check script that hung on a page held the 九烛 room's call for 26 hours
+# (2026-12-30). The host's explicit task deadline and cancellation remain independent.
+_CLAUDE_BASH_DEFAULT_TIMEOUT_MS = str(60 * 60 * 1000)
+_CLAUDE_BASH_MAX_TIMEOUT_MS = '2147483647'
 # A background command or monitor wakes the model later in a new turn of the
 # same process, so one native call would end with several result events and be
 # rejected as incomplete. Long checks run in the foreground instead.
 _CLAUDE_BASH_ENV = {
-    'BASH_DEFAULT_TIMEOUT_MS': _CLAUDE_BASH_TIMEOUT_MS,
-    'BASH_MAX_TIMEOUT_MS': _CLAUDE_BASH_TIMEOUT_MS,
+    'BASH_DEFAULT_TIMEOUT_MS': _CLAUDE_BASH_DEFAULT_TIMEOUT_MS,
+    'BASH_MAX_TIMEOUT_MS': _CLAUDE_BASH_MAX_TIMEOUT_MS,
     'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS': '1',
 }
 _CLAUDE_WAKEUP_TOOLS = 'Monitor,CronCreate,CronDelete,CronList,ScheduleWakeup'
@@ -1077,25 +1089,25 @@ def _times_run(pid):
 
 
 def _process_details():
-    """pid -> (ppid, start epoch, cumulative CPU seconds, command) for every process."""
-    completed = subprocess.run(['ps', '-axo', 'pid=,ppid=,lstart=,time=,command='],
+    """pid -> (ppid, start epoch, cumulative CPU seconds, command, process group) for every process."""
+    completed = subprocess.run(['ps', '-axo', 'pid=,ppid=,pgid=,lstart=,time=,command='],
                                capture_output=True, timeout=10, check=False,
                                env={**adapters._environment(), 'LC_ALL': 'C'})
     if completed.returncode:
         raise RuntimeError('native_process_inspection_failed')
     result = {}
     for line in completed.stdout.decode('utf-8', 'replace').splitlines():
-        parts = line.split(None, 8)
-        if len(parts) < 8:
+        parts = line.split(None, 9)
+        if len(parts) < 9:
             continue
         try:
-            pid, parent = int(parts[0]), int(parts[1])
-            birth = time.mktime(time.strptime(' '.join(parts[2:7]), '%a %b %d %H:%M:%S %Y'))
+            pid, parent, group = int(parts[0]), int(parts[1]), int(parts[2])
+            birth = time.mktime(time.strptime(' '.join(parts[3:8]), '%a %b %d %H:%M:%S %Y'))
         except (ValueError, OverflowError):
             continue
-        cpu = _cpu_seconds(parts[7])
+        cpu = _cpu_seconds(parts[8])
         if cpu is not None:
-            result[pid] = (parent, birth, cpu, parts[8] if len(parts) > 8 else '')
+            result[pid] = (parent, birth, cpu, parts[9] if len(parts) > 9 else '', group)
     return result
 
 
@@ -1134,7 +1146,7 @@ def _tool_trees(cli_pid, table):
         children.setdefault(row[0], []).append(pid)
     trees = {}
     for root in children.get(cli_pid, ()):
-        parent, birth, _cpu, command = table[root]
+        parent, birth, _cpu, command = table[root][:4]
         if (birth < cli[1] + _TOOL_START_GRACE_SECONDS or 'mcp' in command.lower()
                 or _cli_helper(cli[3], command)):
             continue
@@ -1193,14 +1205,19 @@ class _StuckTools:
             if key not in trees:
                 del self.windows[key]
         for key, members in trees.items():
-            cpu = sum(table[pid][2] for pid in members)
-            ran = {(pid, table[pid][1]): _times_run(pid) for pid in members}
+            group = table[key[0]][4]
+            own = [pid for pid in members if table[pid][4] == group]
+            cpu = sum(table[pid][2] for pid in own)
+            helped = sum(table[pid][2] for pid in members if table[pid][4] != group)
+            ran = {(pid, table[pid][1]): _times_run(pid) for pid in own}
             known = {member: count for member, count in ran.items() if count is not None}
             start = self.windows.get(key)
             if (start is None or cpu - start[1] >= STUCK_TOOL_CPU_SECONDS
+                    or helped - start[3] >= STUCK_TOOL_HELPER_CPU_SECONDS
                     or (known and known != start[2])):
-                # Busy, or some process in it ran since the last look: not stuck.
-                self.windows[key] = (now, cpu, known)
+                # Busy, one of its own processes ran since the last look, or what
+                # it started is still working: not stuck.
+                self.windows[key] = (now, cpu, known, helped)
                 continue
             if now - start[0] >= STUCK_TOOL_IDLE_SECONDS:
                 _end_tree(members, table)

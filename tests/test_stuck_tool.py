@@ -46,6 +46,13 @@ class StuckToolTests(unittest.TestCase):
             except ProcessLookupError:
                 pass
             process.wait()
+        # Helpers started in a group of their own outlive the stand-in's group.
+        for pid, row in native_adapters._process_details().items():
+            if self.directory.name in row[3]:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    pass
 
     def launch(self, *commands, delay=1.5, expected=None):
         process = subprocess.Popen([sys.executable, "-c", CLI, str(delay), *commands], stdout=subprocess.PIPE,
@@ -107,6 +114,64 @@ class StuckToolTests(unittest.TestCase):
             self.assertTrue(all(self.alive(pid) for pid in quiet), "the quiet command that keeps waking runs on")
             self.assertLess(sum(native_adapters._process_details()[pid][2] for pid in quiet), 0.5,
                             "the quiet command really used less CPU than the old idle line")
+
+    def blocked_behind(self, helper_code, tag):
+        """A command that starts a helper in a process group of its own, as Playwright starts
+        Chrome, then blocks on the pipe the way the hung check script blocked on a page."""
+        script = self.directory / f"{tag}.py"
+        script.write_text(
+            "import subprocess, sys\n"
+            f"subprocess.Popen([sys.executable, '-c', {helper_code!r}, '{tag}-helper-{self.directory.name}'], "
+            "start_new_session=True)\n"
+            f"open({str(self.pipe)!r}).read()\n")
+        return f"python3 {script} {tag}"
+
+    def test_a_command_blocked_while_the_browser_it_started_keeps_waking_is_ended(self):
+        # Catches the 九烛 room (2026-12-30): Claude Code's `node check_preview.cjs verify` waited
+        # 26 hours on a page that never answered, using 3 CPU-seconds. Its headless Chrome, a group
+        # of its own, woke on its own timers, so the whole tree never looked idle and nothing ended it.
+        with mock.patch.object(native_adapters, "_TOOL_START_GRACE_SECONDS", 1), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_IDLE_SECONDS", 3), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_CPU_SECONDS", 0.5), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_HELPER_CPU_SECONDS", 2.0):
+            cli = self.launch(self.blocked_behind("import time\nwhile True: time.sleep(0.2)", "waking"))
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                table = native_adapters._process_details()
+                helper = [pid for pid, row in table.items() if "waking-helper" in row[3]]
+                if helper:
+                    break
+                time.sleep(0.2)
+            self.assertEqual(len(helper), 1)
+            self.assertNotEqual(table[helper[0]][4], table[cli.pid][4], "the helper runs in a group of its own")
+            watch = native_adapters._StuckTools(cli.pid)
+            ended, deadline = [], time.monotonic() + 30
+            while not ended and time.monotonic() < deadline:
+                ended = watch.check()
+                time.sleep(0.5)
+            self.assertEqual(len(ended), 1, "the blocked command is ended though its helper keeps waking")
+            self.assertFalse(self.alive(helper[0]), "the helper it started is ended with it")
+            self.assertTrue(self.alive(cli.pid))
+            self.assertEqual(cli.stdout.readline().strip().split()[0], "ended")
+
+    def test_a_command_waiting_on_busy_work_it_started_in_its_own_group_is_not_ended(self):
+        # Catches the helper rule overreaching: a script that hands a long render to a browser or
+        # an engine it started in a group of its own sits idle itself while that work runs.
+        with mock.patch.object(native_adapters, "_TOOL_START_GRACE_SECONDS", 1), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_IDLE_SECONDS", 6), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_CPU_SECONDS", 0.5), \
+                mock.patch.object(native_adapters, "STUCK_TOOL_HELPER_CPU_SECONDS", 0.5):
+            # The window is wide against the line so a loaded runner, giving the busy helper a
+            # fraction of a core, still shows its work well within it.
+            cli = self.launch(self.blocked_behind("while True: pass", "busy"))
+            watch = native_adapters._StuckTools(cli.pid)
+            ended, deadline = [], time.monotonic() + 15
+            while time.monotonic() < deadline:
+                ended += watch.check()
+                time.sleep(0.5)
+            self.assertEqual(ended, [], "a command whose helper is working is not stuck")
+            table = native_adapters._process_details()
+            self.assertTrue(any("busy-helper" in row[3] for row in table.values()), "the busy helper still runs")
 
     def test_where_the_system_says_nothing_the_cpu_line_still_ends_a_blocked_command(self):
         # Catches the fallback being lost: with no run counts, the pipe reader must still end.
