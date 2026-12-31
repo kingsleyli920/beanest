@@ -727,7 +727,9 @@ for event in {events!r}:
         self.assertTrue(Path(script).is_file())
 
     async def test_claude_command_timers_are_process_local_and_settings_cannot_lower_them(self):
-        expected = {'BASH_DEFAULT_TIMEOUT_MS': '2147483647', 'BASH_MAX_TIMEOUT_MS': '2147483647',
+        # A command the model gives no timeout ends after an hour (the 九烛 room's hung check script
+        # held a call for 26 hours under the old unlimited default); the model may still ask for longer.
+        expected = {'BASH_DEFAULT_TIMEOUT_MS': '3600000', 'BASH_MAX_TIMEOUT_MS': '2147483647',
                     'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS': '1'}
         events = [{'type': 'system', 'subtype': 'init', 'session_id': SESSION},
                   {'type': 'result', 'subtype': 'success', 'session_id': SESSION, 'structured_output': FINAL}]
@@ -755,7 +757,7 @@ for event in {events!r}:
         events = [{'type': 'system', 'subtype': 'init', 'session_id': SESSION},
                   {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'long-bash',
                     'name': 'Bash', 'input': {'command': 'synthetic long command'}}]}}]
-        before = "assert os.environ['BASH_DEFAULT_TIMEOUT_MS'] == '2147483647'"
+        before = "assert os.environ['BASH_MAX_TIMEOUT_MS'] == '2147483647'"
         with self.make_stub(events, agent='claude', before=before, after='time.sleep(60)'):
             result = await native.invoke_native('claude', 'hello', self.root, timeout=0.5,
                 permission='full_access')
