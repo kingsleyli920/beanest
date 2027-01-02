@@ -263,6 +263,16 @@ NATIVE_INBOX_INSTRUCTION = (
     "in your reply what you did about each entry. ")
 
 
+MACHINE_INSTRUCTION = (
+    " context.machine is this computer as your call starts: free disk, the load on its cores, and what the other "
+    "partners' calls and other programs are running. You share it with them and with the user, and how much of it you "
+    "use is yours to decide: size process pools, parallel builds and renders to what is free rather than to every core, "
+    "and put large temporary files (frames, renders, caches) in a folder of your own that you delete once you no longer "
+    "need it. When free space is low, delete your own temporary files first and do not start work that writes many "
+    "gigabytes. If the disk or the processor gets tight while you work, a note headed \"Machine:\" reaches you after a "
+    "tool call, as your inbox does; nothing is stopped or slowed for you. ")
+
+
 EXTERNAL_SOURCE_INSTRUCTION = (
     " context.external_source_changes lists commits that reached the delivery repository while no job of this room "
     "was running: the user or another agent did that work outside this room, so the task board, earlier results and "
@@ -795,6 +805,10 @@ def _work_mode_instruction(work_mode):
 
 
 class RoomPromptMixin:
+    def _machine_context(self, job):
+        """context.machine for this call's prompt; a service that watches the machine gives it (RoomService)."""
+        return None
+
     def _prompt(self, job):
         if job.get("team"):
             return self._team_prompt(job)
@@ -1376,6 +1390,11 @@ class RoomPromptMixin:
                                         "changes for the user instead. This permission applies even in build work mode.")
         if context.get("external_source_changes"):
             protocol += EXTERNAL_SOURCE_INSTRUCTION
+        if job["mode"] == "native_project":
+            machine = self._machine_context(job)
+            if machine is not None:
+                context["machine"] = machine
+                protocol += MACHINE_INSTRUCTION
         if job["mode"] == "native_project" and job["team"]["job_phase"] in {"work", "help"}:
             protocol += NATIVE_PROGRESS_INSTRUCTION
             if job["team"]["job_phase"] == "work":

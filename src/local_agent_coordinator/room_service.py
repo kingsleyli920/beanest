@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 from . import adapters
 from . import parallel_sessions
 from .parallel_sessions import is_lane, partner_of
-from . import baseline_packs, job_progress, native_adapters, native_workspace, private_trees, session_context
+from . import baseline_packs, job_progress, machine_state, native_adapters, native_workspace, private_trees, session_context
 from . import room_projection, room_media, git_status, code_delivery, system_boot
 from .agent_registry import AgentRegistry, bean_styles, bounded_session_id, default_registry, safe_agent_id, safe_member_id
 from .execution_policy import seconds_available, deadline_reached, task_settled
@@ -66,6 +66,9 @@ _FAILURES.update({"native_auth_unconfirmed", "native_provider_error", "native_tu
 
 
 PROGRESS_POLL_SECONDS = 15
+# How often a running call's machine is looked at, and how old a look may be for a call's prompt (machine_state).
+MACHINE_POLL_SECONDS = 60
+MACHINE_FRESH_SECONDS = 30
 # A native call that failed before its prompt was sent is retried in place,
 # this many times, after this pause.
 _PREFLIGHT_RETRIES = 1
@@ -848,11 +851,84 @@ class RoomService(RoomPromptMixin):
             self.store.close()
             raise
         self._upkeep = self._start_tree_upkeep()
+        # What the machine looks like to the partners' calls (machine_state); tests give their own sample.
+        self._machine_sample = self._sample_machine
+        self._machine_watch = machine_state.Watch(self.clock)
+        self._machine_latest = None  # (monotonic time, snapshot, the running calls and PIDs it was taken with)
+        self._machine_task = None
+        self._call_pids = {}  # job id -> the PID its CLI runs as
         # Only a store an older version wrote has anything to move; no thread otherwise.
         self._moving = None
         if self.store.big_columns_left():
             self._moving = threading.Thread(target=self._move_big_columns, name="store-big-columns", daemon=True)
             self._moving.start()
+
+    def _sample_machine(self, roots):
+        return machine_state.sample(machine_state.call_paths(self.workspace), roots)
+
+    def _machine_calls(self):
+        """The running calls as the machine watch sees them, taken on the loop: {job id: meta} and {job id: PID}."""
+        calls = dict(self._call_inboxes)
+        return calls, {job_id: self._call_pids[job_id] for job_id in calls if self._call_pids.get(job_id)}
+
+    async def _refresh_machine(self, fresh_seconds=MACHINE_FRESH_SECONDS):
+        """Sample the machine off the loop unless a recent sample of the same running calls will do. Never raises."""
+        calls, roots = self._machine_calls()
+        running = (frozenset(calls), tuple(sorted(roots.items())))
+        latest = self._machine_latest
+        if latest is not None and time.monotonic() - latest[0] < fresh_seconds and latest[2] == running:
+            return latest[1]
+        try:
+            snapshot = await asyncio.to_thread(self._machine_sample, roots)
+        except Exception:
+            return None
+        self._machine_latest = (time.monotonic(), snapshot, running)
+        return snapshot
+
+    def _machine_context(self, job):
+        """context.machine for this call's prompt, from the latest sample; None when there is none."""
+        latest = self._machine_latest
+        if latest is None or time.monotonic() - latest[0] > 2 * MACHINE_FRESH_SECONDS:
+            return None
+        try:
+            return machine_state.start_view(latest[1], dict(self._call_inboxes), job.get("room_id"), exclude=job.get("id"))
+        except Exception:
+            return None
+
+    def _note_call_process(self, job, pid):
+        self.store.record_native_process(job["id"], pid)
+        if type(pid) is int and pid > 1:
+            self._call_pids[job["id"]] = pid
+
+    def _watch_machine_while_calls_run(self):
+        if (self._machine_task is None or self._machine_task.done()) and not self._closed:
+            self._machine_task = asyncio.create_task(self._watch_machine())
+
+    async def _watch_machine(self):
+        """While any call runs: look at the machine every MACHINE_POLL_SECONDS and tell the calls what got tight."""
+        while not self._closed and self._call_inboxes:
+            await asyncio.sleep(MACHINE_POLL_SECONDS)
+            try:
+                await self._tell_calls_about_machine()
+            except Exception:
+                pass  # Only advice is at stake; the next look goes on.
+
+    async def _tell_calls_about_machine(self):
+        snapshot = await self._refresh_machine(fresh_seconds=0)
+        if snapshot is None:
+            return []
+        calls, _roots = self._machine_calls()
+        levels = self._machine_watch.levels(snapshot)
+        earlier = self._machine_watch.earlier_free()
+        told = []
+        for job_id, kinds in self._machine_watch.due(levels, calls).items():
+            call = calls[job_id]
+            heading, text = machine_state.notice(snapshot, kinds, levels, job_id, calls, call["room"], earlier)
+            if job_progress.append_inbox(call["path"], heading, text):
+                self._machine_watch.told(job_id, kinds, levels)
+                self.store.record_call_inbox(job_id, "machine_state", "system", task_id=call["task_id"])
+                told.append(job_id)
+        return told
 
     def _move_big_columns(self):
         """Move what an older version stored in the big rows aside (RoomStore.move_big_columns_aside). Off the loop."""
@@ -5059,9 +5135,11 @@ class RoomService(RoomPromptMixin):
         then answers with that value; while a computation from before it runs,
         it answers with that value at once. One (read, room) is computed by one thread at a
         time. A read shares a computation already running only if it began
-        after the read arrived, or from the same room version with no request
-        acting since (the value it would otherwise have reused); otherwise it
-        waits for that one to end and starts its own. What a computation finds
+        after the read arrived, or with no request acting since and either from
+        the same room version (the value it would otherwise have reused) or
+        while there is no older value to show (the first read after a start,
+        see _keep_state_warm); otherwise it waits for that one to end and
+        starts its own. What a computation finds
         is kept only if no request acted while it ran, dated by the room's
         version from before it began. Actions never read through here."""
         key = (name, room_id)
@@ -5097,7 +5175,7 @@ class RoomService(RoomPromptMixin):
                 flight, joined = self._display_start(key, compute, threshold, trace=trace), False
                 if flight is None:
                     break   # No thread to be had: computed here.
-            elif not (flight.order > arrived or flight.version == version and flight.epoch == epoch):
+            elif not (flight.order > arrived or flight.epoch == epoch and (flight.version == version or fallback is None)):
                 if fallback is not None:
                     # Already computing what came after the kept value: show that value until it is done.
                     return fallback, _display_note("stale")
@@ -5261,9 +5339,7 @@ class RoomService(RoomPromptMixin):
         self._display_keep(key, threshold, value, time.perf_counter() - started, version, epoch, aged)
         return value
 
-    async def read_room_state(self, room_id):
-        self._available()
-        started, trace = time.perf_counter(), _ReadTrace()
+    def _state_compute(self, room_id):
         def compute(trace):
             snapshot = self._snapshot(room_id, poll=True, metadata_only=True, trace=trace)
             trace.sizes(snapshot)
@@ -5272,7 +5348,32 @@ class RoomService(RoomPromptMixin):
             projected = room_projection.room_state(snapshot, self.store.job_roles(room_id), self._native_permission)
             trace.lap("projection")
             return projected
-        state, note = await self._display_read("state", room_id, compute, trace=trace)
+        return compute
+
+    def _keep_state_warm(self, room_id):
+        """Compute a room's state on a thread when nothing of it is kept. Never raises.
+
+        A read waits _DISPLAY_FRESH_WAIT_SECONDS at most only when it has an
+        older value to show meanwhile. The first read of a room after a start
+        has none: on a loaded machine it waited 19-32 s for the state to be
+        computed and the window showed "this read timed out" (2027-01-01). A
+        call starting or followed again computes it first, so the window finds
+        a value, or a computation to share, when it is opened.
+        """
+        key = ("state", room_id)
+        try:
+            with self._display_lock:
+                if key in self._display_reads:
+                    return
+            if key not in self._display_flights and not self._closed:
+                self._display_start(key, self._state_compute(room_id), _DISPLAY_REUSE_MIN_COST, background=True)
+        except Exception:
+            pass
+
+    async def read_room_state(self, room_id):
+        self._available()
+        started, trace = time.perf_counter(), _ReadTrace()
+        state, note = await self._display_read("state", room_id, self._state_compute(room_id), trace=trace)
         reused = note["read"] in {"reused", "stale"}
         if reused:
             # The timeline is read separately and stays live: point the window
@@ -8674,6 +8775,8 @@ class RoomService(RoomPromptMixin):
         if job.get("room_id") and job.get("provider"):
             self._call_inboxes[job["id"]] = {"room": job["room_id"], "provider": job["provider"], "path": path,
                                              "phase": team.get("job_phase"), "task_id": team.get("task_id")}
+            self._watch_machine_while_calls_run()
+            self._keep_state_warm(job["room_id"])
             # Whatever arrived for this task's holder while nothing of it was running.
             self._carry_requests_to_holders(job["room_id"])
         detached = False
@@ -8684,6 +8787,8 @@ class RoomService(RoomPromptMixin):
             raise
         finally:
             self._call_inboxes.pop(job["id"], None)
+            self._call_pids.pop(job["id"], None)
+            self._machine_watch.forget(job["id"])
             watcher.cancel()
             if not detached:
                 job_progress.remove_progress_file(path)
@@ -8853,6 +8958,9 @@ class RoomService(RoomPromptMixin):
         """Follow again a call the previous service launched; its result is the call's result."""
         call = self._native_calls[job["id"]]
         self.store.record_native_call_resumed(job["id"])
+        pid = native_adapters.call_cli_pid(call.directory)
+        if pid is not None:
+            self._call_pids[job["id"]] = pid
         progress = Path(record["progress_file"]) if record["progress_file"] is not None else None
         if progress is not None and progress.parent != self.workspace.parent / "native-progress":
             progress = None
@@ -9082,6 +9190,8 @@ class RoomService(RoomPromptMixin):
                     runtime_kwargs = {"runtime_settings": choice} if choice else {}
                     if runtime_kwargs and not spec.supports_runtime_settings:
                         raise RoomError("runtime_settings_unsupported")
+                    if native:
+                        await self._refresh_machine()
                     prompt = self._prompt(job)
                     if native:
                         job["native_partial_inspection"] = self.store.native_partial_inspection(job["id"])
@@ -9105,6 +9215,7 @@ class RoomService(RoomPromptMixin):
                             job["private_tidy"] = await asyncio.to_thread(self._private_tidy_brief, job, workspace)
                         cwd = Path(workspace["project"])
                         job["earlier_session_log"] = self._earlier_session_log(job, spec.adapter, cwd)
+                        await self._refresh_machine()  # calls that started while this one was prepared
                         prompt = self._prompt(job)
                         task = next((item for item in self.store.snapshot(room_id, events=False)["team"]["tasks"] if item["id"] == job["team"]["task_id"]), None)
                         selected = set(task["write_paths"]) if task else set()
@@ -9139,7 +9250,7 @@ class RoomService(RoomPromptMixin):
                             spec.adapter, prompt, cwd, session_id=job["session_id"], timeout=timeout,
                             permission=permission, response_schema=schema,
                             on_activity=lambda event, bound_job=job: self._record_native_event(bound_job, event),
-                            on_process=lambda pid, bound_job=job: self.store.record_native_process(bound_job["id"], pid),
+                            on_process=lambda pid, bound_job=job: self._note_call_process(bound_job, pid),
                             receipt_dir=receipt_dir,
                             **progress_kwargs, **runtime_kwargs, **language_kwargs,
                             **({"context_file": Path(job["context_file"])}

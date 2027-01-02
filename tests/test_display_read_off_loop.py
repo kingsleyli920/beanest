@@ -99,32 +99,47 @@ class DisplayReadOffLoopTests(DisplayFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.why(room), ("computed", "cleared"))
         self.assertEqual(self.computed, [(room, False)])
 
-    async def test_a_read_after_a_change_waits_for_a_computation_begun_before_it_and_computes_afresh(self):
+    async def test_a_read_after_a_request_acted_waits_for_a_computation_begun_before_it_and_computes_afresh(self):
         # Catches: a read that arrives while an older computation of the same room runs
-        # sharing that computation's answer, which predates what the read must show: a
-        # request that acted (the epoch), or something recorded in the room (its version).
-        for change in ("acted", "recorded"):
-            with self.subTest(change=change):
-                room = await self.room()
-                self.outcome[0] = "before"
-                self.service.display_changed()
-                gate = self.hold(room)
-                waits = self.count_waits()
-                first = asyncio.create_task(self.service.read_room_state(room))
-                await self.reached(room)
-                self.outcome[0] = "after"
-                if change == "acted":
-                    self.service.display_changed()
-                else:
-                    self.record(room, "warning", sender="system", code="fictional_test_warning")
-                second = asyncio.create_task(self.service.read_room_state(room))
-                await poll_async(lambda: True in waits, timeout=5, describe=lambda _: f"waiting: {waits}")
-                self.assertFalse(first.done() or second.done())
-                gate.set()
-                self.assertEqual((await within(first, 5))["collaboration"]["outcome"]["state"], "before")
-                self.assertEqual((await within(second, 5))["collaboration"]["outcome"]["state"], "after")
-                self.assertEqual(waits, [False, True, False])  # second: let the first end, then its own
-                del self.service._display_wait, self.gates[room]
+        # sharing that computation's answer, which predates a request that acted (the epoch).
+        room = await self.room()
+        self.outcome[0] = "before"
+        self.service.display_changed()
+        gate = self.hold(room)
+        waits = self.count_waits()
+        first = asyncio.create_task(self.service.read_room_state(room))
+        await self.reached(room)
+        self.outcome[0] = "after"
+        self.service.display_changed()
+        second = asyncio.create_task(self.service.read_room_state(room))
+        await poll_async(lambda: True in waits, timeout=5, describe=lambda _: f"waiting: {waits}")
+        self.assertFalse(first.done() or second.done())
+        gate.set()
+        self.assertEqual((await within(first, 5))["collaboration"]["outcome"]["state"], "before")
+        self.assertEqual((await within(second, 5))["collaboration"]["outcome"]["state"], "after")
+        self.assertEqual(waits, [False, True, False])  # second: let the first end, then its own
+
+    async def test_with_nothing_kept_a_read_after_something_was_recorded_shares_the_running_computation(self):
+        # Catches the first read after a start waiting for two computations: with no older value to
+        # show meanwhile, it let the running one end and then computed its own, 19-32 s each on a
+        # loaded machine (2027-01-01), while the window said "this read timed out". Sharing shows
+        # what was recorded a poll later; what a request did is never shared (the case above).
+        room = await self.room()
+        self.outcome[0] = "before"
+        self.service.display_changed()
+        gate = self.hold(room)
+        waits = self.count_waits()
+        first = asyncio.create_task(self.service.read_room_state(room))
+        await self.reached(room)
+        self.outcome[0] = "after"
+        self.record(room, "warning", sender="system", code="fictional_test_warning")
+        second = asyncio.create_task(self.service.read_room_state(room))
+        await poll_async(lambda: len(waits) == 2, timeout=5, describe=lambda _: f"waiting: {waits}")
+        gate.set()
+        self.assertEqual((await within(first, 5))["collaboration"]["outcome"]["state"], "before")
+        self.assertEqual((await within(second, 5))["collaboration"]["outcome"]["state"], "before")
+        self.assertEqual(waits, [False, False])  # one computation, both waiting for it
+        self.assertEqual(self.service._display_flights, {})
 
     async def test_a_computation_that_failed_while_the_room_moved_is_computed_again_in_place(self):
         # Catches: a computation on a thread that read the room halfway through a change on
