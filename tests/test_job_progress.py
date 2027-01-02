@@ -284,6 +284,9 @@ class ServiceChannel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((event["job_id"], event["text"], event["sender"], event["run_id"]),
                          (job["id"], marker, call["agent"], snapshot["current_run"]["id"]))
         self.assertIsInstance(event["created_at"], float)
+        # A state kept when the call started (see _keep_state_warm) shows the line once it expires,
+        # as any kept state does: read it afresh here.
+        self.service.display_changed(room_id)
         state = await self.service.read_room_state(room_id)
         live = next(item for item in state["live"]["jobs"] if item["id"] == job["id"])
         self.assertEqual(live["latest_progress_status"]["text"], marker)

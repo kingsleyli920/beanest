@@ -1852,6 +1852,16 @@ def _identity(value):
     return None
 
 
+def call_cli_pid(directory):
+    """The PID a recorded call's CLI runs as (see launch.json), or None. Reads only; for display."""
+    try:
+        launch = _read_record(Path(directory) / 'launch.json')
+    except (OSError, TypeError, ValueError):
+        return None
+    cli = _identity(launch.get('cli')) if launch is not None else None
+    return cli['pid'] if cli is not None else None
+
+
 def _alive(table, identity):
     row = table.get(identity['pid']) if identity is not None else None
     return row is not None and row[2] == identity['started'] and 'Z' not in row[3]

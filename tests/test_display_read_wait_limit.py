@@ -65,6 +65,43 @@ class DisplayReadWaitLimitTests(DisplayFixture, unittest.IsolatedAsyncioTestCase
         gate.set()
         self.assertEqual(self.shows(await within(reading, 5)), "after")
 
+    async def test_the_first_read_after_a_start_shares_the_state_a_starting_call_is_computing(self):
+        # Catches the window's first read after a restart: nothing kept to show, so it waited for a
+        # whole computation (19-32 s on a loaded machine, 2027-01-01) and showed "this read timed out";
+        # with one already running for a starting call, it waited for that and then computed its own.
+        room = await self.room()
+        self.service.display_changed(room)   # as after a start: nothing of the room is kept
+        gate = self.hold(room)
+        self.outcome[0] = "warm"
+        before = len(self.computed)
+        self.service._keep_state_warm(room)
+        await self.reached(room)
+        self.service._keep_state_warm(room)   # a second call starting: still one computation
+        self.record(room, "warning", sender="system", code="fictional_test_warning")   # the room moves meanwhile
+        reading = asyncio.create_task(self.service.read_room_state(room))
+        await asyncio.sleep(0.1)
+        gate.set()
+        self.assertEqual(self.shows(await within(reading, 5)), "warm")
+        self.assertEqual(len(self.computed) - before, 1, "the read computed the state once more")
+        # Kept now: a call that starts next computes nothing.
+        self.service._keep_state_warm(room)
+        self.assertNotIn(("state", room), self.service._display_flights)
+
+    async def test_a_read_after_a_request_acted_does_not_share_a_computation_from_before_it(self):
+        # Catches the sharing above answering with a state from before the user's own action.
+        room = await self.room()
+        self.service.display_changed(room)
+        gate = self.hold(room)
+        self.outcome[0] = "before"
+        self.service._keep_state_warm(room)
+        await self.reached(room)
+        self.service.display_changed(room)   # a request acted while it ran
+        self.outcome[0] = "after"
+        reading = asyncio.create_task(self.service.read_room_state(room))
+        await asyncio.sleep(0.1)
+        gate.set()
+        self.assertEqual(self.shows(await within(reading, 5)), "after")
+
 
 if __name__ == "__main__":
     unittest.main()
