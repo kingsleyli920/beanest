@@ -7109,6 +7109,15 @@ class RoomStore:
             # room can release it: two 九烛 rooms quit mid-call sat paused that way.
             self._team.objectives.settle_pause(db, room["id"])
 
+    def big_columns_left(self):
+        """Whether any run snapshot or objective baseline is still in its row (move_big_columns_aside)."""
+        try:
+            with self._connection() as db:
+                return bool(db.execute("SELECT EXISTS(SELECT 1 FROM team_runs WHERE snapshot_json IS NOT NULL) "
+                                       "OR EXISTS(SELECT 1 FROM objectives WHERE baseline_json IS NOT NULL)").fetchone()[0])
+        except RoomError:
+            return False
+
     def move_big_columns_aside(self, batch=10):
         """Move up to batch run snapshots and objective baselines that an older
         version kept in their rows to their side tables; returns how many moved.

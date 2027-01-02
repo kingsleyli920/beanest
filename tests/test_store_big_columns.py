@@ -154,6 +154,19 @@ class ServiceMovesBigColumnsTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await service.shutdown()
 
+    async def test_a_service_with_nothing_to_move_starts_no_thread(self):
+        # Catches: a mover thread on every start, still writing beside a store being closed.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        service = RoomService(root / "rooms.sqlite3", root / "workspaces", native_invoke=NativeTransport(),
+                              registry=default_registry())
+        try:
+            self.assertIsNone(service._moving)
+            self.assertFalse(service.store.big_columns_left())
+        finally:
+            await service.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
