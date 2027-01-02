@@ -306,6 +306,12 @@ class ObjectiveIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["objective"]["status"], "complete")
         old = self.service.store.read_run(room_id, before["current_run"]["id"])
         self.assertEqual(old["team"]["tasks"][0]["status"], "blocked")
+        # The finished run's snapshot is kept aside, out of the row every state read walks.
+        with self.service.store._connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM team_runs WHERE room_id=? AND snapshot_json IS NOT NULL",
+                                        (room_id,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM team_run_snapshots WHERE run_id=?",
+                                        (before["current_run"]["id"],)).fetchone()[0], 1)
 
     async def test_quota_refusal_keeps_started_call_and_peer_takes_unfinished_work(self):
         original = self.handler

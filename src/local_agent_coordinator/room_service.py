@@ -848,6 +848,19 @@ class RoomService(RoomPromptMixin):
             self.store.close()
             raise
         self._upkeep = self._start_tree_upkeep()
+        # Only a store an older version wrote has anything to move; no thread otherwise.
+        self._moving = None
+        if self.store.big_columns_left():
+            self._moving = threading.Thread(target=self._move_big_columns, name="store-big-columns", daemon=True)
+            self._moving.start()
+
+    def _move_big_columns(self):
+        """Move what an older version stored in the big rows aside (RoomStore.move_big_columns_aside). Off the loop."""
+        try:
+            while not self._closed and self.store.move_big_columns_aside():
+                time.sleep(0.05)
+        except Exception:
+            pass  # Only speed is at stake; the next start goes on.
 
     def _sync_partners(self):
         if self.partner_manager is not None:

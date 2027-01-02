@@ -263,6 +263,18 @@ class TeamStore:
             for name, declaration in columns.items():
                 if name not in existing:
                     db.execute("ALTER TABLE " + table + " ADD COLUMN " + name + " " + declaration)
+        # A run's task list is read in the order the tasks were written many
+        # times a second. The primary key orders them by id, so each read
+        # sorted the whole list (about 5 MB in a round of 100 tasks) through a
+        # temporary file; this index hands them out in write order.
+        db.execute("CREATE INDEX IF NOT EXISTS shared_tasks_run_order ON shared_tasks(room_id,run_id)")
+        # A finished run's stored snapshot (about 1 MB each) sat in the middle of
+        # its row, so every read of a later column, such as the run list each
+        # state read builds, walked all of them: 270 MB in a room of 200 runs.
+        # Stored on the side, it is read only when asked for. Snapshots an older
+        # version left in the row move in the background (RoomStore.move_big_columns_aside).
+        db.execute("CREATE TABLE IF NOT EXISTS team_run_snapshots (run_id TEXT PRIMARY KEY REFERENCES team_runs(id), "
+                   "room_id TEXT NOT NULL, snapshot_json TEXT NOT NULL)")
 
     def _create_run(self, db, room_id, number):
         room = self.store._room(db, room_id)
@@ -552,8 +564,10 @@ class TeamStore:
             target = available[0]
         archived = {"team": self.snapshot(db, room_id), "members": members,
                     "revision": revision, "digest": digest}
-        db.execute("UPDATE team_runs SET snapshot_json=?,finished_at=?,artifact_revision=?,artifact_digest=? WHERE id=?",
-                   (json.dumps(archived,ensure_ascii=True,allow_nan=False),self.store.clock(),revision,digest,run_id))
+        db.execute("UPDATE team_runs SET snapshot_json=NULL,finished_at=?,artifact_revision=?,artifact_digest=? WHERE id=?",
+                   (self.store.clock(),revision,digest,run_id))
+        db.execute("INSERT OR REPLACE INTO team_run_snapshots(run_id,room_id,snapshot_json) VALUES (?,?,?)",
+                   (run_id,room_id,json.dumps(archived,ensure_ascii=True,allow_nan=False)))
         if work_mode is not None or runtime_settings is not None:
             from .runtime_settings import configuration_update
             change = configuration_update(self.store._desired_runtime(room), [member["provider"] for member in members],

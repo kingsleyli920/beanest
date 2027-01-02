@@ -45,6 +45,14 @@ class ObjectiveStore:
         db.execute("CREATE INDEX IF NOT EXISTS team_runs_objective ON team_runs(objective_id,number)")
         if "baseline_json" not in {row[1] for row in db.execute("PRAGMA table_info(objectives)")}:
             db.execute("ALTER TABLE objectives ADD COLUMN baseline_json TEXT")
+        # The project baseline an objective records (about 700 KB: every file and
+        # its digest) sat before continuation_json in the row, so reading that
+        # column for a room's objectives, as each state read did, walked every
+        # baseline: 140 MB in a room of 200 objectives. Stored on the side, it
+        # is read only for the objective being shown. Baselines an older version
+        # left in the row move in the background (RoomStore.move_big_columns_aside).
+        db.execute("CREATE TABLE IF NOT EXISTS objective_baselines (objective_id TEXT PRIMARY KEY REFERENCES objectives(id), "
+                   "room_id TEXT NOT NULL, baseline_json TEXT NOT NULL)")
         if "user_decision_json" not in {row[1] for row in db.execute("PRAGMA table_info(objectives)")}:
             db.execute("ALTER TABLE objectives ADD COLUMN user_decision_json TEXT")
         if "continuation_json" not in {row[1] for row in db.execute("PRAGMA table_info(objectives)")}:
@@ -56,6 +64,19 @@ class ObjectiveStore:
         )""")
         if "subject_json" not in {row[1] for row in db.execute("PRAGMA table_info(objective_progress)")}:
             db.execute("ALTER TABLE objective_progress ADD COLUMN subject_json TEXT")
+
+    @staticmethod
+    def baseline(db, objective_id):
+        # One not yet moved aside is still in its row; a write always empties the row.
+        row = db.execute("SELECT COALESCE(o.baseline_json,b.baseline_json) FROM objectives o "
+                         "LEFT JOIN objective_baselines b ON b.objective_id=o.id WHERE o.id=?", (objective_id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
+    @staticmethod
+    def save_baseline(db, objective_id, baseline):
+        db.execute("INSERT OR REPLACE INTO objective_baselines(objective_id,room_id,baseline_json) "
+                   "SELECT id,room_id,? FROM objectives WHERE id=?", (json.dumps(baseline), objective_id))
+        db.execute("UPDATE objectives SET baseline_json=NULL WHERE id=?", (objective_id,))
 
     @staticmethod
     def current(db, room_id):
@@ -441,7 +462,7 @@ class ObjectiveStore:
                 "resume_requested": bool(row["status"] == "paused" and row["pause_requested"]
                                          and checkpoint and checkpoint.get("resume_requested") is True),
                 "next_step": step,
-                "baseline": json.loads(row["baseline_json"]) if row["baseline_json"] else None,
+                "baseline": self.baseline(db, row["id"]),
                 "user_decision": json.loads(row["user_decision_json"]) if row["user_decision_json"] else None,
                 "continuation": json.loads(row["continuation_json"]) if row["continuation_json"] else None,
                 "can_answer": (row["status"] == "needs_user" and row["stop_reason"] == "objective_decision_required"
