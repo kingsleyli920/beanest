@@ -410,6 +410,10 @@ class RoomStore:
             db = sqlite3.connect(self.path, timeout=_LOCK_WAIT_SECONDS, isolation_level=None)
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
+            # A sort too big for the page cache otherwise spills to a temporary
+            # file: a busy room wrote 3 MB/s that way, 2 GB in its first four
+            # minutes after a restart. The sorts here are a few MB at most.
+            db.execute("PRAGMA temp_store=MEMORY")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
             if write:
@@ -2023,7 +2027,8 @@ class RoomStore:
         db.execute("DELETE FROM objective_progress WHERE objective_id IN (SELECT id FROM objectives WHERE room_id=?)", (room_id,))
         for table in ("native_workspaces", "native_handoffs", "native_handoff_exports", "native_session_history", "native_session_homes",
                       "prompt_sessions", "task_tokens", "requests",
-                      "events", "jobs", "members", "team_runs", "objectives", "teams", "rooms"):
+                      "events", "jobs", "members", "team_run_snapshots", "team_runs", "objective_baselines", "objectives",
+                      "teams", "rooms"):
             db.execute("DELETE FROM " + table + " WHERE " + ("id" if table == "rooms" else "room_id") + "=?", (room_id,))
 
     def preflight_room_purge(self, room_id):
@@ -4190,8 +4195,8 @@ class RoomStore:
                         "user_request_recipient": target}
         if retained_work:
             continuation["retained_native_work"] = list(retained_work)
-        db.execute("UPDATE objectives SET continuation_json=?,baseline_json=? WHERE id=?",
-                   (json.dumps(continuation), json.dumps(baseline), current["id"]))
+        db.execute("UPDATE objectives SET continuation_json=? WHERE id=?", (json.dumps(continuation), current["id"]))
+        self._team.objectives.save_baseline(db, current["id"], baseline)
         self._event(db, room_id, "objective_directed_followup_requested", sender="user",
                     objective_id=current["id"], source_run_id=binding["run_id"], recipient=target,
                     old_calls_replayed=False, old_board_resumed=False)
@@ -4679,7 +4684,7 @@ class RoomStore:
                 self._team.send_user(db, room_id, recipients, user_message)
             self._team.redeliver_unanswered(db, room_id, binding["run_id"])
             objective = self._team.objectives.current(db, room_id)
-            db.execute("UPDATE objectives SET baseline_json=? WHERE id=?", (json.dumps(baseline), objective["id"]))
+            self._team.objectives.save_baseline(db, objective["id"], baseline)
             self._remember_request(db, key, fingerprint, room_id)
             self._event(db, room_id, "native_recovery_started", sender=recovery_source, source_run_id=binding["run_id"],
                         run_id=new_id, new_sessions=fresh is None, audit_digest=audit_digest, old_calls_replayed=False,
@@ -4939,7 +4944,7 @@ class RoomStore:
             db.execute("INSERT INTO native_handoffs VALUES (?,?,?,?,?)", (room_id, source_room_id, binding["run_id"], binding["revision"], binding["digest"]))
             objective = self._team.objectives.current(db, room_id)
             if objective is not None:
-                db.execute("UPDATE objectives SET baseline_json=? WHERE id=?", (json.dumps(baseline), objective["id"]))
+                self._team.objectives.save_baseline(db, objective["id"], baseline)
             self._remember_request(db, key, fingerprint, room_id)
             self._settle(db, room_id)
 
@@ -5523,7 +5528,7 @@ class RoomStore:
                                                   retry=True, execution_policy=policy, assessment=True, verified_restart=True)
                 objective = self._team.objectives.current(db, room_id)
                 if baseline is not None:
-                    db.execute("UPDATE objectives SET baseline_json=? WHERE id=?", (json.dumps(baseline), objective["id"]))
+                    self._team.objectives.save_baseline(db, objective["id"], baseline)
                 self._team.carry_unfinished(db, room_id, binding["run_id"], target_run, recovery_task_errors=scope_errors)
                 if scope_errors:
                     self._event(db, room_id, "native_scope_retry_approved", sender="user",
@@ -5553,7 +5558,7 @@ class RoomStore:
                                       execution_policy=policy, assessment=True)
                 if baseline is not None:
                     objective = self._team.objectives.current(db, room_id)
-                    db.execute("UPDATE objectives SET baseline_json=? WHERE id=?", (json.dumps(baseline), objective["id"]))
+                    self._team.objectives.save_baseline(db, objective["id"], baseline)
             elif action == "reassess-objective":
                 reason = self._objective_reassessment_reason(db, room_id)
                 if reason:
@@ -5581,8 +5586,8 @@ class RoomStore:
                 current = self._team.objectives.current(db, room_id)
                 continuation = {"kind": "user_followup", "source_objective_id": previous["id"],
                                 "source_run_id": binding["run_id"], "user_request": user_message, "user_request_recipient": message_target}
-                db.execute("UPDATE objectives SET continuation_json=?,baseline_json=? WHERE id=?",
-                           (json.dumps(continuation), json.dumps(baseline), current["id"]))
+                db.execute("UPDATE objectives SET continuation_json=? WHERE id=?", (json.dumps(continuation), current["id"]))
+                self._team.objectives.save_baseline(db, current["id"], baseline)
                 self._event(db, room_id, "objective_followup_requested", sender=message_source, objective_id=current["id"],
                             source_objective_id=previous["id"], source_run_id=binding["run_id"], old_calls_replayed=False)
             elif action == "continue":
@@ -5742,7 +5747,7 @@ class RoomStore:
             runs[row["id"]] = row
             if row["objective_id"] not in first_run or row["number"] < first_run[row["objective_id"]]:
                 first_run[row["objective_id"]] = row["number"]
-        objectives = {row["id"]: row for row in db.execute("SELECT * FROM objectives WHERE room_id=?", (room_id,))}
+        objectives = {row["id"]: row for row in db.execute("SELECT id,continuation_json FROM objectives WHERE room_id=?", (room_id,))}
         while objective["continuation_json"]:
             try:
                 continuation = json.loads(objective["continuation_json"])
@@ -6155,7 +6160,10 @@ class RoomStore:
     def read_run(self, room_id, run_id):
         with self._connection() as db:
             self._room(db,room_id)
-            row = db.execute("SELECT snapshot_json FROM team_runs WHERE room_id=? AND id=?",(room_id,checked_id(run_id))).fetchone()
+            # One not yet moved aside is still in its row; a write always empties the row.
+            row = db.execute("SELECT COALESCE(r.snapshot_json,s.snapshot_json) FROM team_runs r "
+                             "LEFT JOIN team_run_snapshots s ON s.run_id=r.id WHERE r.room_id=? AND r.id=?",
+                             (room_id,checked_id(run_id))).fetchone()
             if row is None:
                 raise RoomError("team_run_conflict")
             summary = next(item for item in self._team.runs(db,room_id) if item["id"] == run_id)
@@ -7100,6 +7108,29 @@ class RoomStore:
             # receipt. Left alone it waits on a call that is gone, and nothing in the
             # room can release it: two 九烛 rooms quit mid-call sat paused that way.
             self._team.objectives.settle_pause(db, room["id"])
+
+    def move_big_columns_aside(self, batch=10):
+        """Move up to batch run snapshots and objective baselines that an older
+        version kept in their rows to their side tables; returns how many moved.
+
+        A few at a time, so a restart is not held up: moving all of a long
+        room's at once took 35 s on a busy machine, and the desktop shell gives
+        up on a service that has not started within 45 s."""
+        moved = 0
+        with self._connection(write=True) as db:
+            for run_id in [row[0] for row in db.execute(
+                    "SELECT id FROM team_runs WHERE snapshot_json IS NOT NULL LIMIT ?", (batch,))]:
+                db.execute("INSERT OR REPLACE INTO team_run_snapshots(run_id,room_id,snapshot_json) "
+                           "SELECT id,room_id,snapshot_json FROM team_runs WHERE id=?", (run_id,))
+                db.execute("UPDATE team_runs SET snapshot_json=NULL WHERE id=?", (run_id,))
+                moved += 1
+            for objective_id in [row[0] for row in db.execute(
+                    "SELECT id FROM objectives WHERE baseline_json IS NOT NULL LIMIT ?", (batch,))]:
+                db.execute("INSERT OR REPLACE INTO objective_baselines(objective_id,room_id,baseline_json) "
+                           "SELECT id,room_id,baseline_json FROM objectives WHERE id=?", (objective_id,))
+                db.execute("UPDATE objectives SET baseline_json=NULL WHERE id=?", (objective_id,))
+                moved += 1
+        return moved
 
     def refresh_statistics(self):
         """Tell the query planner how the tables are spread.
