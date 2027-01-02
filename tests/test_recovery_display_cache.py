@@ -11,6 +11,7 @@ import test_native_room_service as native
 import test_native_unconfirmed_restart as unconfirmed
 from local_agent_coordinator import native_workspace
 from local_agent_coordinator.room_store import RoomError, RoomStore
+from wait_support import poll_async
 
 
 class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
@@ -37,6 +38,15 @@ class RecoveryDisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         created = await self.create()
         await self.settle()
         room_id = created["room"]["id"]
+        # A starting call computes the room's state on a thread (_keep_state_warm).
+        # One still running would add its audit and projection to what a test
+        # counts; one that ended after the stop leaves an audit and a state that
+        # a test's first read would reuse. Each test counts from a room nobody
+        # has read since it stopped.
+        await poll_async(lambda: not self.service._display_flights, timeout=10,
+                         describe=lambda: f"display computations still running: {list(self.service._display_flights)}")
+        self.service.display_changed(room_id)
+        self.service._recovery_displays.pop(room_id, None)
         self.audits = []
         audit = self.service._audit_native_recovery
         def counted(*args, **kwargs):

@@ -402,17 +402,31 @@ class ListedRowFilesTests(unittest.IsolatedAsyncioTestCase):
     handler = native.NativeRoomServiceTests.handler
     create = revisions.CheckpointRevisionTests.create
 
+    async def asyncTearDown(self):
+        # A starting call computes the room's state on a thread (_keep_state_warm):
+        # let it end before the room's folders are removed under it.
+        await poll_async(lambda: not self.service._display_flights, timeout=10)
+        await native.NativeRoomServiceTests.asyncTearDown(self)
+
     async def read_list(self, room):
-        """The room's list row, computed afresh, and how many file reads it made."""
+        """The room's list row, computed afresh, and how many file reads it made.
+
+        Reads made by a state computation do not count: a starting call computes
+        the room's state on a thread of its own (_keep_state_warm), which may be
+        running while the list is read. That one reads the files; the list must not."""
         self.service.display_changed()
         reads = []
         display = FolderWorkspace.display_snapshot
         deliveries = self.service.store.objective_deliveries
+        def listing():
+            return threading.current_thread().name != "display-state"
         def project(workspace):
-            reads.append("project")
+            if listing():
+                reads.append("project")
             return display(workspace)
         def delivered(room_id):
-            reads.append("deliveries")
+            if listing():
+                reads.append("deliveries")
             return deliveries(room_id)
         with patch.object(FolderWorkspace, "display_snapshot", project), \
                 patch.object(self.service.store, "objective_deliveries", delivered):
